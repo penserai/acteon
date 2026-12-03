@@ -935,15 +935,25 @@ impl GatewayBuilder {
             hash_chain_store,
             enrichments: self.enrichments,
             resource_lookups: self.resource_lookups,
-            templates: parking_lot::RwLock::new(self.templates),
-            template_profiles: parking_lot::RwLock::new(self.template_profiles),
-            silences: parking_lot::RwLock::new(build_silence_cache(self.silences)?),
-            time_intervals: parking_lot::RwLock::new(build_time_interval_cache(
-                self.time_intervals,
-            )?),
+            configuration: crate::sync_state::ConfigurationCaches {
+                templates: crate::sync_state::Revisioned::new(
+                    acteon_state::SyncDomain::Templates,
+                    crate::sync_state::TemplateCatalog {
+                        templates: self.templates,
+                        profiles: self.template_profiles,
+                    },
+                ),
+                silences: crate::sync_state::Revisioned::new(
+                    acteon_state::SyncDomain::Silences,
+                    build_silence_cache(self.silences)?,
+                ),
+                time_intervals: crate::sync_state::Revisioned::new(
+                    acteon_state::SyncDomain::TimeIntervals,
+                    build_time_interval_cache(self.time_intervals)?,
+                ),
+            },
             max_inline_bytes: self.max_inline_bytes,
             max_attachments_per_action: self.max_attachments_per_action,
-            sync_versions: crate::sync_state::SyncVersionTracker::default(),
         })
     }
 }

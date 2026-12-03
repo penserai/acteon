@@ -1,18 +1,18 @@
-use acteon_state::{KeyKind, SyncDomain, scan::ScanProgress};
+use acteon_state::{KeyKind, scan::ScanProgress};
 
 use super::super::BackgroundProcessor;
 use crate::GatewayError;
 
 #[derive(Debug, Default)]
 pub(crate) struct CacheSyncProgress {
-    target_version: Option<i64>,
+    ticket: Option<crate::sync_state::SyncTicket>,
     scan: ScanProgress,
     rows: Vec<(String, String)>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct TemplateSyncProgress {
-    target_version: Option<i64>,
+    ticket: Option<crate::sync_state::SyncTicket>,
     templates: ScanProgress,
     profiles: ScanProgress,
     template_rows: Vec<(String, String)>,
@@ -25,18 +25,15 @@ impl BackgroundProcessor {
         let Some(gateway) = self.gateway.clone() else {
             return Ok(());
         };
-        if self.template_sync.target_version.is_none() {
-            let version =
-                acteon_state::read_sync_version(self.state.as_ref(), SyncDomain::Templates)
-                    .await
-                    .unwrap_or(0);
-            if !gateway
-                .sync_versions
-                .should_sync(SyncDomain::Templates, version)
-            {
+        if self.template_sync.ticket.is_none() {
+            self.template_sync.ticket = gateway
+                .configuration
+                .templates
+                .begin_sync(self.state.as_ref(), false)
+                .await?;
+            if self.template_sync.ticket.is_none() {
                 return Ok(());
             }
-            self.template_sync.target_version = Some(version);
         }
         let kind = if self.template_sync.profiles_phase {
             KeyKind::TemplateProfile
@@ -69,13 +66,14 @@ impl BackgroundProcessor {
         let counts = tick.stats();
         if counts.traversal_complete {
             if self.template_sync.profiles_phase {
-                let version = self.template_sync.target_version.expect("sync version set");
-                gateway.install_template_sync_snapshot(
-                    std::mem::take(&mut self.template_sync.template_rows),
-                    std::mem::take(&mut self.template_sync.profile_rows),
-                    version,
-                );
-                self.template_sync = TemplateSyncProgress::default();
+                let completed = std::mem::take(&mut self.template_sync);
+                gateway
+                    .install_template_sync_snapshot(
+                        completed.template_rows,
+                        completed.profile_rows,
+                        completed.ticket.expect("sync ticket set"),
+                    )
+                    .await?;
             } else {
                 self.template_sync.profiles_phase = true;
             }
@@ -90,22 +88,23 @@ impl BackgroundProcessor {
         };
         let complete = scan_cache(
             self.state.as_ref(),
-            &gateway,
+            &gateway.configuration.silences,
             &mut self.silence_sync,
-            SyncDomain::Silences,
             KeyKind::Silence,
             self.config.recovery_budget,
             &self.shutdown,
         )
         .await?;
         if complete {
-            let version = self.silence_sync.target_version.expect("sync version set");
-            gateway.install_silence_sync_snapshot(
-                std::mem::take(&mut self.silence_sync.rows),
-                version,
-            );
-            self.silence_sync = CacheSyncProgress::default();
+            let completed = std::mem::take(&mut self.silence_sync);
+            gateway
+                .install_silence_sync_snapshot(
+                    completed.rows,
+                    completed.ticket.expect("sync ticket set"),
+                )
+                .await?;
         }
+
         Ok(())
     }
 
@@ -117,46 +116,40 @@ impl BackgroundProcessor {
         };
         let complete = scan_cache(
             self.state.as_ref(),
-            &gateway,
+            &gateway.configuration.time_intervals,
             &mut self.time_interval_sync,
-            SyncDomain::TimeIntervals,
             KeyKind::TimeInterval,
             self.config.recovery_budget,
             &self.shutdown,
         )
         .await?;
         if complete {
-            let version = self
-                .time_interval_sync
-                .target_version
-                .expect("sync version set");
-            gateway.install_time_interval_sync_snapshot(
-                std::mem::take(&mut self.time_interval_sync.rows),
-                version,
-            );
-            self.time_interval_sync = CacheSyncProgress::default();
+            let completed = std::mem::take(&mut self.time_interval_sync);
+            gateway
+                .install_time_interval_sync_snapshot(
+                    completed.rows,
+                    completed.ticket.expect("sync ticket set"),
+                )
+                .await?;
         }
+
         Ok(())
     }
 }
 
-async fn scan_cache(
+async fn scan_cache<T: Send + Sync>(
     state: &dyn acteon_state::StateStore,
-    gateway: &crate::Gateway,
+    cache: &crate::sync_state::Revisioned<T>,
     progress: &mut CacheSyncProgress,
-    domain: SyncDomain,
     kind: KeyKind,
     budget: acteon_state::scan::ScanBudget,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<bool, GatewayError> {
-    if progress.target_version.is_none() {
-        let version = acteon_state::read_sync_version(state, domain)
-            .await
-            .unwrap_or(0);
-        if !gateway.sync_versions.should_sync(domain, version) {
+    if progress.ticket.is_none() {
+        progress.ticket = cache.begin_sync(state, false).await?;
+        if progress.ticket.is_none() {
             return Ok(false);
         }
-        progress.target_version = Some(version);
     }
     let mut tick = progress.scan.tick(budget)?;
     loop {
@@ -172,7 +165,7 @@ async fn scan_cache(
         progress.rows.push(row);
     }
     let counts = tick.stats();
-    log_counts(domain.as_str(), counts, stop.is_cancelled());
+    log_counts("configuration_sync", counts, stop.is_cancelled());
     Ok(counts.traversal_complete)
 }
 

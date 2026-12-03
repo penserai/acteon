@@ -14,7 +14,7 @@ the integrated validation gates below are satisfied.
 | H02 | Invalid or interrupted static quota reload preserves a coherent configuration | Pending | Invalid-entry regression; complete validation before writes; recoverable revision publication and interrupted-reload tests |
 | H03 | Quota canonical records and discovery converge after interrupted mutation | Pending | Fault injection at create/delete/index boundaries; no enabled but undiscoverable policy; bounded durable repair |
 | H04 | Concurrent template/profile mutations preserve uniqueness and references | Pending | Concurrent create, update/delete, and cross-replica reference tests with version-fenced mutation ownership |
-| H05 | Configuration snapshots cannot replace newer accepted changes | Pending | Barrier-controlled scan/mutation races; templates and profiles installed as one revision |
+| H05 | Configuration snapshots cannot replace newer accepted changes | Complete | Barrier-controlled scan/mutation races; templates and profiles installed as one revision |
 | H06 | HTTP and HTTPS share bounded graceful shutdown | Complete | Active request, SSE, TLS handshake and worker shutdown tests under one overall deadline |
 | H07 | DLQ supports recoverable inspection, claim/ack, replay and discard | Pending | Scoped API/SDK/UI contracts; no payload loss on response loss/decryption/storage failure; stable entry identity and retention |
 | H08 | Webhook logs and transport errors never expose URL secrets | Complete | Captured-log and failure-response tests with path/query secrets across execute, multipart, and health |
@@ -22,7 +22,7 @@ the integrated validation gates below are satisfied.
 | H10 | SSE connection limits are atomic | Complete | Concurrent admission never exceeds cap; release/cancellation restores capacity |
 | H11 | Foreground lists use scoped bounded queries | Pending | Inventory all production list scans; cursor/filter compatibility, examined-record budgets and multi-backend tests |
 | H12 | CI coverage and runner trust do not depend on a magic branch name | Complete | Remove consolidation exceptions; preserve integration/Kafka/all SDK gates and verify workflow structure |
-| S01 | Configuration service owns revisioned templates/profiles/silences/intervals/quotas | Pending | Narrow mutation/read/sync interfaces and coherent generation-fenced snapshots; no unrestricted parallel cache ownership |
+| S01 | Configuration service owns revisioned templates/profiles/silences/intervals/quotas | In progress | Narrow mutation/read/sync interfaces and coherent generation-fenced snapshots; no unrestricted parallel cache ownership |
 | S02 | Contract coverage ties API/schema inventory to executable consumers | Pending | Complete operation/DTO denominator, checked test identifiers and fixture consumption; negative drift checks |
 | S03 | Dependency incompatibilities are recorded and enforced | Complete | Explain tokio-util compatibility/removal criterion, constrained automation, supported Rust/Azure validation |
 
@@ -88,3 +88,23 @@ shared state conformance suite, then repair every backend's literal matching.
   (54 environment-gated tests ignored), all-target compilation, and UI lint/build.
   The bus feature compiles and all three bus session tests pass.
 - Eight findings/improvements remain pending; the overall goal remains active.
+
+### Configuration snapshot batch
+
+- H05: templates/profiles, silences and time intervals now use revisioned caches.
+  Local edits and snapshot installation advance a generation under the same
+  lock. Both bounded workers and direct refreshes re-read the durable version
+  before installation; changed generations/versions discard the scan and retry.
+  Failed or malformed version reads preserve the current cache.
+- Templates and profiles publish together; dispatch and render preview read
+  both from one snapshot. Duplicate scan/parsing implementations were removed.
+- Eight tests use controlled storage barriers to cover local edits without a
+  durable bump, remote changes, deleted-entry resurrection, the interval between
+  template/profile scan phases, overlapping refreshes, failed version reads,
+  periodic reconciliation and rendering during concurrent publication. The
+  storage barrier conformance test now also covers both scan APIs.
+- All 4,126 workspace tests pass (54 environment-gated tests ignored), along with
+  formatting, workspace Clippy, all-target compilation and frontend lint/build.
+- S01 has a common revisioned cache owner for these three domains; quota ownership
+  and durable mutation/publication interfaces remain outstanding. Seven overall
+  items remain: H02, H03, H04, H07, H11, S01 and S02.

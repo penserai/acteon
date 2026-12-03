@@ -247,15 +247,23 @@ So a quiet system pays an O(1) version check per tick instead of a
 full state-store scan — the expensive rebuild happens only when a
 silence actually changed.
 
+Refreshes capture the local cache generation before scanning and re-read the
+durable version afterward. A concurrent local edit or a changed durable version
+discards the scan and retries on a later tick. This prevents an older scan from
+restoring an expired silence or overwriting a newly accepted local change.
+Storage/version-read failures preserve the current cache.
+
 | Setting | Default | Description |
 |---|---|---|
 | `background.enable_silence_sync` | `true` | Enable periodic silence cache refresh from the state store |
 | `background.silence_sync_interval_seconds` | `10` | How often to refresh |
 
 For production HA deployments, leave `enable_silence_sync` enabled.
-The 10-second sync interval is the upper bound on how long a silence
-created on instance A will take to start muting dispatches on instance
-B. Disabling sync is only appropriate for single-instance deployments.
+The 10-second interval controls when refresh work starts. Large scans span
+multiple bounded turns; concurrent edits and storage failures can delay
+publication. A failed version bump is repaired by a periodic full reconciliation
+(every 60 sync attempts). The interval is therefore not a propagation deadline.
+Disabling sync is only appropriate for single-instance deployments.
 
 ## Simulation example
 

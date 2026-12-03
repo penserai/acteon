@@ -8,7 +8,12 @@ use std::{sync::Arc, time::Duration};
 
 #[tokio::test]
 async fn read_barriers_distinguish_before_and_after_backend_observation() {
-    for operation in [ReadOperation::Get, ReadOperation::GetVersioned] {
+    for operation in [
+        ReadOperation::Get,
+        ReadOperation::GetVersioned,
+        ReadOperation::ScanByKind,
+        ReadOperation::ScanByKindBounded,
+    ] {
         for timing in [FaultTiming::Before, FaultTiming::After] {
             let store = Arc::new(FaultStore::new(Arc::new(MemoryStateStore::new())));
             let kind = KeyKind::Custom("read_barrier".into());
@@ -24,6 +29,14 @@ async fn read_barriers_distinguish_before_and_after_backend_observation() {
                         .get_versioned(&reading_key)
                         .await
                         .map(|value| value.map(|(raw, _)| raw)),
+                    ReadOperation::ScanByKind => reading_store
+                        .scan_keys_by_kind(reading_key.kind)
+                        .await
+                        .map(|rows| rows.into_iter().next().map(|(_, value)| value)),
+                    ReadOperation::ScanByKindBounded => reading_store
+                        .scan_keys_by_kind_page_bounded(reading_key.kind, None, 10)
+                        .await
+                        .map(|page| page.entries.into_iter().next().map(|(_, value)| value)),
                 }
             });
             tokio::time::timeout(Duration::from_secs(5), reached)

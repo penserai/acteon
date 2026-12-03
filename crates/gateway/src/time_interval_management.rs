@@ -84,11 +84,11 @@ pub fn time_interval_cache_id(namespace: &str, tenant: &str, name: &str) -> Stri
 }
 
 impl Gateway {
-    pub(crate) fn install_time_interval_sync_snapshot(
+    pub(crate) async fn install_time_interval_sync_snapshot(
         &self,
         rows: Vec<(String, String)>,
-        version: i64,
-    ) -> usize {
+        ticket: crate::sync_state::SyncTicket,
+    ) -> Result<usize, GatewayError> {
         let mut cache: IntervalCache = HashMap::new();
         let mut loaded = 0;
         for (_, raw) in rows {
@@ -106,10 +106,16 @@ impl Gateway {
                 .push(interval);
             loaded += 1;
         }
-        *self.time_intervals.write() = cache;
-        self.sync_versions
-            .record(acteon_state::SyncDomain::TimeIntervals, version);
-        loaded
+        let installed = self
+            .configuration
+            .time_intervals
+            .install(self.state.as_ref(), ticket, cache)
+            .await?;
+        Ok(if installed {
+            loaded
+        } else {
+            self.time_interval_cache_size()
+        })
     }
 
     /// Evaluate the matched rule's time-interval references against `now`.
@@ -162,7 +168,7 @@ impl Gateway {
             return TimeIntervalDecision::Proceed;
         }
 
-        let cache = self.time_intervals.read();
+        let cache = self.configuration.time_intervals.read();
 
         // Mute intervals — first match wins. A missing name is
         // fail-open (proceed) but warned so typos show up in logs.
@@ -245,7 +251,7 @@ impl Gateway {
     pub fn upsert_time_interval_cache(&self, interval: TimeInterval) -> Result<(), String> {
         interval.validate()?;
         let namespace = interval.namespace.clone();
-        let mut cache = self.time_intervals.write();
+        let mut cache = self.configuration.time_intervals.write();
         let list = cache.entry(namespace).or_default();
         list.retain(|t| !(t.tenant == interval.tenant && t.name == interval.name));
         list.push(interval);
@@ -254,7 +260,7 @@ impl Gateway {
 
     /// Remove a time interval from the in-memory cache by `(ns, tenant, name)`.
     pub fn remove_time_interval_cache(&self, namespace: &str, tenant: &str, name: &str) {
-        let mut cache = self.time_intervals.write();
+        let mut cache = self.configuration.time_intervals.write();
         if let Some(list) = cache.get_mut(namespace) {
             list.retain(|t| !(t.tenant == tenant && t.name == name));
             if list.is_empty() {
@@ -340,7 +346,7 @@ impl Gateway {
         namespace: Option<&str>,
         tenant: Option<&str>,
     ) -> Vec<TimeInterval> {
-        let cache = self.time_intervals.read();
+        let cache = self.configuration.time_intervals.read();
         cache
             .iter()
             .filter(|(ns, _)| namespace.is_none_or(|n| n == ns.as_str()))
@@ -355,7 +361,12 @@ impl Gateway {
     /// Number of intervals currently in the cache.
     #[must_use]
     pub fn time_interval_cache_size(&self) -> usize {
-        self.time_intervals.read().values().map(Vec::len).sum()
+        self.configuration
+            .time_intervals
+            .read()
+            .values()
+            .map(Vec::len)
+            .sum()
     }
 
     /// Load all time intervals from the state store into the in-memory
@@ -365,31 +376,7 @@ impl Gateway {
     ///
     /// Returns an error only if the underlying scan fails.
     pub async fn load_time_intervals_from_state_store(&self) -> Result<usize, GatewayError> {
-        let entries = self
-            .state
-            .scan_keys_by_kind(KeyKind::TimeInterval)
-            .await
-            .map_err(GatewayError::from)?;
-
-        let mut new_cache: IntervalCache = HashMap::new();
-        let mut loaded = 0usize;
-        for (_key, value) in entries {
-            let Ok(interval) = serde_json::from_str::<TimeInterval>(&value) else {
-                warn!("time interval load: failed to parse record");
-                continue;
-            };
-            if let Err(e) = interval.validate() {
-                warn!(error = %e, "time interval load: skipping invalid record");
-                continue;
-            }
-            new_cache
-                .entry(interval.namespace.clone())
-                .or_default()
-                .push(interval);
-            loaded += 1;
-        }
-        *self.time_intervals.write() = new_cache;
-        Ok(loaded)
+        self.refresh_time_intervals(true).await
     }
 
     /// Periodic sync entry point for the background processor: refresh the
@@ -404,22 +391,20 @@ impl Gateway {
     ///
     /// Returns an error only if the underlying scan fails.
     pub async fn sync_time_intervals_from_store(&self) -> Result<usize, GatewayError> {
-        let version = acteon_state::read_sync_version(
-            self.state.as_ref(),
-            acteon_state::SyncDomain::TimeIntervals,
-        )
-        .await
-        .unwrap_or(0);
-        if !self
-            .sync_versions
-            .should_sync(acteon_state::SyncDomain::TimeIntervals, version)
-        {
+        self.refresh_time_intervals(false).await
+    }
+
+    async fn refresh_time_intervals(&self, force: bool) -> Result<usize, GatewayError> {
+        let Some(ticket) = self
+            .configuration
+            .time_intervals
+            .begin_sync(self.state.as_ref(), force)
+            .await?
+        else {
             return Ok(self.time_interval_cache_size());
-        }
-        let loaded = self.load_time_intervals_from_state_store().await?;
-        self.sync_versions
-            .record(acteon_state::SyncDomain::TimeIntervals, version);
-        Ok(loaded)
+        };
+        let rows = self.state.scan_keys_by_kind(KeyKind::TimeInterval).await?;
+        self.install_time_interval_sync_snapshot(rows, ticket).await
     }
 }
 
