@@ -14,6 +14,7 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOperation {
+    ConditionalBatch,
     Set,
     CheckAndSet,
     CompareAndSwap,
@@ -237,6 +238,30 @@ impl FaultStore {
 
 #[async_trait::async_trait]
 impl StateStore for FaultStore {
+    async fn conditional_batch(
+        &self,
+        batch: &[crate::ConditionalMutation<'_>],
+    ) -> Result<bool, StateError> {
+        crate::batch::validate_batch(batch)?;
+        let key = batch[0].key;
+        self.interrupt(
+            key,
+            WriteOperation::ConditionalBatch.into(),
+            FaultTiming::Before,
+        )
+        .await?;
+        let applied = self.inner.conditional_batch(batch).await?;
+        if applied {
+            self.interrupt(
+                key,
+                WriteOperation::ConditionalBatch.into(),
+                FaultTiming::After,
+            )
+            .await?;
+        }
+        Ok(applied)
+    }
+
     async fn scan_due_page_bounded(
         &self,
         index: crate::DueIndex,

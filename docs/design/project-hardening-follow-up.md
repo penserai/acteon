@@ -12,7 +12,7 @@ the integrated validation gates below are satisfied.
 | --- | --- | --- | --- |
 | H01 | Literal, exact scope matching for every state scan API | Complete | Memory, Redis, PostgreSQL, DynamoDB conformance for SQL/glob metacharacters in scope, kind, and prefix; real HTTP isolation regression |
 | H02 | Invalid or interrupted static quota reload preserves a coherent configuration | Pending | Invalid-entry regression; complete validation before writes; recoverable revision publication and interrupted-reload tests |
-| H03 | Quota canonical records and discovery converge after interrupted mutation | Pending | Fault injection at create/delete/index boundaries; no enabled but undiscoverable policy; bounded durable repair |
+| H03 | Quota canonical records and discovery converge after interrupted mutation | Complete | Fault injection at create/delete/index boundaries; no enabled but undiscoverable policy; bounded durable repair |
 | H04 | Concurrent template/profile mutations preserve uniqueness and references | Pending | Concurrent create, update/delete, and cross-replica reference tests with version-fenced mutation ownership |
 | H05 | Configuration snapshots cannot replace newer accepted changes | Complete | Barrier-controlled scan/mutation races; templates and profiles installed as one revision |
 | H06 | HTTP and HTTPS share bounded graceful shutdown | Complete | Active request, SSE, TLS handshake and worker shutdown tests under one overall deadline |
@@ -108,3 +108,28 @@ shared state conformance suite, then repair every backend's literal matching.
 - S01 has a common revisioned cache owner for these three domains; quota ownership
   and durable mutation/publication interfaces remain outstanding. Seven overall
   items remain: H02, H03, H04, H07, H11, S01 and S02.
+
+### Atomic quota persistence batch
+
+- H03: canonical quota records and discovery membership now commit in one
+  value/version-fenced transaction on memory, Redis, PostgreSQL and DynamoDB.
+  Updates also advance the discovery revision; cold readers retry a changing
+  revision. Empty indexes retain their revision, protecting deletion and ID reuse.
+- Bounded background repair discovers legacy canonical orphans, preserves
+  existing enforcement policies, and repairs missing/stale membership. Oversized
+  scopes remain durably blocked until deletion and a complete, fenced audit
+  prove they fit the policy cap. Failed or cancelled audits cannot publish a
+  partial result. All replicas must use atomic writers before migration finishes.
+- Eight recovery tests cover interruption before/after commits, lost responses,
+  duplicate creators, ID reuse, repair after restart, oversized scopes and failed
+  audits. Gateway tests exercise production cleanup and fail-closed invalid indexes.
+  Shared batch conformance covers all four backends; Redis additionally tests
+  denied index permissions cannot leave a partial write.
+- Required validation passes: formatting, workspace Clippy, 4,136 workspace tests
+  (54 environment-gated tests ignored), all-target compilation, frontend lint/build,
+  and real Redis/PostgreSQL/DynamoDB store conformance.
+- The first batch is merged in PR #508; shutdown and configuration snapshots were
+  consolidated and merged in PR #509 after all 25 checks passed.
+- Six items remain: H02, H04, H07, H11, S01 and S02. Per-policy atomicity does not
+  yet make a complete static quota file reload atomic, or fence the local quota
+  cache against concurrent edits; those remain explicit follow-up work.

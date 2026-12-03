@@ -31,6 +31,7 @@ fn test_key(kind: KeyKind, id: &str) -> StateKey {
 ///
 /// Returns an error if any conformance test fails.
 pub async fn run_store_conformance_tests(store: &dyn StateStore) -> Result<(), StateError> {
+    batch::run(store).await?;
     literal_scan::run(store).await?;
     test_get_missing(store).await?;
     test_set_and_get(store).await?;
@@ -662,3 +663,4 @@ async fn test_lock_is_held(lock: &dyn DistributedLock) -> Result<(), StateError>
     guard.release().await?;
     Ok(())
 }
+mod batch;

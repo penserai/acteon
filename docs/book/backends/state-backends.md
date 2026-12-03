@@ -4,29 +4,19 @@ State backends provide distributed state management for Acteon. They handle dist
 
 ## StateStore Trait
 
-All state backends implement the `StateStore` trait:
+All state backends implement the
+[`StateStore` trait](https://github.com/penserai/acteon/blob/main/crates/state/state/src/store.rs).
+The trait source defines the exact signatures and atomicity contracts, including
+typed `StateKey` arguments, optional TTLs, bounded pages and conditional commits.
 
-```rust
-#[async_trait]
-pub trait StateStore: Send + Sync + 'static {
-    async fn check_and_set(&self, key: &str, value: &str, ttl: Duration) -> Result<bool>;
-    async fn get(&self, key: &str) -> Result<Option<String>>;
-    async fn set(&self, key: &str, value: &str, ttl: Duration) -> Result<()>;
-    async fn delete(&self, key: &str) -> Result<bool>;
-    async fn increment(&self, key: &str, delta: i64, ttl: Duration) -> Result<i64>;
-    async fn compare_and_swap(&self, key: &str, expected: u64, value: &str, ttl: Duration)
-        -> Result<CasResult>;
-    async fn scan_keys(&self, namespace: &str, tenant: &str, kind: &str, prefix: &str)
-        -> Result<Vec<(String, String)>>;
-    async fn scan_keys_by_kind(&self, kind: &str) -> Result<Vec<(String, String)>>;
-    async fn index_timeout(&self, key: &str, expires_at_ms: i64) -> Result<()>;
-    async fn remove_timeout_index(&self, key: &str) -> Result<()>;
-    async fn get_expired_timeouts(&self, now_ms: i64) -> Result<Vec<String>>;
-    async fn index_chain_ready(&self, key: &str, ready_at_ms: i64) -> Result<()>;
-    async fn remove_chain_ready_index(&self, key: &str) -> Result<()>;
-    async fn get_ready_chains(&self, now_ms: i64) -> Result<Vec<String>>;
-}
-```
+`conditional_batch` checks up to 64 distinct canonical keys and atomically keeps,
+puts or deletes their values. Conditions match absence or an observed raw value
+and version. A conflict changes nothing; a lost acknowledgement can mean the
+whole batch committed. New values are permanent, while unchanged guards retain
+their expiry. Derived discovery indexes participate in the commit; due hints
+remain separate. Custom backends must implement real atomicity: the default
+returns an unsupported-operation error, and sequential writes with compensating
+rollback do not satisfy the contract. Quota mutations require this capability.
 
 ## DistributedLock Trait
 
@@ -54,6 +44,7 @@ pub trait LockGuard: Send + Sync {
 | `get` / `set` | Key-value read/write | Event state, groups |
 | `increment` | Atomic counter | Throttling |
 | `compare_and_swap` | Optimistic concurrency | State transitions |
+| `conditional_batch` | Atomic record/index mutation with exact-value fences | Quota administration and migration repair |
 | `scan_keys` | Key iteration | Event queries |
 | `index_timeout` | Schedule timeout | State machine timeouts |
 | `index_chain_ready` | Schedule chain step | Chain advancement |

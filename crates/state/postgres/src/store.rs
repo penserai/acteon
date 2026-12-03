@@ -10,6 +10,8 @@ use acteon_state::store::{BoundedStateScanPage, CasResult, StateScanPage, StateS
 
 use crate::config::PostgresConfig;
 use crate::migrations;
+#[path = "batch.rs"]
+mod batch;
 
 /// Escape a literal key prefix for SQL `LIKE ... ESCAPE '!'`.
 fn like_prefix(value: &str) -> String {
@@ -181,6 +183,13 @@ fn bounded_page(mut rows: Vec<(String, String, bool)>, limit: usize) -> BoundedS
 
 #[async_trait]
 impl StateStore for PostgresStateStore {
+    async fn conditional_batch(
+        &self,
+        batch: &[acteon_state::ConditionalMutation<'_>],
+    ) -> Result<bool, StateError> {
+        self.commit_batch(batch).await
+    }
+
     async fn delete_with_receipt(
         &self,
         request: acteon_state::DeleteWithReceipt<'_>,

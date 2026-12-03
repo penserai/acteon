@@ -2,6 +2,11 @@
 
 The Redis backend provides fast, distributed state storage with strong mutual exclusion guarantees on a single instance.
 
+Atomic conditional batches require Redis 7 or newer. They preflight command
+permissions and storage/index types before writing, since a Lua command error
+does not roll back earlier commands. A missing required permission therefore
+leaves the entire batch unchanged.
+
 <span class="badge production">Production</span>
 
 ## When to Use

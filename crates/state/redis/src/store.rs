@@ -12,6 +12,8 @@ use crate::config::RedisConfig;
 use crate::key_render::render_key;
 use crate::scripts;
 
+#[path = "batch.rs"]
+mod batch;
 #[path = "bounded_scan.rs"]
 mod bounded_scan;
 
@@ -172,6 +174,13 @@ impl RedisStateStore {
 
 #[async_trait]
 impl StateStore for RedisStateStore {
+    async fn conditional_batch(
+        &self,
+        batch: &[acteon_state::ConditionalMutation<'_>],
+    ) -> Result<bool, StateError> {
+        self.commit_batch(batch).await
+    }
+
     async fn delete_with_receipt(
         &self,
         request: acteon_state::DeleteWithReceipt<'_>,

@@ -11,6 +11,8 @@ use acteon_state::store::{BoundedStateScanPage, CasResult, StateScanPage, StateS
 use crate::config::DynamoConfig;
 use crate::table::{build_pk, build_sk};
 
+#[path = "batch.rs"]
+mod batch;
 #[path = "deletion.rs"]
 mod deletion;
 #[path = "due.rs"]
@@ -178,6 +180,13 @@ impl DynamoStateStore {
 
 #[async_trait]
 impl StateStore for DynamoStateStore {
+    async fn conditional_batch(
+        &self,
+        batch: &[acteon_state::ConditionalMutation<'_>],
+    ) -> Result<bool, StateError> {
+        self.commit_batch(batch).await
+    }
+
     async fn delete_with_receipt(
         &self,
         request: acteon_state::DeleteWithReceipt<'_>,

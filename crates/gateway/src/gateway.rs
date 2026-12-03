@@ -12445,6 +12445,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_or_blocked_quota_indexes_fail_closed_before_provider_execution() {
+        for raw in [
+            "{invalid}".to_owned(),
+            serde_json::json!({"format": "acteon.quota-index.blocked.v1", "namespace": "notifications",
+                "tenant": "tenant-1", "ids": []}).to_string(),
+            serde_json::to_string(&vec!["policy"; acteon_core::MAX_POLICIES_PER_BUCKET + 1]).unwrap(),
+        ] {
+            let gw = build_gateway_with_quota(vec![]);
+            gw.state_store().set(&acteon_state::quotas::index_key("notifications", "tenant-1"), &raw, None).await.unwrap();
+            assert!(matches!(gw.dispatch(test_action(), None).await, Err(crate::GatewayError::Configuration(_))));
+            assert_eq!(gw.metrics().snapshot().executed, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_repairs_a_legacy_orphan_before_cold_quota_enforcement() {
+        let policy = make_quota_policy(
+            "notifications",
+            "tenant-1",
+            1,
+            acteon_core::QuotaWindow::Hourly,
+            acteon_core::OverageBehavior::Block,
+            true,
+        );
+        let gw = Arc::new(build_gateway_with_quota(vec![]));
+        gw.state_store()
+            .set(
+                &acteon_state::quotas::policy_key(&policy.id),
+                &serde_json::to_string(&policy).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let (_, rx) = tokio::sync::mpsc::channel(1);
+        let mut processor = crate::BackgroundProcessor::new(
+            crate::BackgroundConfig::default(),
+            gw.group_manager(),
+            gw.state_store().clone(),
+            gw.metrics_arc(),
+            vec![],
+            rx,
+        )
+        .with_gateway(gw.clone());
+        processor.tick(crate::BackgroundJob::Cleanup).await.unwrap();
+        assert!(matches!(
+            gw.dispatch(test_action(), None).await.unwrap(),
+            ActionOutcome::Executed(_)
+        ));
+        assert!(matches!(
+            gw.dispatch(test_action(), None).await.unwrap(),
+            ActionOutcome::QuotaExceeded { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn quota_passes_through_when_no_policy() {
         // Build a gateway with no quota policies at all.
         let gw = build_gateway_with_quota(vec![]);
