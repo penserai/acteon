@@ -13,14 +13,14 @@
 //! `(namespace, tenant, provider, principal, per_principal)` so the
 //! same TOML entry reloaded twice is a no-op rather than a duplicate.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use acteon_core::{OverageBehavior, QuotaPolicy, QuotaWindow};
 use acteon_gateway::Gateway;
-use acteon_state::{KeyKind, StateStore};
+use acteon_state::StateStore;
 use chrono::Utc;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -31,9 +31,9 @@ use uuid::Uuid;
 /// Label key marking a policy as loaded from the TOML loader. The
 /// reconcile step only deletes records carrying this label, so
 /// API-managed quotas are never collaterally removed.
-pub const SOURCE_LABEL_KEY: &str = "_source";
+pub use acteon_state::quotas::STATIC_SOURCE_LABEL_KEY as SOURCE_LABEL_KEY;
 /// Label value paired with [`SOURCE_LABEL_KEY`].
-pub const SOURCE_LABEL_TOML: &str = "toml";
+pub use acteon_state::quotas::STATIC_SOURCE_LABEL_VALUE as SOURCE_LABEL_TOML;
 
 /// Project-specific UUID namespace used to derive deterministic
 /// policy IDs from scope tuples. Chosen once and stable forever — do
@@ -211,156 +211,22 @@ async fn reload_contents(
     reconcile(policies, gateway, state).await
 }
 
-/// Reconcile the given set of TOML-derived policies against the
-/// gateway + state store. Adds/updates entries in the set, deletes
-/// TOML-tagged records that are no longer present.
+/// Atomically publish a fully validated static quota manifest, preserving
+/// API-managed policies. Oversized replacements are rejected before any write.
 pub async fn reconcile(
     desired: Vec<QuotaPolicy>,
     gateway: &Arc<Gateway>,
     state: &Arc<dyn StateStore>,
 ) -> Result<ReconcileReport, String> {
-    validate_manifest(&desired)?;
-    let desired_ids: HashSet<String> = desired.iter().map(|p| p.id.clone()).collect();
-
-    // Snapshot existing TOML-tagged records before mutating, so the
-    // delete pass only considers stale ones.
-    let existing_toml = load_existing_toml_ids(state.as_ref()).await?;
-
-    // Upsert desired policies into the state store and the gateway's
-    // in-memory bucket. The state-store write also fixes up the
-    // per-(ns, tenant) index so the gateway cold-path loader can find
-    // the record.
-    let mut upserted = 0usize;
-    for policy in desired {
-        write_policy(state.as_ref(), &policy).await?;
-        let gw = gateway.as_ref();
-        gw.invalidate_quota_scope(&policy.namespace, &policy.tenant);
-
-        upserted += 1;
-    }
-
-    // Delete TOML-tagged records that are no longer in the desired
-    // set. This must run AFTER the upserts so an in-place edit (same
-    // id) never traverses a deleted state.
-    let mut deleted = 0usize;
-    for existing in existing_toml {
-        if !desired_ids.contains(&existing.id) {
-            delete_policy(state.as_ref(), &existing).await?;
-            let gw = gateway.as_ref();
-            gw.invalidate_quota_scope(&existing.namespace, &existing.tenant);
-
-            deleted += 1;
-        }
-    }
-
+    let publication = acteon_state::quotas::publish_static_manifest(state.as_ref(), &desired)
+        .await
+        .map_err(|error| error.to_string())?;
+    gateway.invalidate_quota_cache();
     Ok(ReconcileReport {
-        upserted,
-        deleted,
+        upserted: publication.upserted,
+        deleted: publication.deleted,
         skipped: 0,
     })
-}
-
-/// Complete file validation must precede every persistence or cache effect.
-/// A malformed entry is not a request to delete its previous policy.
-fn validate_manifest(policies: &[QuotaPolicy]) -> Result<(), String> {
-    let mut ids = HashSet::new();
-    let mut scopes = HashSet::new();
-    let mut buckets = HashMap::<_, usize>::new();
-    for policy in policies {
-        policy.validate_scope()?;
-        if policy.window.duration_seconds() > acteon_core::quota::MAX_WINDOW_SECONDS {
-            return Err(format!(
-                "quota {} window exceeds the supported duration",
-                policy.id
-            ));
-        }
-        if policy.labels.get(SOURCE_LABEL_KEY).map(String::as_str) != Some(SOURCE_LABEL_TOML) {
-            return Err(format!(
-                "quota {} is not owned by static configuration",
-                policy.id
-            ));
-        }
-        if !ids.insert(&policy.id) {
-            return Err(format!("duplicate static quota ID: {}", policy.id));
-        }
-        if !scopes.insert((
-            &policy.namespace,
-            &policy.tenant,
-            &policy.provider,
-            &policy.principal,
-            policy.per_principal,
-        )) {
-            return Err(format!(
-                "duplicate static quota enforcement scope for {}",
-                policy.id
-            ));
-        }
-        let count = buckets
-            .entry((&policy.namespace, &policy.tenant))
-            .or_default();
-        *count += 1;
-        if *count > acteon_core::MAX_POLICIES_PER_BUCKET {
-            return Err(format!(
-                "static quota bucket exceeds the {} policy cap",
-                acteon_core::MAX_POLICIES_PER_BUCKET
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Minimal projection of an existing record used by the reconcile
-/// delete pass.
-#[derive(Debug, Clone)]
-struct ExistingPolicyRef {
-    id: String,
-    namespace: String,
-    tenant: String,
-}
-
-async fn load_existing_toml_ids(state: &dyn StateStore) -> Result<Vec<ExistingPolicyRef>, String> {
-    let scanned = state
-        .scan_keys_by_kind(KeyKind::Quota)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    for (_key, raw) in scanned {
-        // Index entries are JSON arrays of ids and don't deserialize
-        // as a QuotaPolicy — skip them silently.
-        let Ok(policy) = serde_json::from_str::<QuotaPolicy>(&raw) else {
-            continue;
-        };
-        if policy.labels.get(SOURCE_LABEL_KEY).map(String::as_str) == Some(SOURCE_LABEL_TOML) {
-            out.push(ExistingPolicyRef {
-                id: policy.id,
-                namespace: policy.namespace,
-                tenant: policy.tenant,
-            });
-        }
-    }
-    Ok(out)
-}
-
-/// Persist a policy to the state store and update the per-tenant
-/// index. The index format mirrors `api/quotas.rs` so the gateway
-/// cold-path loader picks it up identically to API-created records.
-async fn write_policy(state: &dyn StateStore, policy: &QuotaPolicy) -> Result<(), String> {
-    crate::quota_operations::upsert(state, policy)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn delete_policy(state: &dyn StateStore, p: &ExistingPolicyRef) -> Result<(), String> {
-    crate::quota_operations::delete_canonical(
-        state,
-        &p.id,
-        &p.namespace,
-        &p.tenant,
-        Some((SOURCE_LABEL_KEY, SOURCE_LABEL_TOML)),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(())
 }
 
 /// Background file watcher mirroring [`crate::auth::watcher::AuthWatcher`].
@@ -480,6 +346,7 @@ fn is_relevant_event(kind: EventKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use acteon_state::KeyKind;
 
     fn runtime() -> (Arc<Gateway>, Arc<dyn StateStore>) {
         let store: Arc<dyn StateStore> = Arc::new(acteon_state_memory::MemoryStateStore::new());

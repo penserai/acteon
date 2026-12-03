@@ -383,14 +383,32 @@ returns HTTP 409 when contention remains beyond the bounded retry window.
 Each individual policy mutation commits the canonical record and its tenant
 index atomically, using both the observed version and raw value as a fence.
 Empty indexes retain their version. A lost response can leave the complete
-operation committed; inspect the policy before retrying. A multi-policy static
-file reload remains a separate reconciliation operation.
+operation committed; inspect the policy before retrying.
 
 Static files are validated in full before reconciliation starts. Invalid windows,
 duplicate IDs/scopes, too many policies in a bucket, and unknown TOML fields reject
 the complete file; entries are never silently skipped. Use `quotas = []` to
 explicitly remove the file-managed set. The legacy `skipped` report field remains
 present for compatibility and is zero for successful reloads.
+
+A static reload publishes its entire replacement in one transaction, including
+canonical policies, affected tenant indexes and a shared catalog revision.
+Concurrent API changes and competing reloads invalidate the observed revision
+and retry the plan. API-managed policies remain in the resulting indexes.
+Unchanged static records preserve their timestamps, so retrying a lost reload
+response is safe. Upgrade all replicas to publication-aware writers before
+relying on complete static-set replacement during concurrent reloads.
+
+The portable transaction budget is **64 keys**: changed/deleted policy records,
+affected indexes, and one publication revision. A replacement exceeding this
+budget fails before any writes. This limits the size of a single change, not the
+total catalog: large existing catalogs still support small edits. For a large
+replacement, publish successive complete files, each retaining policies that
+are not being changed or removed in that step. For example, adding 31 policies
+in distinct new tenant scopes needs 63 keys; adding 32 needs 65 and is rejected.
+
+The `_source` label is reserved. API creation cannot assign it, and label updates
+preserve an existing static policy's source. Ordinary labels remain editable.
 
 The background cleanup worker performs bounded repair of legacy canonical rows
 left outside their indexes by older writers. Repairs survive restart because the

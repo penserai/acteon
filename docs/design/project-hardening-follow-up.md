@@ -11,7 +11,7 @@ the integrated validation gates below are satisfied.
 | ID | Required outcome | Status | Acceptance evidence required |
 | --- | --- | --- | --- |
 | H01 | Literal, exact scope matching for every state scan API | Complete | Memory, Redis, PostgreSQL, DynamoDB conformance for SQL/glob metacharacters in scope, kind, and prefix; real HTTP isolation regression |
-| H02 | Invalid or interrupted static quota reload preserves a coherent configuration | In progress | Invalid-entry regression; complete validation before writes; recoverable revision publication and interrupted-reload tests |
+| H02 | Invalid or interrupted static quota reload preserves a coherent configuration | Complete | Invalid-entry regression; complete validation before writes; recoverable revision publication and interrupted-reload tests |
 | H03 | Quota canonical records and discovery converge after interrupted mutation | Complete | Fault injection at create/delete/index boundaries; no enabled but undiscoverable policy; bounded durable repair |
 | H04 | Concurrent template/profile mutations preserve uniqueness and references | Pending | Concurrent create, update/delete, and cross-replica reference tests with version-fenced mutation ownership |
 | H05 | Configuration snapshots cannot replace newer accepted changes | Complete | Barrier-controlled scan/mutation races; templates and profiles installed as one revision |
@@ -156,3 +156,44 @@ shared state conformance suite, then repair every backend's literal matching.
 - Required validation passes: formatting, workspace Clippy, 4,145 workspace
   tests (54 environment-gated tests ignored), all-target compilation and frontend
   lint/build. Quota JSON/API contracts remain unchanged.
+
+### Atomic static quota publication
+
+- H02: the complete static replacement now commits canonical records, affected
+  indexes and a catalog revision in one transaction. All quota CRUD participates
+  in that revision. Competing reloads and API edits invalidate stale plans;
+  index revisions captured before canonical reads also preserve membership from
+  older atomic API writers. Full static-set replacement requires all replicas
+  to use publication-aware writers.
+- The portable limit is 64 changed/guarded keys per replacement, including its
+  publication revision. Oversized changes fail before writing; this is a change
+  budget, not a total catalog limit. Successive complete manifests can stage a
+  larger replacement. This explicit bound replaces partial commits on failure.
+- Reload retries preserve unchanged timestamps and API-managed policies. The
+  reserved `_source` label cannot be assigned or changed by API callers; ordinary
+  label edits preserve static ownership. Local publication invalidates every
+  quota bucket under one cache generation.
+- Eight publication tests cover failures before/after commit, lost responses,
+  competing reloads, modern/older API writers, late conflicts, oversized changes,
+  corrupted revisions and restoring API-editable fields. Additional cache/HTTP
+  tests cover full invalidation and ownership labels. Shared state conformance
+  exercises static replacement and API-policy preservation on all four backends.
+- Required checks pass: formatting, workspace Clippy, 4,155 tests (54
+  environment-gated tests ignored), all-target compilation and frontend lint/build.
+  Real Redis/PostgreSQL/DynamoDB conformance and route/permission/fixture inventory
+  checks pass. Inventory checks alone remain insufficient for S02 completion.
+- Five items remain: H04, H07, H11, S01 and S02.
+
+### Follow-up implementation constraints
+
+- H04/S01: references must be checked against durable template/profile state and
+  fenced with the mutation. After a durable edit, publish a coherent catalog;
+  delayed responses must not replay older local cache patches over newer edits.
+- S01: distinguish authoritative in-process builder policies from expiring
+  distributed quota cache entries. Review local-only policy lifetime and bounded
+  negative caching while completing source ownership.
+- H11: administrative quota listing must remain usable for oversized/blocked
+  legacy buckets, so operators can discover and delete excess policies. Reusing
+  the bounded enforcement loader alone would break this recovery path.
+- H07: preserve original identity and failure time across inspection, decryption,
+  claim expiration and replay; acknowledge only after a recoverable outcome.

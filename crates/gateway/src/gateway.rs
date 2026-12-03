@@ -1539,6 +1539,12 @@ impl Gateway {
         self.configuration.quotas.invalidate(namespace, tenant);
     }
 
+    /// Invalidate all buckets under one publication generation after an atomic
+    /// static configuration replacement. In-flight reads cannot reinstall them.
+    pub fn invalidate_quota_cache(&self) {
+        self.configuration.quotas.invalidate_all();
+    }
+
     /// Remove a single quota policy from its `(namespace, tenant)`
     /// bucket by its `id`. Returns the removed policy if it existed.
     /// The enclosing bucket is dropped if it becomes empty so that

@@ -1156,6 +1156,76 @@ async fn static_quota_reload_scope_conflict_leaves_no_orphan_policy() {
 }
 
 #[tokio::test]
+async fn quota_api_labels_cannot_change_static_configuration_ownership() {
+    let state = build_test_state(vec![]);
+    let gateway = state.gateway.clone();
+    let store = gateway.state_store().clone();
+    let app = build_app(state);
+    let response = app.clone().oneshot(Request::builder().method("POST").uri("/v1/quotas")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"max_actions":10,"window":"daily","overage_behavior":"block","labels":{"_source":"toml"}}"#)).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let parsed: acteon_server::quotas_loader::StaticQuotaFile = toml::from_str(
+        r#"
+        [[quotas]]
+        namespace = "default"
+        tenant = "default"
+        max_actions = 10
+        window = "daily"
+        overage_behavior = "block"
+    "#,
+    )
+    .unwrap();
+    let policy = acteon_server::quotas_loader::entry_to_policy(parsed.quotas[0].clone()).unwrap();
+    let id = policy.id.clone();
+    acteon_server::quotas_loader::reconcile(vec![policy], &gateway, &store)
+        .await
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/quotas/{id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"labels":{"_source":"api"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/quotas/{id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"labels":{"team":"ops"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = acteon_state::quotas::load(store.as_ref(), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.labels.get("_source").unwrap(), "toml");
+    assert_eq!(updated.labels.get("team").unwrap(), "ops");
+    let report = acteon_server::quotas_loader::reconcile(vec![], &gateway, &store)
+        .await
+        .unwrap();
+    assert_eq!(report.deleted, 1);
+    assert!(
+        acteon_state::quotas::load(store.as_ref(), &id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn quota_structured_windows_and_behaviors_match_native_client_contracts() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../clients/contract-fixtures/quotas.json"

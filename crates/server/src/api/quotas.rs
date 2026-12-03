@@ -299,7 +299,18 @@ fn apply_quota_update(policy: &mut QuotaPolicy, req: &UpdateQuotaRequest) -> Res
         policy.description = Some(description.clone());
     }
     if let Some(ref labels) = req.labels {
+        let source_key = acteon_state::quotas::STATIC_SOURCE_LABEL_KEY;
+        let source = policy.labels.get(source_key).cloned();
+        if labels
+            .get(source_key)
+            .is_some_and(|value| Some(value) != source.as_ref())
+        {
+            return Err("the _source quota label is read-only".into());
+        }
         policy.labels.clone_from(labels);
+        if let Some(source) = source {
+            policy.labels.insert(source_key.into(), source);
+        }
     }
     policy.validate_scope()
 }
@@ -426,6 +437,15 @@ pub async fn create_quota(
         return error_response(
             StatusCode::BAD_REQUEST,
             "max_actions must be greater than 0",
+        );
+    }
+    if req
+        .labels
+        .contains_key(acteon_state::quotas::STATIC_SOURCE_LABEL_KEY)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "the _source quota label is reserved for static configuration",
         );
     }
 
@@ -633,6 +653,7 @@ pub async fn get_quota(
         (status = 400, description = "Validation error", body = ErrorResponse),
         (status = 422, description = "Unknown or immutable update field"),
         (status = 404, description = "Not found", body = ErrorResponse),
+        (status = 409, description = "Concurrent mutation or enforcement scope conflict", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
@@ -701,7 +722,7 @@ pub async fn update_quota(
         );
     };
 
-    // Update gateway (uses interior mutability via RwLock).
+    // Reload the complete bucket through the configuration owner.
     let gw = state.gateway.as_ref();
     gw.invalidate_quota_scope(&policy.namespace, &policy.tenant);
 

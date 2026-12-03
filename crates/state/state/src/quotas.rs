@@ -13,6 +13,11 @@ const BLOCKED_FORMAT: &str = "acteon.quota-index.blocked.v1";
 
 mod repair;
 pub use repair::QuotaRepairProgress;
+mod reload;
+pub use reload::{
+    STATIC_SOURCE_LABEL_KEY, STATIC_SOURCE_LABEL_VALUE, StaticQuotaPublication,
+    publish_static_manifest, validate_static_manifest,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum QuotaMutationError {
@@ -241,6 +246,14 @@ fn same_scope(a: &QuotaPolicy, b: &QuotaPolicy) -> bool {
         && a.per_principal == b.per_principal
 }
 
+fn same_identity_scope(a: &QuotaPolicy, b: &QuotaPolicy) -> bool {
+    a.id == b.id
+        && a.namespace == b.namespace
+        && a.tenant == b.tenant
+        && a.provider == b.provider
+        && a.principal == b.principal
+}
+
 async fn planned_index(
     store: &dyn StateStore,
     policy: &QuotaPolicy,
@@ -289,6 +302,7 @@ pub async fn create(
     let key = policy_key(&policy.id);
     let raw = serde_json::to_string(policy)?;
     for _ in 0..CAS_ATTEMPTS {
+        let revision = reload::catalog_revision(store).await?;
         if store.get(&key).await?.is_some() {
             return Err(QuotaMutationError::Conflict(format!(
                 "quota policy ID already exists: {}",
@@ -308,6 +322,7 @@ pub async fn create(
                     condition: index.condition(),
                     change: BatchChange::Put(&payload),
                 },
+                revision.mutation(),
             ])
             .await?
         {
@@ -329,12 +344,7 @@ pub async fn replace_observed(
         .validate_scope()
         .map_err(QuotaMutationError::Invalid)?;
     let existing: QuotaPolicy = serde_json::from_str(raw)?;
-    if existing.id != policy.id
-        || existing.namespace != policy.namespace
-        || existing.tenant != policy.tenant
-        || existing.provider != policy.provider
-        || existing.principal != policy.principal
-    {
+    if !same_identity_scope(&existing, policy) {
         return Err(QuotaMutationError::Conflict(format!(
             "quota policy {} cannot change its enforcement scope",
             policy.id
@@ -342,6 +352,7 @@ pub async fn replace_observed(
     }
     let key = policy_key(&policy.id);
     let replacement = serde_json::to_string(policy)?;
+    let revision = reload::catalog_revision(store).await?;
     let (index, payload) = planned_index(store, policy).await?;
     // Always advance the index version, even when membership is unchanged.
     // This also gives readers a revision fence covering policy content updates.
@@ -360,6 +371,7 @@ pub async fn replace_observed(
                 condition: index.condition(),
                 change: BatchChange::Put(&payload),
             },
+            revision.mutation(),
         ])
         .await?)
 }
@@ -403,6 +415,7 @@ pub async fn delete_canonical(
 ) -> Result<Option<QuotaPolicy>, QuotaMutationError> {
     let key = policy_key(id);
     for _ in 0..CAS_ATTEMPTS {
+        let revision = reload::catalog_revision(store).await?;
         let Some((raw, version)) = store.get_versioned(&key).await? else {
             return Ok(None);
         };
@@ -445,6 +458,7 @@ pub async fn delete_canonical(
                     condition: index.condition(),
                     change: BatchChange::Put(&payload),
                 },
+                revision.mutation(),
             ])
             .await?
         {

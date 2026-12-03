@@ -85,6 +85,12 @@ impl QuotaCache {
         snapshot.buckets.remove(&format!("{namespace}:{tenant}"));
     }
 
+    pub(crate) fn invalidate_all(&self) {
+        let mut snapshot = self.snapshot.write();
+        snapshot.generation += 1;
+        snapshot.buckets.clear();
+    }
+
     pub(crate) async fn load(
         &self,
         store: &dyn StateStore,

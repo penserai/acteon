@@ -223,3 +223,55 @@ async fn ttl_refresh_and_overlapping_reads_preserve_complete_buckets() {
     resume.send(()).unwrap();
     assert_eq!(pending.await.unwrap()[0].max_actions, 2);
 }
+
+#[tokio::test]
+async fn full_publication_invalidation_fences_inflight_reads_and_all_warm_buckets() {
+    let inner = Arc::new(MemoryStateStore::new());
+    let first = policy("first");
+    let mut second = policy("second");
+    second.tenant = "other".into();
+    quotas::create(inner.as_ref(), &first).await.unwrap();
+    quotas::create(inner.as_ref(), &second).await.unwrap();
+    let store = Arc::new(FaultStore::new(inner.clone()));
+    let cache = Arc::new(QuotaCache::new(HashMap::new()));
+    cache
+        .load(store.as_ref(), "ns", "tenant", Utc::now())
+        .await
+        .unwrap();
+    let (reached, resume) = store
+        .pause_read_after_matches(
+            KeyKind::Quota,
+            ReadOperation::GetVersioned,
+            FaultTiming::After,
+            1,
+        )
+        .unwrap();
+    let pending = tokio::spawn({
+        let store = store.clone();
+        let cache = cache.clone();
+        async move {
+            cache
+                .load(store.as_ref(), "ns", "other", Utc::now())
+                .await
+                .unwrap()
+        }
+    });
+    reached.await.unwrap();
+    let mut updated = first;
+    updated.max_actions = 1;
+    second.max_actions = 2;
+    quotas::upsert(inner.as_ref(), &updated).await.unwrap();
+    quotas::upsert(inner.as_ref(), &second).await.unwrap();
+    cache.invalidate_all();
+    assert!(cache.all().is_empty());
+    resume.send(()).unwrap();
+    assert_eq!(pending.await.unwrap()[0].max_actions, 2);
+    assert_eq!(
+        cache
+            .load(store.as_ref(), "ns", "tenant", Utc::now())
+            .await
+            .unwrap()[0]
+            .max_actions,
+        1
+    );
+}
