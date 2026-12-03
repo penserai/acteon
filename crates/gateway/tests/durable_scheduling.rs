@@ -23,6 +23,252 @@ fn fixture() -> (Arc<ManualClock>, Arc<MemoryStateStore>, Gateway) {
 }
 
 #[tokio::test]
+async fn scheduled_due_polls_are_bounded_and_hold_their_horizon_until_completion() {
+    use acteon_gateway::{
+        BackgroundConfig, BackgroundJob, BackgroundProcessorBuilder, GatewayMetrics, GroupManager,
+    };
+    let (clock, state, _gateway) = fixture();
+    for index in 0..10 {
+        let id = format!("scheduled-{index:03}");
+        let due = clock.now() + chrono::Duration::seconds(i64::from(index == 9));
+        let action = acteon_core::Action::new("ns", "tenant", "effect", "scheduled", json!({}));
+        let record =
+            json!({"action_id":id,"action":action,"scheduled_for":due,"created_at":clock.now()});
+        state
+            .set(
+                &StateKey::new("ns", "tenant", KeyKind::ScheduledAction, &id),
+                &record.to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        state
+            .index_timeout(
+                &StateKey::new("ns", "tenant", KeyKind::PendingScheduled, id),
+                due.timestamp_millis(),
+            )
+            .await
+            .unwrap();
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let (mut worker, _) = BackgroundProcessorBuilder::new()
+        .clock(clock.clone())
+        .state(state.clone())
+        .group_manager(Arc::new(GroupManager::with_clock(clock.clone())))
+        .metrics(Arc::new(GatewayMetrics::default()))
+        .scheduled_action_channel(tx)
+        .config(BackgroundConfig {
+            enable_scheduled_actions: true,
+            recovery_budget: acteon_state::scan::ScanBudget {
+                max_records: 3,
+                max_pages: 1,
+                page_size: 3,
+                max_duration: Duration::from_secs(10),
+            },
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let mut delivered = std::collections::BTreeSet::new();
+    for expected in [3, 6, 9] {
+        worker.tick(BackgroundJob::ScheduledActions).await.unwrap();
+        while let Ok(event) = rx.try_recv() {
+            assert!(delivered.insert(event.action_id));
+        }
+        assert_eq!(delivered.len(), expected);
+        clock.advance_to(Duration::from_secs(2)).unwrap();
+    }
+    assert!(!delivered.contains("scheduled-009"));
+    for _ in 0..5 {
+        worker.tick(BackgroundJob::ScheduledActions).await.unwrap();
+        while let Ok(event) = rx.try_recv() {
+            assert!(delivered.insert(event.action_id));
+        }
+        if delivered.len() == 10 {
+            break;
+        }
+    }
+    assert_eq!(delivered.len(), 10);
+}
+
+#[tokio::test]
+async fn scheduled_discovery_repair_is_bounded_and_resumes_after_a_write_failure() {
+    use acteon_gateway::{
+        BackgroundConfig, BackgroundJob, BackgroundProcessorBuilder, GatewayMetrics, GroupManager,
+    };
+    use acteon_state::testing::faults::{FaultStore, FaultTiming, WriteOperation};
+
+    let (clock, state, _gateway) = fixture();
+    for index in 0..9 {
+        let id = format!("scheduled-{index:03}");
+        let action = acteon_core::Action::new("ns", "tenant", "effect", "scheduled", json!({}));
+        let record = json!({"action_id":id,"action":action,"scheduled_for":clock.now(),"created_at":clock.now()});
+        state
+            .set(
+                &StateKey::new("ns", "tenant", KeyKind::ScheduledAction, id),
+                &record.to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let fault = Arc::new(FaultStore::new(state.clone()));
+    fault
+        .fail_next(
+            KeyKind::PendingScheduled,
+            WriteOperation::Set,
+            FaultTiming::Before,
+        )
+        .unwrap();
+    let (mut worker, _shutdown) = BackgroundProcessorBuilder::new()
+        .clock(clock.clone())
+        .state(fault)
+        .group_manager(Arc::new(GroupManager::with_clock(clock)))
+        .metrics(Arc::new(GatewayMetrics::default()))
+        .config(BackgroundConfig {
+            enable_scheduled_actions: true,
+            recovery_budget: acteon_state::scan::ScanBudget {
+                max_records: 3,
+                max_pages: 1,
+                page_size: 3,
+                max_duration: Duration::from_secs(1),
+            },
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    assert!(worker.tick(BackgroundJob::Cleanup).await.is_err());
+    assert_eq!(
+        state
+            .scan_keys_by_kind(KeyKind::PendingScheduled)
+            .await
+            .unwrap()
+            .len(),
+        2,
+        "one failed write must not suppress other repairs in the bounded turn"
+    );
+    for expected in [5, 8, 9] {
+        worker.tick(BackgroundJob::Cleanup).await.unwrap();
+        assert_eq!(
+            state
+                .scan_keys_by_kind(KeyKind::PendingScheduled)
+                .await
+                .unwrap()
+                .len(),
+            expected
+        );
+    }
+}
+
+async fn backpressured_scheduled_worker() -> (
+    Arc<MemoryStateStore>,
+    acteon_gateway::BackgroundProcessor,
+    tokio::sync::mpsc::Sender<()>,
+    tokio::sync::mpsc::Receiver<acteon_gateway::background::ScheduledActionDueEvent>,
+) {
+    use acteon_gateway::{
+        BackgroundConfig, BackgroundProcessorBuilder, GatewayMetrics, GroupManager,
+    };
+    let (clock, state, _gateway) = fixture();
+    for index in 0..3 {
+        let id = format!("scheduled-{index:03}");
+        let action = acteon_core::Action::new("ns", "tenant", "effect", "scheduled", json!({}));
+        let record = json!({"action_id":id,"action":action,"scheduled_for":clock.now(),"created_at":clock.now()});
+        state
+            .set(
+                &StateKey::new("ns", "tenant", KeyKind::ScheduledAction, &id),
+                &record.to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        state
+            .index_timeout(
+                &StateKey::new("ns", "tenant", KeyKind::PendingScheduled, id),
+                clock.now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let (worker, shutdown) = BackgroundProcessorBuilder::new()
+        .clock(clock.clone())
+        .state(state.clone())
+        .group_manager(Arc::new(GroupManager::with_clock(clock)))
+        .metrics(Arc::new(GatewayMetrics::default()))
+        .scheduled_action_channel(tx)
+        .config(BackgroundConfig {
+            enable_scheduled_actions: true,
+            recovery_budget: acteon_state::scan::ScanBudget {
+                max_records: 3,
+                max_pages: 1,
+                page_size: 3,
+                max_duration: Duration::from_millis(50),
+            },
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    (state, worker, shutdown, rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_channel_backpressure_is_bounded_without_leasing_unsent_rows() {
+    use acteon_gateway::BackgroundJob;
+    let (state, mut worker, _shutdown, mut rx) = backpressured_scheduled_worker().await;
+    for index in 0..3 {
+        worker.tick(BackgroundJob::ScheduledActions).await.unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().action_id,
+            format!("scheduled-{index:03}")
+        );
+        for pending in index + 1..3 {
+            let raw = state
+                .get(&StateKey::new(
+                    "ns",
+                    "tenant",
+                    KeyKind::ScheduledAction,
+                    format!("scheduled-{pending:03}"),
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert!(
+                record
+                    .get("delivery")
+                    .is_none_or(serde_json::Value::is_null)
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_interrupts_scheduled_capacity_wait_without_claiming_another_record() {
+    use futures::poll;
+    let (state, mut worker, shutdown, mut rx) = backpressured_scheduled_worker().await;
+    let mut running = Box::pin(worker.run());
+    assert!(poll!(&mut running).is_pending());
+    shutdown.send(()).await.unwrap();
+    running.await;
+    assert_eq!(rx.try_recv().unwrap().action_id, "scheduled-000");
+    assert!(rx.try_recv().is_err());
+    for id in ["scheduled-001", "scheduled-002"] {
+        let raw = state
+            .get(&StateKey::new("ns", "tenant", KeyKind::ScheduledAction, id))
+            .await
+            .unwrap()
+            .unwrap();
+        let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            record
+                .get("delivery")
+                .is_none_or(serde_json::Value::is_null)
+        );
+    }
+}
+
+#[tokio::test]
 async fn expired_queue_owner_cannot_heartbeat_complete_or_fail_before_reaping() {
     for operation in ["heartbeat", "complete", "fail"] {
         let (clock, store, gateway) = fixture();
@@ -584,12 +830,12 @@ async fn workflow_restart_preserves_checkpoints_and_fires_sleep_at_exact_deadlin
         )
         .await
         .unwrap();
-    let gw = Arc::new(tokio::sync::RwLock::new(recovered));
+    let gw = Arc::new(recovered);
     let (mut worker, _shutdown) = BackgroundProcessorBuilder::new()
         .clock(clock.clone())
         .state(store)
-        .group_manager(gw.read().await.group_manager())
-        .metrics(gw.read().await.metrics_arc())
+        .group_manager(gw.as_ref().group_manager())
+        .metrics(gw.as_ref().metrics_arc())
         .gateway(gw.clone())
         .config(BackgroundConfig {
             enable_template_sync: false,
@@ -600,8 +846,7 @@ async fn workflow_restart_preserves_checkpoints_and_fires_sleep_at_exact_deadlin
     clock.advance_to(Duration::from_millis(3_999)).unwrap();
     worker.tick(BackgroundJob::ChainAdvance).await.unwrap();
     assert_eq!(
-        gw.read()
-            .await
+        gw.as_ref()
             .get_workflow_execution("ns", "tenant", &execution.execution_id)
             .await
             .unwrap()
@@ -611,7 +856,7 @@ async fn workflow_restart_preserves_checkpoints_and_fires_sleep_at_exact_deadlin
     );
     clock.advance_to(Duration::from_secs(4)).unwrap();
     worker.tick(BackgroundJob::ChainAdvance).await.unwrap();
-    let gw = gw.read().await;
+    let gw = gw.as_ref();
     let resumed = gw
         .get_workflow_execution("ns", "tenant", &execution.execution_id)
         .await

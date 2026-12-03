@@ -138,7 +138,7 @@ pub async fn subscribe(
             let (ns, tenant) = require_ns_tenant(&sub_query)?;
             validate_tenant_access(allowed_tenants.as_ref(), &tenant)?;
 
-            let gateway = state.gateway.read().await;
+            let gateway = state.gateway.as_ref();
             // Bound the state-store fetch — a slow backend would
             // otherwise hold this worker. Translates to 503 instead
             // of an indefinite hang (security review H2).
@@ -156,7 +156,6 @@ pub async fn subscribe(
             })?;
 
             let chain_state = chain_state.ok_or_else(forbidden_or_not_found)?;
-            drop(gateway);
 
             if sub_query.include_history {
                 build_chain_catchup(&chain_state)
@@ -168,7 +167,7 @@ pub async fn subscribe(
             let (_ns, tenant) = require_ns_tenant(&sub_query)?;
             validate_tenant_access(allowed_tenants.as_ref(), &tenant)?;
 
-            let gateway = state.gateway.read().await;
+            let gateway = state.gateway.as_ref();
             // `get_group` is in-memory so a hang is unlikely, but
             // wrap symmetrically with the chain path so the contract
             // is uniform across entity types (security review H2).
@@ -178,7 +177,6 @@ pub async fn subscribe(
             )
             .await
             .map_err(|_| catchup_timeout("group"))?;
-            drop(gateway);
 
             let group = group.ok_or_else(forbidden_or_not_found)?;
             if !identity.can_manage_scope(&group.tenant, &group.namespace) {
@@ -263,10 +261,9 @@ pub async fn subscribe(
     // two subscribes — tokio broadcast::Receiver doesn't replay,
     // and the detector running ahead of or behind the data stream
     // is acceptable as long as both see the terminal event.
-    let gateway = state.gateway.read().await;
+    let gateway = state.gateway.as_ref();
     let rx = gateway.stream_tx().subscribe();
     let detector_rx = gateway.stream_tx().subscribe();
-    drop(gateway);
 
     // 8. Build the filtered SSE stream (catch-up + live).
     let event_stream = super::stream::make_event_stream(rx, allowed_tenants, query, guard, None);
@@ -1156,6 +1153,7 @@ mod tests {
         let now = Utc::now();
         ChainState {
             state_version: None,
+            history_retention: None,
             chain_id: chain_id.into(),
             chain_name: "test-chain".into(),
             origin_action: acteon_core::Action::new(

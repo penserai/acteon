@@ -906,6 +906,8 @@ type RecurringLifecycleRequest struct {
 // (and are enforced by) this policy. Generic and per-provider
 // policies may coexist for the same (Namespace, Tenant) pair.
 type CreateQuotaRequest struct {
+	// Enabled defaults to true when omitted; use a pointer to send false.
+	Enabled  *bool  `json:"enabled,omitempty"`
 	Provider string `json:"provider,omitempty"`
 	// Principal is an optional caller-id scope. When empty, the
 	// policy applies to every caller. When set, only dispatches
@@ -926,11 +928,14 @@ type CreateQuotaRequest struct {
 
 // UpdateQuotaRequest is the request to update a quota policy.
 type UpdateQuotaRequest struct {
-	MaxActions      *int64  `json:"max_actions,omitempty"`
-	Window          *string `json:"window,omitempty"`
-	OverageBehavior *string `json:"overage_behavior,omitempty"`
-	Description     *string `json:"description,omitempty"`
-	Enabled         *bool   `json:"enabled,omitempty"`
+	PerPrincipal *bool `json:"per_principal,omitempty"`
+	// Labels replaces the full set; pointer to an empty map clears labels.
+	Labels          *map[string]string `json:"labels,omitempty"`
+	MaxActions      *int64             `json:"max_actions,omitempty"`
+	Window          *string            `json:"window,omitempty"`
+	OverageBehavior *string            `json:"overage_behavior,omitempty"`
+	Description     *string            `json:"description,omitempty"`
+	Enabled         *bool              `json:"enabled,omitempty"`
 }
 
 // QuotaPolicy represents a quota policy.

@@ -763,6 +763,7 @@ class BusApprovalView:
     produced_offset: int | None
     produced_at: str | None
     envelope: Any
+    delivery_error: str | None = None
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> BusApprovalView:
@@ -786,6 +787,7 @@ class BusApprovalView:
             produced_offset=d.get("produced_offset"),
             produced_at=d.get("produced_at"),
             envelope=d.get("envelope"),
+            delivery_error=d.get("delivery_error"),
         )
 
 

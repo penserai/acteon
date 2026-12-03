@@ -4,6 +4,9 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct BackgroundProcessingConfig {
+    /// Limits for each bounded recovery traversal.
+    #[serde(default)]
+    pub recovery: RecoveryScanConfig,
     /// Whether background processing is enabled.
     #[serde(default = "default_background_enabled")]
     pub enabled: bool,
@@ -100,6 +103,7 @@ pub struct BackgroundProcessingConfig {
 impl Default for BackgroundProcessingConfig {
     fn default() -> Self {
         Self {
+            recovery: RecoveryScanConfig::default(),
             enabled: default_background_enabled(),
             group_flush_interval_seconds: default_group_flush_interval(),
             timeout_check_interval_seconds: default_timeout_check_interval(),
@@ -208,4 +212,37 @@ fn default_recurring_check_interval() -> u64 {
 
 fn default_max_recurring_actions_per_tenant() -> usize {
     100
+}
+
+/// Admission limits for bounded background discovery, separate from effect timeouts.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecoveryScanConfig {
+    pub interval_ms: u64,
+    pub max_records: usize,
+    pub max_pages: usize,
+    pub page_size: usize,
+    pub max_duration_ms: u64,
+}
+impl Default for RecoveryScanConfig {
+    fn default() -> Self {
+        Self {
+            interval_ms: 5_000,
+            max_records: 64,
+            max_pages: 2,
+            page_size: 64,
+            max_duration_ms: 2_000,
+        }
+    }
+}
+impl RecoveryScanConfig {
+    #[must_use]
+    pub fn budget(&self) -> acteon_state::scan::ScanBudget {
+        acteon_state::scan::ScanBudget {
+            max_records: self.max_records,
+            max_pages: self.max_pages,
+            page_size: self.page_size,
+            max_duration: std::time::Duration::from_millis(self.max_duration_ms),
+        }
+    }
 }

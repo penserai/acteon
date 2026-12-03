@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 /** Helper: fill a field that may be a <select> or <input>. Waits for the element to stabilise. */
 async function fillField(page: import('@playwright/test').Page, label: string, value: string) {
@@ -71,6 +71,13 @@ test.describe('Dispatch', () => {
 
   test('form submission works with dry run', async ({ page }) => {
 
+    const submitted: { query: string; body: Record<string, unknown> }[] = []
+    await page.route('**/v1/dispatch?dry_run=true', async route => {
+      expect(route.request().method()).toBe('POST')
+      expect(route.request().headers().authorization).toBe('Bearer browser-key')
+      submitted.push({ query: new URL(route.request().url()).search, body: route.request().postDataJSON() })
+      await route.fulfill({ json: { DryRun: { verdict: 'allow' } } })
+    })
     await fillField(page, 'Provider *', 'slack')
     await fillField(page, 'Action Type *', 'send_message')
 
@@ -82,9 +89,12 @@ test.describe('Dispatch', () => {
     const dispatchBtn = page.getByRole('button', { name: /Dispatch Action/i })
     await dispatchBtn.click()
 
-    // Wait for response
-    await page.waitForTimeout(2000)
-    await expect(page.locator('body')).toBeVisible()
+    await expect(page.getByText('DryRun', { exact: true })).toBeVisible()
+    expect(submitted).toHaveLength(1)
+    expect(submitted[0].query).toBe('?dry_run=true')
+    expect(submitted[0].body).toMatchObject({ provider: 'slack', action_type: 'send_message', payload: { key: 'value' } })
+    expect(submitted[0].body).not.toHaveProperty('namespace')
+    expect(submitted[0].body).not.toHaveProperty('tenant')
   })
 
   test('invalid JSON shows error', async ({ page }) => {

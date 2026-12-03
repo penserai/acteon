@@ -27,6 +27,75 @@ use serde_json::json;
 const NAMESPACE: &str = "ns";
 const TENANT: &str = "tenant";
 
+#[tokio::test]
+async fn pending_repair_keeps_a_leased_cancellation_ticket_until_delivery_finishes() {
+    use acteon_gateway::{BackgroundJob, BackgroundProcessorBuilder};
+    use acteon_state::repair::{RepairQueue, RepairScope};
+    let fixture = Fixture::new();
+    let id = fixture.start().await;
+    *fixture.notifications.acknowledgement_fault.lock().unwrap() = Some(fixture.fault.clone());
+    fixture
+        .gateway
+        .cancel_chain(NAMESPACE, TENANT, &id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(fixture.notifications.calls.load(Ordering::SeqCst), 1);
+    let gateway = Arc::new(fixture.gateway);
+    let (mut worker, _) = BackgroundProcessorBuilder::new()
+        .clock(fixture.clock.clone())
+        .state(fixture.fault.clone())
+        .group_manager(gateway.group_manager())
+        .metrics(gateway.metrics_arc())
+        .gateway(gateway)
+        .build()
+        .unwrap();
+    let queue = RepairQueue::new("chains").unwrap();
+    let scope = RepairScope {
+        namespace: NAMESPACE.into(),
+        tenant: TENANT.into(),
+    };
+    let before = queue
+        .pending_page(fixture.fault.as_ref(), &scope, None, 64)
+        .await
+        .unwrap()
+        .entries
+        .len();
+    assert!(before > 0);
+    worker.tick(BackgroundJob::PendingRepairs).await.unwrap();
+    assert_eq!(fixture.notifications.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        queue
+            .pending_page(fixture.fault.as_ref(), &scope, None, 64)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        before
+    );
+    fixture.clock.advance_to(Duration::from_secs(61)).unwrap();
+    for _ in 0..10 {
+        worker.tick(BackgroundJob::PendingRepairs).await.unwrap();
+        if queue
+            .pending_page(fixture.fault.as_ref(), &scope, None, 64)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+        {
+            break;
+        }
+    }
+    assert_eq!(fixture.notifications.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        queue
+            .pending_page(fixture.fault.as_ref(), &scope, None, 64)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
 struct NotificationProvider {
     unavailable: AtomicBool,
     calls: AtomicUsize,

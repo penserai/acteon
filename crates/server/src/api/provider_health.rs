@@ -22,7 +22,7 @@ pub async fn list_provider_health(
     State(state): State<AppState>,
     axum::Extension(_identity): axum::Extension<crate::auth::identity::CallerIdentity>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     // Run health checks on all registered providers.
     let health_results = gw.check_provider_health().await;

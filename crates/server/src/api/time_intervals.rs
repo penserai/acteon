@@ -257,7 +257,7 @@ pub async fn create_time_interval(
         return error_response(StatusCode::BAD_REQUEST, &e);
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     // Reject duplicates explicitly so create vs update stays clean.
     match gw
@@ -333,7 +333,7 @@ pub async fn list_time_intervals(
         .allowed_tenants()
         .map(|t| t.iter().map(|s| (*s).to_owned()).collect());
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let all = gw.list_time_intervals(params.namespace.as_deref(), tenant.as_deref());
 
     let filtered: Vec<TimeIntervalResponse> = all
@@ -379,7 +379,7 @@ pub async fn get_time_interval(
         (String, String, String),
     >,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let interval = match gw.get_time_interval(&namespace, &tenant, &name).await {
         Ok(Some(i)) => i,
         Ok(None) => {
@@ -443,7 +443,7 @@ pub async fn update_time_interval(
         );
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let mut interval = match gw.get_time_interval(&namespace, &tenant, &name).await {
         Ok(Some(i)) => i,
         Ok(None) => {
@@ -532,7 +532,7 @@ pub async fn delete_time_interval(
         );
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let interval = match gw.get_time_interval(&namespace, &tenant, &name).await {
         Ok(Some(i)) => i,
         Ok(None) => {

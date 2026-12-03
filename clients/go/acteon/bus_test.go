@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -788,5 +789,35 @@ func TestSetBusAgentAdminStateSerdeDropsOptional(t *testing.T) {
 	}
 	if parsed["expires_at"] != expiry {
 		t.Errorf("expires_at: got %v", parsed["expires_at"])
+	}
+}
+
+func TestApprovalFixtureBlockingAndUncertainty(t *testing.T) {
+	data, err := os.ReadFile("../../contract-fixtures/bus-approvals.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Legacy    BusApprovalView             `json:"legacy"`
+		Blocked   BusApprovalView             `json:"blocked"`
+		Uncertain BusApprovalDecisionResponse `json:"uncertain"`
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.Legacy.DeliveryError != nil {
+		t.Fatal("legacy rows must not be blocked")
+	}
+	if fixture.Blocked.DeliveryError == nil || !strings.Contains(*fixture.Blocked.DeliveryError, "approval-envelope") {
+		t.Fatal("refusal lost")
+	}
+	if fixture.Uncertain.Approval.Status != "approving" || fixture.Uncertain.Approval.ProducedOffset != nil {
+		t.Fatal("uncertainty lost")
+	}
+	if fixture.Uncertain.Approval.DecidedBy == nil || *fixture.Uncertain.Approval.DecidedBy != "original-operator" {
+		t.Fatal("decision identity lost")
+	}
+	if fixture.Uncertain.Receipt == nil || fixture.Uncertain.Receipt.Offset != 42 {
+		t.Fatal("receipt lost")
 	}
 }

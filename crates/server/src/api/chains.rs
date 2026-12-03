@@ -228,7 +228,7 @@ pub async fn list_chains(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let status_filter = params.status.as_deref().and_then(parse_status_filter);
 
     match gw
@@ -290,7 +290,7 @@ pub async fn get_chain(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     match gw
         .get_chain_status(&params.namespace, &params.tenant, &chain_id)
@@ -405,7 +405,7 @@ pub async fn cancel_chain(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     match gw
         .cancel_chain(
@@ -484,7 +484,7 @@ pub async fn get_chain_dag(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     // Load the chain state to find the chain name and build the DAG.
     match gw
@@ -539,7 +539,7 @@ pub async fn get_chain_definition_dag(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     match gw.build_chain_dag(&name, None, 0).await {
         Ok(dag) => (StatusCode::OK, Json(dag)).into_response(),
@@ -701,7 +701,7 @@ fn format_failure_policy(policy: &acteon_core::ChainFailurePolicy) -> String {
     )
 )]
 pub async fn list_definitions(State(state): State<AppState>) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let configs = gw.chain_configs();
 
     let definitions: Vec<ChainDefinitionSummary> = configs
@@ -753,7 +753,7 @@ pub async fn get_definition(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     match gw.chain_config(&name) {
         Some(config) => (StatusCode::OK, Json(serde_json::json!(config))).into_response(),
@@ -803,7 +803,7 @@ pub async fn put_definition(
             .into_response();
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     if let Err(errors) = gw.set_chain_config(config.clone()) {
         return (
@@ -865,7 +865,7 @@ pub async fn delete_definition(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     match gw.remove_chain_config(&name) {
         Err(graph_errors) => (
@@ -979,7 +979,7 @@ pub async fn get_chain_history(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     match gw
         .get_chain_status(&params.namespace, &params.tenant, &chain_id)

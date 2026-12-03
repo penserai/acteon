@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use acteon_core::{
@@ -1990,7 +1989,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Pre-warm the embedding topic cache with topics from loaded rules.
     if let Some(ref bridge) = embedding_bridge {
-        let topics: Vec<&str> = gateway
+        let rules = gateway.rule_snapshot();
+        let topics: Vec<&str> = rules
             .rules()
             .iter()
             .flat_map(|r| r.condition.semantic_topics())
@@ -2047,11 +2047,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // Snapshot the SSE broadcast sender before wrapping the gateway in
-    // Arc<RwLock<>>. `.clone()` here only clones the Arc inside the
+    // Snapshot the SSE broadcast sender before sharing the runtime.
+    // `.clone()` here only clones the Arc inside the
     // tokio::broadcast::Sender (cheap, fan-out preserved).
     let bg_stream_tx = gateway.stream_tx().clone();
-    let gateway = Arc::new(RwLock::new(gateway));
+    let gateway = Arc::new(gateway);
 
     // Rules directory hot-reload watcher. Mirrors the auth/quotas
     // pattern: debounced (500ms) notify watcher on the configured
@@ -2073,10 +2073,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let dir = dir_path.clone();
                     async move {
                         info!(directory = %dir.display(), "reloading rules from directory");
-                        let yaml_frontend = YamlFrontend;
-                        let frontends: Vec<&dyn acteon_rules::RuleFrontend> = vec![&yaml_frontend];
-                        let mut gw = gw.write().await;
-                        match gw.load_rules_from_directory(&dir, &frontends) {
+                        match gw
+                            .load_rules_from_directory_async(dir, vec![Arc::new(YamlFrontend)])
+                            .await
+                        {
                             Ok(count) => info!(count, "rules reloaded"),
                             Err(e) => warn!(error = %e, "rules reload failed"),
                         }
@@ -2086,9 +2086,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     // Snapshot the Arc<GatewayMetrics> at startup so hot-path metric
-    // increments can skip the gateway RwLock entirely. The inner
+    // increments share the same counters. The inner
     // counters are AtomicU64 — no lock needed once we hold the Arc.
-    let gateway_metrics = gateway.read().await.metrics_arc();
+    let gateway_metrics = gateway.as_ref().metrics_arc();
 
     // A2A push-notification delivery worker (Phase 4.2). Subscribes
     // to the gateway's stream broadcast and POSTs every A2A task
@@ -2096,8 +2096,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // here, after the gateway is wrapped but before any handlers can
     // emit events, so the subscriber misses nothing.
     let _a2a_push_worker = {
-        let state_store = gateway.read().await.state_store().clone();
-        let rx = gateway.read().await.stream_tx().subscribe();
+        let state_store = gateway.as_ref().state_store().clone();
+        let rx = gateway.as_ref().stream_tx().subscribe();
         let worker = acteon_server::api::a2a_push_worker::PushDeliveryWorker::new(
             state_store,
             acteon_http::GuardedClient::from_builder(
@@ -2113,8 +2113,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Spawn background processor for group flushing and timeout processing.
     // This must be after gateway Arc is created so handlers can dispatch notifications.
-    let _background_shutdown_tx = if config.background.enabled {
+    let background_processor = if config.background.enabled {
         let bg_config = BackgroundConfig {
+            recovery_budget: config.background.recovery.budget(),
+            repair_interval: Duration::from_millis(config.background.recovery.interval_ms),
             group_flush_interval: Duration::from_secs(
                 config.background.group_flush_interval_seconds,
             ),
@@ -2170,10 +2172,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (recurring_action_tx, mut recurring_action_rx) = tokio::sync::mpsc::channel(100);
 
         let mut bg_builder = BackgroundProcessorBuilder::new()
-            .clock(gateway.read().await.clock())
+            .clock(gateway.as_ref().clock())
             .gateway(Arc::clone(&gateway))
             .config(bg_config)
-            .metrics(gateway.read().await.metrics_arc())
+            .metrics(gateway.as_ref().metrics_arc())
             .group_manager(Arc::clone(&group_manager))
             .state(Arc::clone(&store))
             .group_flush_channel(flush_tx)
@@ -2203,7 +2205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Give the stale-task reaper the gateway's compliance-decorated
         // audit store so reaped A2A tasks land on the same hash chain
         // as action records.
-        if let Some(audit) = gateway.read().await.audit_store() {
+        if let Some(audit) = gateway.as_ref().audit_store() {
             bg_builder = bg_builder.audit(audit);
         }
 
@@ -2212,7 +2214,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| format!("failed to build background processor: {e}"))?;
 
         // Spawn the background processor.
-        tokio::spawn(async move {
+        let processor_handle = tokio::spawn(async move {
             processor.run().await;
         });
 
@@ -2263,7 +2265,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(|| "webhook".to_string());
 
                 // Emit SSE stream event for the group flush.
-                let gw = flush_gateway.read().await;
+                let gw = flush_gateway.as_ref();
                 let _ = gw.stream_tx().send(StreamEvent {
                     id: uuid::Uuid::now_v7().to_string(),
                     timestamp: chrono::Utc::now(),
@@ -2288,7 +2290,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     action_type: None,
                     action_id: None,
                 });
-                drop(gw);
 
                 let action = Action::new(
                     namespace.as_str(),
@@ -2299,7 +2300,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
 
                 // Dispatch the notification through the gateway.
-                let gw = flush_gateway.read().await;
+                let gw = flush_gateway.as_ref();
                 match gw.dispatch_precounted_action(action).await {
                     Ok(outcome) => {
                         info!(
@@ -2339,7 +2340,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
 
                 // Emit SSE stream event for the timeout.
-                let gw = timeout_gateway.read().await;
+                let gw = timeout_gateway.as_ref();
                 let _ = gw.stream_tx().send(StreamEvent {
                     id: uuid::Uuid::now_v7().to_string(),
                     timestamp: chrono::Utc::now(),
@@ -2354,7 +2355,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     action_type: None,
                     action_id: None,
                 });
-                drop(gw);
 
                 // Build a timeout notification action.
                 let timeout_payload = serde_json::json!({
@@ -2374,7 +2374,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
 
                 // Dispatch the notification through the gateway.
-                let gw = timeout_gateway.read().await;
+                let gw = timeout_gateway.as_ref();
                 match gw.dispatch(action, None).await {
                     Ok(outcome) => {
                         info!(
@@ -2406,7 +2406,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "retrying approval notification"
                 );
 
-                let gw = retry_gateway.read().await;
+                let gw = retry_gateway.as_ref();
                 match gw
                     .retry_approval_notification(
                         &event.namespace,
@@ -2455,7 +2455,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     // Load chain state to restore trace context before advancing.
                     let trace_context = {
-                        let gw = gw.read().await;
+                        let gw = gw.as_ref();
                         gw.get_chain_status(&event.namespace, &event.tenant, &event.chain_id)
                             .await
                             .ok()
@@ -2475,7 +2475,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
 
                     // Emit SSE stream event for the chain advance.
-                    let gw = gw.read().await;
+                    let gw = gw.as_ref();
                     let _ = gw.stream_tx().send(StreamEvent {
                         id: uuid::Uuid::now_v7().to_string(),
                         timestamp: chrono::Utc::now(),
@@ -2507,7 +2507,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let scheduled_gateway = Arc::clone(&gateway);
         tokio::spawn(async move {
             while let Some(event) = scheduled_action_rx.recv().await {
-                let gw = scheduled_gateway.read().await;
+                let gw = scheduled_gateway.as_ref();
                 match gw.dispatch_scheduled_action(&event).await {
                     Ok(Some(outcome)) => {
                         info!(action_id = %event.action_id, ?outcome, "scheduled action dispatched");
@@ -2549,7 +2549,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
 
                 // Dispatch through the gateway.
-                let gw = recurring_gateway.read().await;
+                let gw = recurring_gateway.as_ref();
                 let now = chrono::Utc::now();
 
                 // Resolve the dedup-key template for this occurrence with
@@ -2705,7 +2705,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
 
         info!("background processor started");
-        Some(shutdown_tx)
+        Some((shutdown_tx, processor_handle))
     } else {
         None
     };
@@ -2812,21 +2812,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // Phase 10: spawn the bus approval reconciler before consuming
-    // `bus_backend` into AppState. The reconciler runs on its own
-    // tokio task, sweeping for stuck `Approving` rows and re-driving
-    // the produce + CAS to Approved. Idempotent producer + consumer-
-    // side `call_id` dedup keep the topic clean across retries.
+    // Discovery is bounded; publication uncertainty still requires consumer-side
+    // call_id deduplication. Shutdown stops admissions before draining delivery.
     #[cfg(feature = "bus")]
-    let _bus_reconciler_handle = if let Some(b) = bus_backend.clone() {
-        let store = gateway.read().await.state_store().clone();
-        let cfg = acteon_server::bus_reconciler::BusReconcilerConfig::default();
+    let bus_reconciler_stop = tokio_util::sync::CancellationToken::new();
+    #[cfg(feature = "bus")]
+    let bus_reconciler_handle = if let Some(b) = bus_backend.clone() {
+        let store = gateway.as_ref().state_store().clone();
+        let cfg = acteon_server::bus_reconciler::BusReconcilerConfig {
+            scan_budget: config.background.recovery.budget(),
+            ..Default::default()
+        };
+        cfg.scan_budget.validate()?;
         info!(
             interval_s = cfg.interval.as_secs(),
             min_age_s = cfg.min_age.as_secs(),
             "spawning bus approval reconciler",
         );
-        Some(acteon_server::bus_reconciler::spawn_bus_approval_reconciler(store, b, &cfg))
+        Some(
+            acteon_server::bus_reconciler::spawn_bus_approval_reconciler_with_shutdown(
+                store,
+                b,
+                &cfg,
+                bus_reconciler_stop.clone(),
+            ),
+        )
     } else {
         None
     };
@@ -2846,9 +2856,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let static_templates = if let Some(ref manifest) = config.templates.manifest_file {
         let path = std::path::PathBuf::from(manifest);
         let nudge = Arc::new(tokio::sync::Notify::new());
-        let gw_for_load = gateway.read().await;
+        let gw_for_load = gateway.as_ref();
         let state_store_for_load = gw_for_load.state_store().clone();
-        drop(gw_for_load);
+
         match acteon_server::templates_loader::reload_from_file(
             &path,
             &gateway,
@@ -2911,9 +2921,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let static_quotas = if let Some(ref policies_file) = config.quotas.policies_file {
         let path = std::path::PathBuf::from(policies_file);
         let nudge = Arc::new(tokio::sync::Notify::new());
-        let gw_for_load = gateway.read().await;
+        let gw_for_load = gateway.as_ref();
         let state_store_for_load = gw_for_load.state_store().clone();
-        drop(gw_for_load);
+
         match acteon_server::quotas_loader::reload_from_file(&path, &gateway, &state_store_for_load)
             .await
         {
@@ -2951,7 +2961,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent_driver_runtime = execution_runtime.clone();
     let timeline = acteon_server::timeline_factory::create(
         &config,
-        gateway.read().await.state_store().clone(),
+        gateway.as_ref().state_store().clone(),
         shared_http_client.clone(),
     )
     .await?;
@@ -3083,6 +3093,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
     }
 
+    if let Some((shutdown_tx, mut handle)) = background_processor {
+        let _ = shutdown_tx.try_send(());
+        if tokio::time::timeout(
+            Duration::from_secs(config.server.shutdown_timeout_seconds),
+            &mut handle,
+        )
+        .await
+        .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+            warn!("background shutdown timeout; unfinished durable work remains recoverable");
+        }
+    }
+
+    #[cfg(feature = "bus")]
+    {
+        bus_reconciler_stop.cancel();
+        if let Some(mut handle) = bus_reconciler_handle
+            && tokio::time::timeout(
+                Duration::from_secs(config.server.shutdown_timeout_seconds),
+                &mut handle,
+            )
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+            warn!("bus approval shutdown timeout; unfinished delivery remains recoverable");
+        }
+    }
+
     #[cfg(feature = "bus")]
     if tokio::time::timeout(
         Duration::from_secs(config.server.shutdown_timeout_seconds),
@@ -3106,7 +3148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         timeout_secs = config.server.shutdown_timeout_seconds,
         "waiting for pending audit tasks..."
     );
-    let gw = gateway.read().await;
+    let gw = gateway.as_ref();
     if tokio::time::timeout(shutdown_timeout, gw.shutdown())
         .await
         .is_err()

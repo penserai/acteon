@@ -1,6 +1,8 @@
 package com.acteon.client.models;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.annotation.JsonSerialize;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 
 import java.util.Map;
 
@@ -33,9 +35,13 @@ public class QuotaPolicy {
     private long maxActions;
 
     @JsonProperty("window")
+    @JsonSerialize(using = QuotaWire.WindowSerializer.class)
+    @JsonDeserialize(using = QuotaWire.WindowDeserializer.class)
     private String window;
 
     @JsonProperty("overage_behavior")
+    @JsonSerialize(using = QuotaWire.BehaviorSerializer.class)
+    @JsonDeserialize(using = QuotaWire.BehaviorDeserializer.class)
     private String overageBehavior;
 
     @JsonProperty("enabled")

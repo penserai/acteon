@@ -18,9 +18,14 @@ const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(500);
 /// The watcher debounces rapid filesystem events (e.g., editor save cycles)
 /// and only reloads rules once the directory has settled.
 pub struct RuleWatcher {
-    gateway: Arc<RwLock<Gateway>>,
+    gateway: WatchTarget,
     rules_dir: PathBuf,
     debounce: Duration,
+}
+
+enum WatchTarget {
+    Shared(Arc<Gateway>),
+    Legacy(Arc<RwLock<Gateway>>),
 }
 
 impl RuleWatcher {
@@ -30,7 +35,17 @@ impl RuleWatcher {
     /// - `rules_dir`: directory to watch for rule file changes.
     pub fn new(gateway: Arc<RwLock<Gateway>>, rules_dir: impl Into<PathBuf>) -> Self {
         Self {
-            gateway,
+            gateway: WatchTarget::Legacy(gateway),
+            rules_dir: rules_dir.into(),
+            debounce: DEFAULT_DEBOUNCE,
+        }
+    }
+
+    /// Watch a shared runtime without an outer gateway lock. The legacy `new`
+    /// constructor remains available for callers that still own such a lock.
+    pub fn shared(gateway: Arc<Gateway>, rules_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            gateway: WatchTarget::Shared(gateway),
             rules_dir: rules_dir.into(),
             debounce: DEFAULT_DEBOUNCE,
         }
@@ -124,20 +139,26 @@ fn is_relevant_event(kind: EventKind) -> bool {
 
 /// Reload rules from the given directory into the gateway.
 async fn reload_rules(
-    gateway: &Arc<RwLock<Gateway>>,
+    gateway: &WatchTarget,
     rules_dir: &Path,
     frontends: &[Arc<dyn RuleFrontend + Send + Sync>],
 ) {
     info!(dir = %rules_dir.display(), "reloading rules");
 
-    // Build the trait-object slice that `load_rules_from_directory` expects.
-    let fe_refs: Vec<&dyn RuleFrontend> = frontends
+    // The compatibility adapter only borrows the gateway long enough to clone
+    // its rule owner. Parsing and publication never hold the legacy outer lock.
+    let configuration = match gateway {
+        WatchTarget::Shared(gateway) => Arc::clone(&gateway.engine),
+        WatchTarget::Legacy(gateway) => Arc::clone(&gateway.read().await.engine),
+    };
+    let frontends: Vec<Arc<dyn RuleFrontend>> = frontends
         .iter()
-        .map(|f| f.as_ref() as &dyn RuleFrontend)
+        .map(|f| Arc::clone(f) as Arc<dyn RuleFrontend>)
         .collect();
-
-    let mut gw = gateway.write().await;
-    match gw.load_rules_from_directory(rules_dir, &fe_refs) {
+    match configuration
+        .load_owned(rules_dir.to_path_buf(), frontends)
+        .await
+    {
         Ok(count) => {
             info!(count, "rules reloaded successfully");
         }
@@ -150,6 +171,33 @@ async fn reload_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn watcher_reload_failure_retains_previous_rules() {
+        let gateway = crate::GatewayBuilder::new()
+            .state(Arc::new(acteon_state_memory::MemoryStateStore::new()))
+            .lock(Arc::new(acteon_state_memory::MemoryDistributedLock::new()))
+            .rules(vec![acteon_rules::Rule::new(
+                "keep-policy",
+                acteon_rules::ir::expr::Expr::Bool(true),
+                acteon_rules::RuleAction::Suppress,
+            )])
+            .build()
+            .unwrap();
+        let original = serde_json::to_value(gateway.rules()).unwrap();
+        let gateway = Arc::new(RwLock::new(gateway));
+        let missing = std::env::temp_dir().join(format!("missing-rules-{}", uuid::Uuid::new_v4()));
+        reload_rules(
+            &WatchTarget::Legacy(Arc::clone(&gateway)),
+            &missing,
+            &[Arc::new(acteon_rules_yaml::YamlFrontend)],
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_value(gateway.read().await.rules()).unwrap(),
+            original
+        );
+    }
 
     #[test]
     fn is_relevant_event_create() {

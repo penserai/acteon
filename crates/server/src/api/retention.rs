@@ -302,7 +302,7 @@ pub async fn create_retention(
             "timeline retention must be between one second and ten years",
         );
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     // Check for duplicate: only one retention policy per namespace:tenant.
@@ -363,10 +363,9 @@ pub async fn create_retention(
     if let Err(e) = state_store.set(&idx_key, &id, None).await {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
-    drop(gw);
 
     // Register in gateway (uses interior mutability via RwLock).
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     gw.set_retention_policy(policy.clone());
 
     let resp = policy_to_response(&policy);
@@ -391,7 +390,7 @@ pub async fn list_retention(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     ScopedQuery(params): ScopedQuery<ListRetentionParams>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     let results = match state_store.scan_keys_by_kind(KeyKind::Retention).await {
@@ -469,7 +468,7 @@ pub async fn get_retention(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     match load_retention(state_store.as_ref(), &id).await {
@@ -526,7 +525,7 @@ pub async fn update_retention(
             "timeline retention must be between one second and ten years",
         );
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     let mut policy = match load_retention(state_store.as_ref(), &id).await {
@@ -592,10 +591,9 @@ pub async fn update_retention(
     if let Err(e) = state_store.set(&key, &data, None).await {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
-    drop(gw);
 
     // Update gateway.
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     gw.set_retention_policy(policy.clone());
 
     let resp = policy_to_response(&policy);
@@ -621,7 +619,7 @@ pub async fn delete_retention(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     let policy = match load_retention(state_store.as_ref(), &id).await {
@@ -648,10 +646,9 @@ pub async fn delete_retention(
     // Remove the namespace:tenant → policy-ID index key.
     let idx_key = retention_index_key(&policy.namespace, &policy.tenant);
     let _ = state_store.delete(&idx_key).await;
-    drop(gw);
 
     // Remove from gateway.
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     gw.remove_retention_policy(&policy.namespace, &policy.tenant);
 
     StatusCode::NO_CONTENT.into_response()

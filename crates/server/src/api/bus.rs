@@ -173,13 +173,6 @@ const MAX_USER_HEADER_KEY_BYTES: usize = 256;
 #[cfg(feature = "bus")]
 const MAX_USER_HEADER_VALUE_BYTES: usize = 4096;
 
-/// Bound on how many times a CAS-update loop retries on conflict.
-/// The expected per-record contention is low (operator + agent
-/// concurrent edit on the same conversation), so 8 attempts is well
-/// past the realistic worst case before declaring a 409.
-#[cfg(feature = "bus")]
-const MAX_CAS_RETRY_ATTEMPTS: u32 = 8;
-
 /// How often the busy scan loops in `lookup_tool_result` and
 /// `replay_conversation_messages` yield back to the tokio executor
 /// while skipping non-matching records. `stream.next()` may return
@@ -189,102 +182,58 @@ const MAX_CAS_RETRY_ATTEMPTS: u32 = 8;
 #[cfg(feature = "bus")]
 const SCAN_YIELD_EVERY: u32 = 256;
 
-/// Read-modify-write a JSON-serialized state row atomically via
-/// `compare_and_swap`. The mutator closure runs on a freshly-loaded
-/// copy each iteration; if the underlying row changed mid-loop, the
-/// CAS fails and we re-read and re-apply. Returns the mutated value
-/// after a successful commit, or a typed `Response` for missing key,
-/// mutator rejection, contention exhaustion, or a backend error.
-///
-/// Used by `update_*` and `transition_*` handlers to close the
-/// load-then-set TOCTOU window the second adversarial review
-/// flagged.
+/// Adapt the domain-owned bounded CAS operation to HTTP responses.
 #[cfg(feature = "bus")]
 #[allow(clippy::result_large_err)]
 async fn cas_update<T, F>(
     state: &AppState,
     key: &StateKey,
     missing_msg: &str,
-    mut mutate: F,
+    mutate: F,
 ) -> Result<T, axum::response::Response>
 where
     T: serde::Serialize + serde::de::DeserializeOwned,
     F: FnMut(&mut T) -> Result<(), axum::response::Response>,
 {
-    // Clone the `Arc<dyn StateStore>` once outside the loop and drop
-    // the gateway read guard before any `.await` on the state store.
-    // Holding `gw` across DB roundtrips — and worse, across all 8
-    // retry iterations — would block any pending gateway writer
-    // (config reloader, etc.) and cascade into queue-head-blocking
-    // for every other incoming request, since tokio's `RwLock` is
-    // fair. This was the third-pass review's HIGH finding.
     let store: std::sync::Arc<dyn acteon_state::StateStore> = {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         gw.state_store().clone()
     };
-    for _ in 0..MAX_CAS_RETRY_ATTEMPTS {
-        let (raw, version) = match store.get_versioned(key).await {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                return Err((
-                    StatusCode::NOT_FOUND,
-                    Json(ErrorResponse {
-                        error: missing_msg.to_string(),
-                    }),
-                )
-                    .into_response());
-            }
-            Err(e) => {
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response());
-            }
-        };
-        let mut current: T = serde_json::from_str(&raw).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
+    crate::bus_operations::agent_conversation::cas_update(store.as_ref(), key, mutate)
+        .await
+        .map_err(|error| match error {
+            crate::bus_operations::agent_conversation::CasUpdateError::Missing => (
+                StatusCode::NOT_FOUND,
                 Json(ErrorResponse {
-                    error: format!("corrupt state record at {}: {e}", key.canonical()),
+                    error: missing_msg.to_string(),
                 }),
             )
-                .into_response()
-        })?;
-        mutate(&mut current)?;
-        let payload = serde_json::to_string(&current).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                .into_response(),
+            crate::bus_operations::agent_conversation::CasUpdateError::Rejected(response) => {
+                response
+            }
+            crate::bus_operations::agent_conversation::CasUpdateError::Contention => (
+                StatusCode::CONFLICT,
                 Json(ErrorResponse {
-                    error: e.to_string(),
+                    error: format!("state at {} is changing too fast; retry", key.canonical()),
                 }),
             )
-                .into_response()
-        })?;
-        match store.compare_and_swap(key, version, &payload, None).await {
-            Ok(acteon_state::CasResult::Ok) => return Ok(current),
-            // Lost the race; reload and reapply on the next loop iteration.
-            Ok(acteon_state::CasResult::Conflict { .. }) => {}
-            Err(e) => {
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response());
-            }
-        }
-    }
-    Err((
-        StatusCode::CONFLICT,
-        Json(ErrorResponse {
-            error: format!("state at {} is changing too fast; retry", key.canonical()),
-        }),
-    )
-        .into_response())
+                .into_response(),
+            crate::bus_operations::agent_conversation::CasUpdateError::State(error) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: error.to_string(),
+                }),
+            )
+                .into_response(),
+            crate::bus_operations::agent_conversation::CasUpdateError::Decode(error) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("corrupt state record at {}: {error}", key.canonical()),
+                }),
+            )
+                .into_response(),
+        })
 }
 
 /// Caps on operator-supplied `labels` maps across all create/update
@@ -629,7 +578,7 @@ pub async fn create_topic(
 
         // Persist to state store first so we have a record even if Kafka
         // admin fails — idempotent retries will reconcile.
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let store = gw.state_store();
         let key = StateKey::new(
             topic.namespace.clone(),
@@ -670,7 +619,6 @@ pub async fn create_topic(
                     .into_response();
             }
         }
-        drop(gw);
 
         // Now create in Kafka. The backend never auto-adopts a
         // pre-existing topic — silently absorbing an out-of-band topic
@@ -685,7 +633,7 @@ pub async fn create_topic(
             // temporary outage — Acteon carries a dangling record that
             // doesn't exist (or differs) in Kafka. Log loudly so
             // operators can reconcile.
-            let gw = state.gateway.read().await;
+            let gw = state.gateway.as_ref();
             if let Err(rollback_err) = gw.state_store().delete(&key).await {
                 tracing::error!(
                     key = %key.canonical(),
@@ -747,7 +695,7 @@ pub async fn list_topics(
         if state.bus_backend.is_none() {
             return service_unavailable("bus feature not enabled");
         }
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let store = gw.state_store();
         let entries = match store.scan_keys_by_kind(KeyKind::BusTopic).await {
             Ok(e) => e,
@@ -819,7 +767,7 @@ pub async fn delete_topic(
         }
         let key = StateKey::new(ns, tenant, KeyKind::BusTopic, &kafka_name);
 
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let store = gw.state_store();
         match store.get(&key).await {
             Ok(Some(_)) => {}
@@ -851,7 +799,6 @@ pub async fn delete_topic(
             )
                 .into_response();
         }
-        drop(gw);
 
         if let Err(e) = backend.delete_topic(&kafka_name).await {
             tracing::error!(
@@ -958,7 +905,7 @@ pub async fn publish(
         // — Phase 3 schema validation would have no hook either.
         let topic_key = StateKey::new(ns, tenant, KeyKind::BusTopic, &topic_name);
         let topic: Topic = {
-            let gw = state.gateway.read().await;
+            let gw = state.gateway.as_ref();
             match gw.state_store().get(&topic_key).await {
                 Ok(Some(raw)) => match serde_json::from_str::<Topic>(&raw) {
                     Ok(t) => t,
@@ -1498,7 +1445,7 @@ pub async fn create_subscription(
         // Governance: both the target topic and the DLQ must be
         // registered in Acteon state. Closes the same shadow-topic
         // bypass that /publish guards against.
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let store = gw.state_store();
         let topic_key = StateKey::new(topic_ns, topic_tenant, KeyKind::BusTopic, &req.topic);
         match store.get(&topic_key).await {
@@ -1620,7 +1567,7 @@ pub async fn list_subscriptions(
         if state.bus_backend.is_none() {
             return service_unavailable("bus feature not enabled");
         }
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let store = gw.state_store();
         let entries = match store.scan_keys_by_kind(KeyKind::BusSubscription).await {
             Ok(e) => e,
@@ -1694,7 +1641,7 @@ pub async fn delete_subscription(
             KeyKind::BusSubscription,
             id.clone(),
         );
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let store = gw.state_store();
         match store.get(&key).await {
             Ok(Some(_)) => {}
@@ -1938,7 +1885,7 @@ pub async fn deadletter_subscription(
             dlq.clone(),
         );
         {
-            let gw = state.gateway.read().await;
+            let gw = state.gateway.as_ref();
             match gw.state_store().get(&dlq_key).await {
                 Ok(Some(_)) => {}
                 Ok(None) => {
@@ -2064,7 +2011,7 @@ pub(super) async fn load_subscription(
         KeyKind::BusSubscription,
         id.to_string(),
     );
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw.state_store().get(&key).await {
         Ok(Some(raw)) => serde_json::from_str::<acteon_core::Subscription>(&raw).map_err(|e| {
             (
@@ -2228,7 +2175,7 @@ async fn ensure_schema_in_validator(
         KeyKind::BusSchema,
         format!("{subject}:{version}"),
     );
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw.state_store().get(&key).await {
         Ok(Some(raw)) => match serde_json::from_str::<acteon_core::Schema>(&raw) {
             Ok(s) => state
@@ -2427,8 +2374,8 @@ fn override_envelope_sender(
 /// tool calls, tool results — call this so a schema-bound events
 /// topic enforces uniformly).
 ///
-/// No-ops cleanly when the topic record is missing or has no
-/// `(schema_subject, schema_version)` binding. On a binding mismatch,
+/// Registered topics without a schema binding need no payload validation.
+/// Missing or unreadable topic/schema records fail closed. On a binding mismatch,
 /// returns a 400 with the same `SchemaValidationErrorResponse` shape
 /// the publish handler uses, so SDK consumers see consistent errors.
 #[cfg(feature = "bus")]
@@ -2439,68 +2386,79 @@ async fn validate_payload_against_topic_schema(
     kafka_topic: &str,
     payload: &serde_json::Value,
 ) -> Result<(), axum::response::Response> {
-    // Clone the `Arc<dyn StateStore>` and drop the gateway guard
-    // before any `.await` — same lock-amplification rule the rest of
-    // the bus handlers follow.
     let store: std::sync::Arc<dyn acteon_state::StateStore> = {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         gw.state_store().clone()
     };
-    let key = StateKey::new(
-        namespace.to_string(),
-        tenant.to_string(),
-        KeyKind::BusTopic,
+    crate::bus_operations::topic_schema::validate_payload(
+        &*store,
+        namespace,
+        tenant,
         kafka_topic,
-    );
-    let topic: Topic = match store.get(&key).await {
-        Ok(Some(raw)) => match serde_json::from_str(&raw) {
-            Ok(t) => t,
-            // Corrupt row — skip validation, let the underlying
-            // produce surface the issue. This mirrors the publish
-            // handler's resilience.
-            Err(_) => return Ok(()),
-        },
-        // Missing topic row (someone deleted it out of band): no
-        // binding to enforce. The underlying produce will fail
-        // separately if Kafka has lost the topic too.
-        Ok(None) | Err(_) => return Ok(()),
-    };
-    let (Some(subject), Some(version)) = (&topic.schema_subject, topic.schema_version) else {
-        return Ok(());
-    };
-    ensure_schema_in_validator(state, &topic.namespace, &topic.tenant, subject, version).await?;
-    match state.bus_schema_validator.validate(
-        &topic.namespace,
-        &topic.tenant,
-        subject,
-        version,
         payload,
-    ) {
-        Ok(()) => Ok(()),
-        Err(acteon_bus::SchemaValidatorError::InvalidPayload(issues)) => Err((
+    )
+    .await
+    .map_err(delivery_validation_response)
+}
+
+#[cfg(feature = "bus")]
+fn delivery_validation_response(
+    error: crate::bus_operations::topic_schema::DeliveryValidationError,
+) -> axum::response::Response {
+    match error {
+        crate::bus_operations::topic_schema::DeliveryValidationError::InvalidPayload {
+            subject,
+            version,
+            issues,
+        } => (
             StatusCode::BAD_REQUEST,
             Json(SchemaValidationErrorResponse {
                 error: format!("payload does not match schema '{subject}' v{version}"),
-                subject: subject.clone(),
+                subject,
                 version,
                 issues: issues
                     .into_iter()
-                    .map(|i| SchemaValidationIssueDto {
-                        path: i.path,
-                        message: i.message,
+                    .map(|issue| SchemaValidationIssueDto {
+                        path: issue.path,
+                        message: issue.message,
                     })
                     .collect(),
             }),
         )
-            .into_response()),
-        Err(e) => Err((
+            .into_response(),
+        other => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {
-                error: e.to_string(),
+                error: other.to_string(),
             }),
         )
-            .into_response()),
+            .into_response(),
     }
+}
+
+#[cfg(feature = "bus")]
+fn approval_decision_error_response(
+    error: &crate::bus_delivery::ApprovalDecisionError,
+) -> axum::response::Response {
+    let status = match &error {
+        crate::bus_delivery::ApprovalDecisionError::Missing => StatusCode::NOT_FOUND,
+        crate::bus_delivery::ApprovalDecisionError::InvalidIdentity => StatusCode::BAD_REQUEST,
+        crate::bus_delivery::ApprovalDecisionError::Expired(_)
+        | crate::bus_delivery::ApprovalDecisionError::Terminal(_)
+        | crate::bus_delivery::ApprovalDecisionError::NotPending(_)
+        | crate::bus_delivery::ApprovalDecisionError::Conflict => StatusCode::CONFLICT,
+        crate::bus_delivery::ApprovalDecisionError::State(_)
+        | crate::bus_delivery::ApprovalDecisionError::Decode(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    (
+        status,
+        Json(ErrorResponse {
+            error: error.to_string(),
+        }),
+    )
+        .into_response()
 }
 
 #[utoipa::path(
@@ -2583,7 +2541,7 @@ pub async fn create_schema(
         // this and we retry up to MAX_VERSION_ALLOC_ATTEMPTS. With N
         // concurrent posts the loop is N attempts at worst, which is
         // fine — V1 throughput on a single subject is operator-driven.
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let prefix = format!("{}:", req.subject);
         let mut allocated: Option<acteon_core::Schema> = None;
         for _ in 0..MAX_VERSION_ALLOC_ATTEMPTS {
@@ -2687,7 +2645,7 @@ pub async fn create_schema(
             )
                 .into_response();
         };
-        drop(gw);
+
         // Eagerly register with the compiled-validator cache so the
         // next publish is a warm hit.
         let _ = state.bus_schema_validator.register(
@@ -2745,7 +2703,7 @@ pub async fn list_schemas(
             )
                 .into_response();
         }
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let rows = match gw.state_store().scan_keys_by_kind(KeyKind::BusSchema).await {
             Ok(r) => r,
             Err(e) => {
@@ -2832,7 +2790,7 @@ pub async fn get_subject_versions(
         if let Err(resp) = authorize_bus_op(&identity, &tenant, &namespace, BusOp::SchemaRead) {
             return resp;
         }
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let rows = match gw
             .state_store()
             .scan_keys(
@@ -2938,7 +2896,7 @@ async fn resolve_schema_version(
     subject: &str,
     version: &str,
 ) -> Result<acteon_core::Schema, axum::response::Response> {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     if version.eq_ignore_ascii_case("latest") {
         let rows = gw
             .state_store()
@@ -3045,7 +3003,7 @@ pub async fn delete_schema_version(
             return resp;
         }
         // Block the delete if any topic currently pins this version.
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let topic_rows = match gw
             .state_store()
             .scan_keys(&namespace, &tenant, KeyKind::BusTopic, None)
@@ -3119,7 +3077,7 @@ pub async fn delete_schema_version(
             )
                 .into_response();
         }
-        drop(gw);
+
         state
             .bus_schema_validator
             .remove(&namespace, &tenant, &subject, version);
@@ -3183,7 +3141,7 @@ pub async fn bind_topic_schema(
             KeyKind::BusTopic,
             &kafka_name,
         );
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let mut topic: Topic = match gw.state_store().get(&topic_key).await {
             Ok(Some(raw)) => match serde_json::from_str::<Topic>(&raw) {
                 Ok(t) => t,
@@ -3240,7 +3198,7 @@ pub async fn bind_topic_schema(
             )
                 .into_response();
         }
-        drop(gw);
+
         // Warm the validator cache so the next publish is a hit.
         let _ = state.bus_schema_validator.register(
             &schema.namespace,
@@ -3301,7 +3259,7 @@ pub async fn unbind_topic_schema(
             KeyKind::BusTopic,
             &kafka_name,
         );
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let mut topic: Topic = match gw.state_store().get(&topic_key).await {
             Ok(Some(raw)) => match serde_json::from_str::<Topic>(&raw) {
                 Ok(t) => t,
@@ -3586,12 +3544,8 @@ async fn ensure_agent_inbox_topic(
     let Some(backend) = state.bus_backend.as_ref() else {
         return Err(service_unavailable("bus feature not enabled"));
     };
-    // Same lock-amplification fix as `cas_update`: clone the
-    // `Arc<dyn StateStore>` once and drop the gateway read guard
-    // before any `.await`, so DB roundtrips don't queue-head-block
-    // pending gateway writers.
     let store: std::sync::Arc<dyn acteon_state::StateStore> = {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         gw.state_store().clone()
     };
     if matches!(store.get(&key).await, Ok(Some(_))) {
@@ -3766,7 +3720,7 @@ pub async fn register_agent(
                     .into_response();
             }
         };
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         match gw.state_store().check_and_set(&key, &payload, None).await {
             Ok(true) => {}
             Ok(false) => {
@@ -3820,7 +3774,7 @@ pub async fn list_agents(
         if state.bus_backend.is_none() {
             return service_unavailable("bus feature not enabled");
         }
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let rows = match gw.state_store().scan_keys_by_kind(KeyKind::BusAgent).await {
             Ok(r) => r,
             Err(e) => {
@@ -4042,7 +3996,7 @@ pub async fn delete_agent(
             KeyKind::BusAgent,
             &agent_id,
         );
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         match gw.state_store().get(&key).await {
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -4250,7 +4204,7 @@ pub async fn send_to_agent(
         // clean 404 rather than a downstream Kafka error.
         let inbox_key = StateKey::new(namespace.clone(), tenant.clone(), KeyKind::BusTopic, &inbox);
         {
-            let gw = state.gateway.read().await;
+            let gw = state.gateway.as_ref();
             match gw.state_store().get(&inbox_key).await {
                 Ok(Some(_)) => {}
                 Ok(None) => {
@@ -4452,7 +4406,7 @@ async fn load_agent(
         KeyKind::BusAgent,
         agent_id.to_string(),
     );
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw.state_store().get(&key).await {
         Ok(Some(raw)) => serde_json::from_str::<acteon_core::Agent>(&raw).map_err(|e| {
             (
@@ -4747,12 +4701,8 @@ async fn ensure_conversation_events_topic(
     let Some(backend) = state.bus_backend.as_ref() else {
         return Err(service_unavailable("bus feature not enabled"));
     };
-    // Same lock-amplification fix as `cas_update`: clone the
-    // `Arc<dyn StateStore>` once and drop the gateway read guard
-    // before any `.await`, so DB roundtrips don't queue-head-block
-    // pending gateway writers.
     let store: std::sync::Arc<dyn acteon_state::StateStore> = {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         gw.state_store().clone()
     };
     if matches!(store.get(&key).await, Ok(Some(_))) {
@@ -4906,7 +4856,7 @@ pub async fn register_conversation(
                     .into_response();
             }
         };
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         match gw.state_store().check_and_set(&key, &payload, None).await {
             Ok(true) => {}
             Ok(false) => {
@@ -4960,7 +4910,7 @@ pub async fn list_conversations(
         if state.bus_backend.is_none() {
             return service_unavailable("bus feature not enabled");
         }
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let rows = match gw
             .state_store()
             .scan_keys_by_kind(KeyKind::BusConversation)
@@ -5195,7 +5145,7 @@ pub async fn delete_conversation(
             KeyKind::BusConversation,
             &conversation_id,
         );
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         match gw.state_store().get(&key).await {
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -5414,7 +5364,7 @@ pub async fn append_conversation_message(
             &events_topic,
         );
         {
-            let gw = state.gateway.read().await;
+            let gw = state.gateway.as_ref();
             match gw.state_store().get(&topic_key).await {
                 Ok(Some(_)) => {}
                 Ok(None) => {
@@ -5824,7 +5774,7 @@ async fn load_conversation(
         KeyKind::BusConversation,
         conversation_id.to_string(),
     );
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw.state_store().get(&key).await {
         Ok(Some(raw)) => serde_json::from_str::<acteon_core::Conversation>(&raw).map_err(|e| {
             (
@@ -7526,6 +7476,8 @@ pub struct BusApprovalView {
     pub produced_partition: Option<i32>,
     pub produced_offset: Option<i64>,
     pub produced_at: Option<DateTime<Utc>>,
+    /// Validation refusal requiring repair and an explicit approve retry.
+    pub delivery_error: Option<String>,
     /// Full envelope payload for operator review. Returned as
     /// free-form JSON (the underlying tool-call shape is already in
     /// the `OpenAPI` schema via `BusApprovalEnvelope`).
@@ -7559,6 +7511,7 @@ fn approval_to_view(a: &acteon_core::BusApproval) -> BusApprovalView {
         produced_partition: a.produced_partition,
         produced_offset: a.produced_offset,
         produced_at: a.produced_at,
+        delivery_error: a.delivery_error.clone(),
         envelope: a.envelope.as_ref().map_or(serde_json::Value::Null, |e| {
             serde_json::to_value(e).unwrap_or(serde_json::Value::Null)
         }),
@@ -7664,39 +7617,6 @@ async fn scan_pending_index_rows(
     Ok(rows)
 }
 
-/// **Phase 10**: clear the pending-approvals index entry when an
-/// approval transitions out of `Pending`. Called from the approve
-/// handler (Pending → Approving) and the reject handler
-/// (Pending → Rejected).
-///
-/// Best-effort: a delete failure here just leaves a stale index
-/// entry that points at a row whose status has already changed.
-/// The list endpoint resolves index entries by reading the
-/// underlying approval row, so a stale entry shows up as a
-/// non-pending row in the response — a minor cosmetic issue, not
-/// a correctness one.
-#[cfg(feature = "bus")]
-async fn clear_pending_index(
-    store: &std::sync::Arc<dyn acteon_state::StateStore>,
-    namespace: &str,
-    tenant: &str,
-    approval_id: &str,
-) {
-    let key = StateKey::new(
-        namespace.to_string(),
-        tenant.to_string(),
-        KeyKind::PendingBusApprovals,
-        approval_id,
-    );
-    if let Err(e) = store.delete(&key).await {
-        tracing::warn!(
-            approval_id = %approval_id,
-            error = %e,
-            "failed to clear pending-approvals index entry; stale entry will resolve to non-pending row in next listing",
-        );
-    }
-}
-
 /// Park a validated `ToolCall` envelope under a `BusApproval` row.
 /// The eventual approve handler picks up the row, re-stamps the
 /// envelope headers, and produces to Kafka.
@@ -7746,6 +7666,7 @@ async fn park_tool_call_for_approval(
         produced_partition: None,
         produced_offset: None,
         produced_at: None,
+        delivery_error: None,
         labels: HashMap::new(),
     };
     if let Err(e) = approval.validate() {
@@ -7770,7 +7691,7 @@ async fn park_tool_call_for_approval(
         }
     };
     let store: std::sync::Arc<dyn acteon_state::StateStore> = {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         gw.state_store().clone()
     };
     let key = StateKey::new(
@@ -7863,7 +7784,7 @@ pub async fn list_bus_approvals(
             return resp;
         }
         let store: std::sync::Arc<dyn acteon_state::StateStore> = {
-            let gw = state.gateway.read().await;
+            let gw = state.gateway.as_ref();
             gw.state_store().clone()
         };
         // Phase 10 fast path: when filtering for pending-only —
@@ -7998,7 +7919,7 @@ async fn load_approval(
         approval_id,
     );
     let store: std::sync::Arc<dyn acteon_state::StateStore> = {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         gw.state_store().clone()
     };
     match store.get(&key).await {
@@ -8038,6 +7959,7 @@ async fn load_approval(
     ),
     responses(
         (status = 200, description = "Approved and produced", body = BusApprovalDecisionResponse),
+        (status = 202, description = "Published; durable finalization uncertain", body = BusApprovalDecisionResponse),
         (status = 400, description = "Invalid decision body", body = ErrorResponse),
         (status = 404, description = "Approval not found", body = ErrorResponse),
         (status = 409, description = "Approval already decided", body = ErrorResponse),
@@ -8067,285 +7989,68 @@ pub async fn approve_bus_approval(
         if let Err(resp) = validate_decision_note(req.decision_note.as_deref()) {
             return resp;
         }
-        let approval = match load_approval(&state, &namespace, &tenant, &approval_id).await {
-            Ok(a) => a,
-            Err(resp) => return resp,
-        };
-        // The bus approve endpoint produces a parked envelope to
-        // Kafka — that only makes sense for an operator-approval row.
-        // A task-pause approval (UserAuth / UserInput) is resolved
-        // through the A2A Task API, not here.
-        if approval.kind != acteon_core::PauseKind::OperatorApproval {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!(
-                        "approval {approval_id} is a task pause ({}); resolve it via the A2A Task API, not the bus approve endpoint",
-                        approval.kind.as_str()
-                    ),
-                }),
+        let store = state.gateway.state_store().clone();
+        let approvals = crate::bus_delivery::ApprovalOperations::new(store, backend);
+        let claim = match approvals
+            .claim_for_delivery(
+                &namespace,
+                &tenant,
+                &approval_id,
+                &req.decided_by,
+                req.decision_note.as_deref(),
+                Utc::now(),
             )
-                .into_response();
-        }
-        // Phase 10 atomic-HITL state machine. Three branches:
-        //   - Pending: claim the row (Pending → Approving) with the
-        //     operator's decision metadata, then produce.
-        //   - Approving: a previous approve attempt either crashed
-        //     mid-flight or had its produce fail. Don't overwrite
-        //     `decided_by` (preserves audit), just retry the produce
-        //     and transition Approving → Approved on success.
-        //   - Anything terminal: 409 Conflict.
-        match approval.status {
-            acteon_core::BusApprovalStatus::Approved
-            | acteon_core::BusApprovalStatus::Rejected
-            | acteon_core::BusApprovalStatus::Expired => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        error: format!(
-                            "approval {approval_id} already in terminal status {:?}",
-                            approval.status
-                        ),
-                    }),
-                )
-                    .into_response();
-            }
-            acteon_core::BusApprovalStatus::Pending => {
-                if approval.expires_at < Utc::now() {
-                    // Soft-expire on read so a stale row can never be
-                    // approved past its TTL. The reaper will mark it
-                    // separately; this avoids racing the reaper.
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "approval {approval_id} expired at {}",
-                                approval.expires_at
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-                // Claim the row: Pending → Approving with the
-                // operator's decision metadata. From here on, the
-                // approval is no longer eligible for `reject`, and a
-                // retry hits the Approving branch (preserving
-                // `decided_by`).
-                let key = StateKey::new(
-                    namespace.clone(),
-                    tenant.clone(),
-                    KeyKind::BusApproval,
-                    &approval_id,
-                );
-                let claim =
-                    cas_update::<acteon_core::BusApproval, _>(&state, &key, "approval gone", |a| {
-                        if a.status != acteon_core::BusApprovalStatus::Pending {
-                            return Err((
-                                StatusCode::CONFLICT,
-                                Json(ErrorResponse {
-                                    error: format!(
-                                        "approval transitioned to {:?} between read and write",
-                                        a.status
-                                    ),
-                                }),
-                            )
-                                .into_response());
-                        }
-                        a.status = acteon_core::BusApprovalStatus::Approving;
-                        a.decided_by = Some(req.decided_by.clone());
-                        a.decided_at = Some(Utc::now());
-                        a.decision_note.clone_from(&req.decision_note);
-                        Ok(())
-                    })
-                    .await;
-                if let Err(resp) = claim {
-                    return resp;
-                }
-                // Pending → Approving means the row leaves the
-                // pending-listings index. Clear best-effort.
-                let store: std::sync::Arc<dyn acteon_state::StateStore> = {
-                    let gw = state.gateway.read().await;
-                    gw.state_store().clone()
-                };
-                clear_pending_index(&store, &namespace, &tenant, &approval_id).await;
-            }
-            acteon_core::BusApprovalStatus::Approving => {
-                // Already claimed; the original `decided_by` stays. The
-                // produce below is the retry. If the message did land
-                // on the previous attempt and only the
-                // Approving → Approved CAS failed, the consumer-side
-                // dedup on `call_id` keeps the topic clean (Phase 6a
-                // documents this — `lookup_tool_result` returns the
-                // first matching record).
-                tracing::info!(
-                    approval_id = %approval_id,
-                    "approve called on Approving row; treating as retry",
-                );
-            }
-        }
-        // Resolve the conversation that owns this approval — its
-        // `effective_events_topic()` is what the produce targets.
-        // An operator-approval row carries a conversation + envelope
-        // (`BusApproval::validate` guarantees it for this kind, and
-        // the kind guard above already rejected task-pause rows).
-        // A missing field here means a corrupt row.
-        let (Some(parked_conversation_id), Some(parked_envelope)) = (
-            approval.conversation_id.as_deref(),
-            approval.envelope.as_ref(),
-        ) else {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: format!(
-                        "operator-approval row {approval_id} is missing its conversation_id or envelope"
-                    ),
-                }),
-            )
-                .into_response();
-        };
-        let conv =
-            match load_conversation(&state, &namespace, &tenant, parked_conversation_id).await {
-                Ok(c) => c,
-                Err(resp) => return resp,
-            };
-        let envelope = match parked_envelope {
-            acteon_core::BusApprovalEnvelope::ToolCall(c) => c.clone(),
-        };
-        let payload = match serde_json::to_value(&envelope) {
-            Ok(v) => v,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
-        };
-        let events_topic = conv.effective_events_topic();
-        // Re-validate against the topic schema in case the binding
-        // changed while the row was parked.
-        if let Err(resp) = validate_payload_against_topic_schema(
-            &state,
-            &conv.namespace,
-            &conv.tenant,
-            &events_topic,
-            &payload,
-        )
-        .await
+            .await
         {
-            return resp;
+            Ok(claim) => claim,
+            Err(error) => return approval_decision_error_response(&error),
+        };
+        if !claim.newly_claimed {
+            tracing::info!(approval_id = %claim.approval.approval_id,
+                "approve called on Approving row; treating as retry");
         }
-        let mut msg = acteon_bus::BusMessage::new(events_topic.clone(), payload)
-            .with_key(&conv.conversation_id);
-        msg.headers.insert(
-            "acteon.conversation.id".into(),
-            conv.conversation_id.clone(),
-        );
-        if let Some(s) = &envelope.sender {
-            msg.headers
-                .insert("acteon.conversation.sender".into(), s.clone());
-        }
-        stamp_tool_envelope_headers(
-            &mut msg,
-            ENVELOPE_KIND_TOOL_CALL,
-            &envelope.call_id,
-            envelope.correlation_id.as_deref(),
-            envelope.reply_to.as_deref(),
-        );
-        // Stamp an additional approval-trace header so audit
-        // pipelines can correlate the produced record back to the
-        // approval row that gated it.
-        msg.headers
-            .insert("acteon.approval.id".into(), approval.approval_id.clone());
-        let receipt = match backend.produce(msg).await {
-            Ok(r) => r,
-            Err(e) => {
-                // The row is now in Approving (either we just put it
-                // there or it was already there from a prior attempt).
-                // The reconciler will retry until the produce
-                // succeeds. Surface 503 so the caller knows it's
-                // mid-flight, not failed-permanently.
+        let delivery = match approvals
+            .deliver(&namespace, &tenant, &approval_id, true)
+            .await
+        {
+            Ok(delivery) => delivery,
+            Err(crate::bus_delivery::ApprovalDeliveryError::Validation(error)) => {
+                return delivery_validation_response(error);
+            }
+            Err(error) => {
+                let status = match &error {
+                    crate::bus_delivery::ApprovalDeliveryError::Conflict => StatusCode::CONFLICT,
+                    crate::bus_delivery::ApprovalDeliveryError::Transport(_) => {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
                 return (
-                    StatusCode::SERVICE_UNAVAILABLE,
+                    status,
                     Json(ErrorResponse {
-                        error: format!(
-                            "produce failed; approval is in Approving state and will be retried by the reconciler: {e}"
-                        ),
+                        error: error.to_string(),
                     }),
                 )
                     .into_response();
             }
         };
-        // Step 2 of the state machine: Approving → Approved with
-        // produce coordinates. If this CAS fails the message is
-        // already on Kafka and the reconciler will see the row is
-        // still Approving and retry — but the consumer-side dedup
-        // on `call_id` (Phase 6a) keeps the eventual scan clean.
-        let key = StateKey::new(
-            namespace.clone(),
-            tenant.clone(),
-            KeyKind::BusApproval,
-            &approval_id,
-        );
-        let updated =
-            cas_update::<acteon_core::BusApproval, _>(&state, &key, "approval gone", |a| {
-                if a.status != acteon_core::BusApprovalStatus::Approving {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "approval transitioned out of Approving to {:?}",
-                                a.status
-                            ),
-                        }),
-                    )
-                        .into_response());
-                }
-                a.status = acteon_core::BusApprovalStatus::Approved;
-                a.produced_partition = Some(receipt.partition);
-                a.produced_offset = Some(receipt.offset);
-                a.produced_at = Some(receipt.timestamp);
-                Ok(())
-            })
-            .await;
-        let approval_view = match updated {
-            Ok(a) => approval_to_view(&a),
-            Err(_resp) => {
-                // The Kafka record landed; the row update lost a CAS
-                // race or the row vanished. The bus is the source of
-                // truth — surface the receipt and log loudly. The
-                // reconciler will eventually fix the row by re-
-                // producing (idempotent at the consumer-dedup layer).
-                tracing::warn!(
-                    approval_id = %approval_id,
-                    partition = receipt.partition,
-                    offset = receipt.offset,
-                    "approve produced to Kafka but Approving → Approved CAS failed; reconciler will retry",
-                );
-                let mut a = approval.clone();
-                a.status = acteon_core::BusApprovalStatus::Approved;
-                a.decided_by = Some(req.decided_by.clone());
-                a.decided_at = Some(Utc::now());
-                a.decision_note.clone_from(&req.decision_note);
-                a.produced_partition = Some(receipt.partition);
-                a.produced_offset = Some(receipt.offset);
-                a.produced_at = Some(receipt.timestamp);
-                approval_to_view(&a)
-            }
-        };
+        let approval_view = approval_to_view(&delivery.approval);
+        let receipt = delivery.receipt;
         let mut cursor_map = std::collections::BTreeMap::new();
         cursor_map.insert(receipt.partition, receipt.offset);
         let cursor = encode_replay_cursor(&cursor_map);
         (
-            StatusCode::OK,
+            if delivery.finalized {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            },
             Json(BusApprovalDecisionResponse {
                 approval: approval_view,
                 receipt: Some(ToolEnvelopeReceipt {
                     events_topic: receipt.topic,
-                    conversation_id: conv.conversation_id,
-                    call_id: envelope.call_id,
+                    conversation_id: delivery.conversation_id,
+                    call_id: delivery.call_id,
                     partition: receipt.partition,
                     offset: receipt.offset,
                     produced_at: receipt.timestamp,
@@ -8397,73 +8102,30 @@ pub async fn reject_bus_approval(
         if let Err(resp) = validate_decision_note(req.decision_note.as_deref()) {
             return resp;
         }
-        let key = StateKey::new(
-            namespace.clone(),
-            tenant.clone(),
-            KeyKind::BusApproval,
-            &approval_id,
+        let approvals = crate::bus_delivery::ApprovalOperations::new(
+            state.gateway.state_store().clone(),
+            state.bus_backend.clone().expect("checked above"),
         );
-        let updated =
-            cas_update::<acteon_core::BusApproval, _>(&state, &key, "approval not found", |a| {
-                // The bus reject endpoint is for operator-approval
-                // rows; a task-pause approval is resolved through the
-                // A2A Task API.
-                if a.kind != acteon_core::PauseKind::OperatorApproval {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "approval {} is a task pause ({}); resolve it via the A2A Task API",
-                                a.approval_id,
-                                a.kind.as_str()
-                            ),
-                        }),
-                    )
-                        .into_response());
-                }
-                // Only Pending rows can be rejected. Approving means
-                // the operator has already decided "approve" and the
-                // produce is in flight — rejecting at that point
-                // would race the reconciler. Terminal rows obviously
-                // can't transition.
-                if a.status != acteon_core::BusApprovalStatus::Pending {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "approval {} cannot be rejected from status {:?} (only Pending is rejectable)",
-                                a.approval_id, a.status
-                            ),
-                        }),
-                    )
-                        .into_response());
-                }
-                a.status = acteon_core::BusApprovalStatus::Rejected;
-                a.decided_by = Some(req.decided_by.clone());
-                a.decided_at = Some(Utc::now());
-                a.decision_note.clone_from(&req.decision_note);
-                Ok(())
-            })
+        let updated = approvals
+            .reject(
+                &namespace,
+                &tenant,
+                &approval_id,
+                &req.decided_by,
+                req.decision_note.as_deref(),
+                Utc::now(),
+            )
             .await;
         match updated {
-            Ok(a) => {
-                // Pending → Rejected means the row leaves the
-                // pending-listings index. Clear best-effort.
-                let store: std::sync::Arc<dyn acteon_state::StateStore> = {
-                    let gw = state.gateway.read().await;
-                    gw.state_store().clone()
-                };
-                clear_pending_index(&store, &namespace, &tenant, &approval_id).await;
-                (
-                    StatusCode::OK,
-                    Json(BusApprovalDecisionResponse {
-                        approval: approval_to_view(&a),
-                        receipt: None,
-                    }),
-                )
-                    .into_response()
-            }
-            Err(resp) => resp,
+            Ok(approval) => (
+                StatusCode::OK,
+                Json(BusApprovalDecisionResponse {
+                    approval: approval_to_view(&approval),
+                    receipt: None,
+                }),
+            )
+                .into_response(),
+            Err(error) => approval_decision_error_response(&error),
         }
     }
     #[cfg(not(feature = "bus"))]

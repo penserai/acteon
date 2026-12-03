@@ -587,4 +587,18 @@ class BusTest {
         assertTrue(json.contains("\"reason\":\"flaky retries\""), json);
         assertTrue(json.contains("\"expires_at\":\"2026-05-23T12:00:00Z\""), json);
     }
+
+    @Test
+    void approvalFixturePreservesBlockingAndUncertainty() throws Exception {
+        var fixture = MAPPER.readTree(java.nio.file.Files.readString(
+            java.nio.file.Path.of("../contract-fixtures/bus-approvals.json")));
+        assertNull(MAPPER.treeToValue(fixture.get("legacy"), Bus.BusApprovalView.class).deliveryError());
+        assertEquals(fixture.get("blocked").get("delivery_error").asText(),
+            MAPPER.treeToValue(fixture.get("blocked"), Bus.BusApprovalView.class).deliveryError());
+        var uncertain = MAPPER.treeToValue(fixture.get("uncertain"), Bus.BusApprovalDecisionResponse.class);
+        assertEquals("approving", uncertain.approval().status());
+        assertEquals("original-operator", uncertain.approval().decidedBy());
+        assertNull(uncertain.approval().producedOffset());
+        assertEquals(42, uncertain.receipt().offset());
+    }
 }

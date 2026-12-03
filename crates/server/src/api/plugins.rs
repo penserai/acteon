@@ -50,7 +50,7 @@ pub struct ListPluginsResponse {
     )
 )]
 pub async fn list_plugins(State(state): State<AppState>) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let Some(runtime) = gw.wasm_runtime() else {
         return (
             StatusCode::OK,
@@ -109,7 +109,7 @@ pub async fn unregister_plugin(
             .into_response();
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let Some(runtime) = gw.wasm_runtime() else {
         return (
             StatusCode::NOT_IMPLEMENTED,

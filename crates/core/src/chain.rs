@@ -1381,6 +1381,9 @@ pub struct ChainState {
     /// Runtime-only; absent from stored JSON and HTTP responses.
     #[serde(skip)]
     pub state_version: Option<u64>,
+    /// Internal history-retention handoff. Absent on legacy executions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_retention: Option<crate::execution_history::HistoryRetention>,
     /// Unique identifier for this chain execution.
     pub chain_id: String,
     /// Name of the chain configuration.

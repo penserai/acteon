@@ -53,7 +53,7 @@ async fn load(
             "invalid stage scope or processor ID",
         ));
     }
-    let store = state.gateway.read().await.state_store().clone();
+    let store = state.gateway.as_ref().state_store().clone();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         acteon_bus::stage::StreamStageOperator::load(

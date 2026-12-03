@@ -58,6 +58,28 @@ the wire format or building a parallel pipeline.
    `decided_at`, `decision_note`, and the produced
    `partition`/`offset`/`produced_at`.
 
+Manual approval and background recovery use the same preparation, publication,
+and receipt finalization operation. A payload rejected by the current schema is not
+published by a later recovery pass. Missing, corrupt, or mismatched topic/schema
+records also prevent delivery; restore the registration or binding before
+retrying. A registered topic without a schema binding accepts any payload.
+Permanent validation refusal is persisted in the optional `delivery_error`
+field, visible in approval GET/list responses and the admin UI. The row stays
+`Approving`, but automatic recovery skips it. After repairing the configuration,
+explicitly call `approve` (or **Retry produce** in the UI) to revalidate and resume.
+Transient store or transport failures remain eligible for automatic recovery.
+Retrying an `Approving` row preserves the original operator decision. An older
+attempt may already have published before its receipt was saved, so validation
+failure on a retry does not prove that no earlier publication occurred.
+
+An approval response is HTTP `200` when durable finalization is confirmed. HTTP
+`202` carries the actual publication receipt and the last observed `Approving`
+snapshot when finalization is uncertain. Refresh the approval to observe its
+current durable state; a storage error can mean a write succeeded but its
+acknowledgement was lost. Concurrent attempts preserve the first durable receipt;
+the response's top-level receipt always describes that request's publication.
+Legacy stored rows without `delivery_error` remain readable and retryable.
+
 `POST /v1/bus/approvals/{approval_id}/reject`:
 
 1. CAS-transitions the row from `Pending` to `Rejected` with the
@@ -260,20 +282,20 @@ retry semantics preserve audit.
 
 Trust model carry-overs:
 
-- **Idempotent producer + consumer-side `call_id` dedup** keep
-  the Kafka topic clean across retries. The lookup primitive
-  returns the *first* record matching `call_id` (Phase 6a
-  documented this), so even if the producer accidentally lands
-  two records, downstream consumers see one.
+- **Consumers must deduplicate by `call_id`.** Separate delivery attempts can
+  create multiple Kafka records, including after a crash between publication and
+  receipt persistence. The lookup primitive returns the first matching record;
+  ordinary subscribers must enforce their own deduplication. Neither receipt CAS
+  nor producer idempotence makes this operation exactly once.
 - **Reject only works from `Pending`.** Once `Approving`, the
   operator has already decided "approve" and the produce is in
   flight; rejecting at that point would race the retry.
 - **Background reconciliation worker** ships in Phase 10
   alongside the state machine. The server spawns a periodic
   sweep (60 s by default) that scans for `Approving` rows
-  older than 30 s, re-produces them to Kafka, and CAS-
-  transitions them to `Approved`. Operators no longer have to
-  manually retry stuck rows. The reconciler is idempotent —
+  older than 30 s and without `delivery_error`, validates and re-produces them,
+  and CAS-transitions them to `Approved`. Transient failures recover without an
+  operator retry; permanent validation refusals require explicit intervention.
   a row already `Approved` is skipped; a row already in
   `Approving` is left alone if a fresh `decided_at` says the
   approve handler is still mid-flight. Tunable via

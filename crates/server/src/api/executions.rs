@@ -45,6 +45,8 @@ pub struct ExecutionsQueryParams {
     pub attr: Option<String>,
     /// Maximum number of executions to return (default 200).
     pub limit: Option<usize>,
+    /// Opaque continuation from the preceding response.
+    pub cursor: Option<String>,
 }
 
 /// Namespace/tenant query for execution detail endpoints.
@@ -95,6 +97,9 @@ pub struct ExecutionSummary {
 pub struct ListExecutionsResponse {
     /// Matching executions, most recently started first.
     pub executions: Vec<ExecutionSummary>,
+    /// Opaque continuation when more index rows remain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Response carrying an execution's full event history.
@@ -106,6 +111,22 @@ pub struct ExecutionHistoryResponse {
     /// per-event payload fields).
     #[schema(value_type = Vec<Object>)]
     pub events: Vec<serde_json::Value>,
+    /// Opaque continuation when more history rows remain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Scoped pagination for execution history.
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct ExecutionHistoryQueryParams {
+    #[param(ignore)]
+    pub namespace: String,
+    #[param(ignore)]
+    pub tenant: String,
+    /// Opaque continuation from the preceding response.
+    pub cursor: Option<String>,
+    /// Maximum visible events in this page (default and maximum 5001).
+    pub limit: Option<usize>,
 }
 
 /// Request body for delivering a signal to an execution.
@@ -213,17 +234,19 @@ pub async fn list_executions(
         started_before: params.started_before,
         attributes,
         limit: params.limit,
+        cursor: params.cursor.clone(),
     };
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
-        .list_executions(&params.namespace, &params.tenant, &filter)
+        .list_executions_page(&params.namespace, &params.tenant, &filter)
         .await
     {
-        Ok(executions) => (
+        Ok(page) => (
             StatusCode::OK,
             Json(ListExecutionsResponse {
-                executions: executions.iter().map(summarize).collect(),
+                executions: page.executions.iter().map(summarize).collect(),
+                next_cursor: page.next_cursor,
             }),
         )
             .into_response(),
@@ -263,7 +286,7 @@ pub async fn get_execution(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .get_chain_status(&params.namespace, &params.tenant, &execution_id)
         .await
@@ -296,7 +319,7 @@ pub async fn get_execution(
                    step transitions, timers, signals, and the terminal outcome.",
     params(
         ("execution_id" = String, Path, description = "Execution ID"),
-        ExecutionNamespaceParams,
+        ExecutionHistoryQueryParams,
     ),
     responses(
         (status = 200, description = "Event history", body = ExecutionHistoryResponse),
@@ -307,18 +330,24 @@ pub async fn get_execution_history(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     Path(execution_id): Path<String>,
-    ScopedQuery(params): ScopedQuery<ExecutionNamespaceParams>,
+    ScopedQuery(params): ScopedQuery<ExecutionHistoryQueryParams>,
 ) -> impl IntoResponse {
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
-        .get_execution_history(&params.namespace, &params.tenant, &execution_id)
+        .get_execution_history_page(
+            &params.namespace,
+            &params.tenant,
+            &execution_id,
+            params.cursor.clone(),
+            params.limit.unwrap_or(acteon_core::MAX_HISTORY_EVENTS + 1),
+        )
         .await
     {
-        Ok(history) => {
-            if history.events.is_empty() {
+        Ok(page) => {
+            if page.history.events.is_empty() && params.cursor.is_none() {
                 // Distinguish "no history" from "unknown execution".
                 match gw
                     .get_chain_status(&params.namespace, &params.tenant, &execution_id)
@@ -345,7 +374,8 @@ pub async fn get_execution_history(
                     }
                 }
             }
-            let events = history
+            let events = page
+                .history
                 .events
                 .iter()
                 .filter_map(|e| serde_json::to_value(e).ok())
@@ -355,6 +385,7 @@ pub async fn get_execution_history(
                 Json(ExecutionHistoryResponse {
                     execution_id,
                     events,
+                    next_cursor: page.next_cursor,
                 }),
             )
                 .into_response()
@@ -399,7 +430,7 @@ pub async fn signal_execution(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .signal_chain(
             &req.namespace,
@@ -458,7 +489,7 @@ pub async fn upsert_execution_attributes(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .upsert_search_attributes(&req.namespace, &req.tenant, &execution_id, req.attributes)
         .await
@@ -520,7 +551,7 @@ pub async fn reset_execution(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .reset_execution(
             &req.namespace,

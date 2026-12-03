@@ -58,10 +58,19 @@ pub struct StateConfig {
     /// backends, which delegate expiry to the underlying store.
     #[serde(default = "default_memory_sweep_interval_secs")]
     pub memory_sweep_interval_secs: u64,
+
+    /// Maximum state entries and lock names examined by one memory-backend
+    /// sweep turn. A complete traversal resumes across intervals.
+    #[serde(default = "default_memory_sweep_max_records")]
+    pub memory_sweep_max_records: usize,
 }
 
 fn default_memory_sweep_interval_secs() -> u64 {
     60
+}
+
+fn default_memory_sweep_max_records() -> usize {
+    1_000
 }
 
 impl Default for StateConfig {
@@ -80,6 +89,7 @@ impl Default for StateConfig {
             tls_ca_cert_path: None,
             tls_insecure: None,
             memory_sweep_interval_secs: default_memory_sweep_interval_secs(),
+            memory_sweep_max_records: default_memory_sweep_max_records(),
         }
     }
 }

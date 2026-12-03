@@ -1,0 +1,446 @@
+{
+  "roots": [
+    "CreateQuotaRequest",
+    "UpdateQuotaRequest",
+    "QuotaResponse",
+    "QuotaUsageResponse",
+    "ListQuotasResponse",
+    "ErrorResponse"
+  ],
+  "schemas": {
+    "CreateQuotaRequest": {
+      "additionalProperties": false,
+      "description": "Request body for creating a quota policy.",
+      "properties": {
+        "description": {
+          "description": "Optional human-readable description.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether this quota is active. Omission preserves enabled-by-default behavior.",
+          "type": "boolean"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Arbitrary key-value labels.",
+          "propertyNames": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "max_actions": {
+          "description": "Maximum number of actions allowed per window.",
+          "example": 1000,
+          "format": "int64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "overage_behavior": {
+          "$ref": "#/components/schemas/OverageBehavior",
+          "description": "Behavior when the quota is exceeded."
+        },
+        "per_principal": {
+          "description": "Whether this policy applies per-principal. When true, a\nseparate counter is maintained for every unique principal\nthat matches the policy's other dimensions.",
+          "type": "boolean"
+        },
+        "principal": {
+          "description": "Optional principal (caller) scope. When omitted, the policy\ncounts every caller. When set, only dispatches made by the\nmatching caller (API key name or JWT subject) count against\nthis policy. Unauthenticated and internal (chain step,\nscheduled, recurring) dispatches never match a\nprincipal-scoped policy.",
+          "example": "svc-billing",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "description": "Optional provider scope. When omitted, the policy is\ngeneric and counts every dispatch for the tenant. When set,\nonly dispatches whose `action.provider` equals this value\ncount against (and are enforced by) this policy.",
+          "example": "slack",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window": {
+          "description": "Time window: `\"hourly\"`, `\"daily\"`, `\"weekly\"`, `\"monthly\"`, or a custom\nnumber of seconds (as an integer).",
+          "example": "daily",
+          "type": "string"
+        }
+      },
+      "required": [
+        "max_actions",
+        "window",
+        "overage_behavior"
+      ],
+      "type": "object"
+    },
+    "ErrorResponse": {
+      "description": "Generic error response returned on failures.",
+      "properties": {
+        "error": {
+          "description": "Error message.",
+          "example": "rule not found: unknown-rule",
+          "type": "string"
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "type": "object"
+    },
+    "ListQuotasResponse": {
+      "description": "Response for listing quota policies.",
+      "properties": {
+        "count": {
+          "description": "Total count of results returned.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "quotas": {
+          "description": "List of quota policies.",
+          "items": {
+            "$ref": "#/components/schemas/QuotaResponse"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "quotas",
+        "count"
+      ],
+      "type": "object"
+    },
+    "OverageBehavior": {
+      "description": "Behavior when a tenant exceeds their quota limit.",
+      "oneOf": [
+        {
+          "description": "Block the action entirely (HTTP 429).",
+          "enum": [
+            "block"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Allow the action but emit a warning header and metric.",
+          "enum": [
+            "warn"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Degrade to a lower-priority fallback provider.",
+          "properties": {
+            "degrade": {
+              "description": "Degrade to a lower-priority fallback provider.",
+              "properties": {
+                "fallback_provider": {
+                  "description": "Provider to route to when quota is exceeded.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "fallback_provider"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "degrade"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Allow the action and send a notification to the tenant admin.",
+          "properties": {
+            "notify": {
+              "description": "Allow the action and send a notification to the tenant admin.",
+              "properties": {
+                "target": {
+                  "description": "Notification target (e.g., email address or webhook URL).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "notify"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "QuotaResponse": {
+      "description": "Full quota policy response (includes optional current usage).",
+      "properties": {
+        "created_at": {
+          "description": "When the quota was created.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "description": {
+          "description": "Optional description.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Whether this quota is currently active.",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "Unique quota policy ID.",
+          "type": "string"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Arbitrary labels.",
+          "propertyNames": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "max_actions": {
+          "description": "Maximum actions per window.",
+          "format": "int64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "namespace": {
+          "description": "Namespace.",
+          "type": "string"
+        },
+        "overage_behavior": {
+          "$ref": "#/components/schemas/OverageBehavior",
+          "description": "Overage behavior."
+        },
+        "per_principal": {
+          "description": "Whether this quota applies per-principal.",
+          "type": "boolean"
+        },
+        "principal": {
+          "description": "Optional principal (caller) scope (`None` = applies to every caller).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "description": "Optional provider scope (`None` = generic catch-all).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tenant": {
+          "description": "Tenant.",
+          "type": "string"
+        },
+        "updated_at": {
+          "description": "When the quota was last updated.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "usage": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/components/schemas/QuotaUsageResponse",
+              "description": "Current usage (populated on single-get requests)."
+            }
+          ]
+        },
+        "window": {
+          "$ref": "#/components/schemas/QuotaWindow",
+          "description": "Time window."
+        }
+      },
+      "required": [
+        "id",
+        "namespace",
+        "tenant",
+        "per_principal",
+        "max_actions",
+        "window",
+        "overage_behavior",
+        "enabled",
+        "created_at",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "QuotaUsageResponse": {
+      "description": "Current usage snapshot for a quota policy.",
+      "properties": {
+        "limit": {
+          "description": "Maximum actions allowed.",
+          "format": "int64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "remaining": {
+          "description": "Remaining actions.",
+          "format": "int64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "resets_at": {
+          "description": "When the current window resets.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "used": {
+          "description": "Actions used in the current window.",
+          "format": "int64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "used",
+        "limit",
+        "remaining",
+        "resets_at"
+      ],
+      "type": "object"
+    },
+    "QuotaWindow": {
+      "description": "Time window over which quota usage is tracked.",
+      "oneOf": [
+        {
+          "description": "Rolling 1-hour window.",
+          "enum": [
+            "hourly"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Rolling 24-hour window.",
+          "enum": [
+            "daily"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Rolling 7-day window.",
+          "enum": [
+            "weekly"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Rolling 30-day window.",
+          "enum": [
+            "monthly"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Custom window duration in seconds.",
+          "properties": {
+            "custom": {
+              "description": "Custom window duration in seconds.",
+              "properties": {
+                "seconds": {
+                  "description": "Window duration in seconds.",
+                  "format": "int64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "seconds"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "custom"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "UpdateQuotaRequest": {
+      "additionalProperties": false,
+      "description": "Request body for updating a quota policy.",
+      "properties": {
+        "description": {
+          "description": "Updated description.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Updated enabled state.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Updated labels.",
+          "propertyNames": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "max_actions": {
+          "description": "Updated maximum actions per window.",
+          "format": "int64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "overage_behavior": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/components/schemas/OverageBehavior",
+              "description": "Updated overage behavior."
+            }
+          ]
+        },
+        "per_principal": {
+          "description": "Updated per-principal state.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "window": {
+          "description": "Updated time window.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "source": "acteon-server OpenAPI component schemas"
+}

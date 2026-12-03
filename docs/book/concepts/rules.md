@@ -289,8 +289,17 @@ These enable **inhibition** patterns — suppressing dependent alerts when a par
 When a `rules.directory` is configured, Acteon watches the directory for changes and automatically reloads rules. You can also trigger a manual reload:
 
 ```bash
-curl -X POST http://localhost:8080/v1/rules/reload
+curl -X POST http://localhost:8080/v1/rules/reload \
+  -H 'Content-Type: application/json' \
+  -d '{"directory":"./rules"}'
 ```
+
+When authentication is enabled, include an operator or administrator credential.
+Both reload paths install the replacement only after every matching file loads
+successfully. A read or parse failure preserves the previous rules and their
+behavior. A successful reload of a directory with no matching rules clears the
+rule set; actions then receive the default allow verdict unless another gateway
+control prevents execution.
 
 ## See Also
 

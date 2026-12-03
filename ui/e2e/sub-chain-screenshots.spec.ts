@@ -1,7 +1,7 @@
 /**
  * Playwright script to capture Sub-Chains documentation screenshots with realistic mock data.
  *
- * Usage: npx playwright test sub-chain-screenshots --project chromium
+ * Usage: npm run test:visual -- sub-chain-screenshots --project chromium
  */
 import { test } from '@playwright/test'
 import path from 'node:path'

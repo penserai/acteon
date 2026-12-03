@@ -16,7 +16,7 @@ use acteon_gateway::Gateway;
 use acteon_state::{KeyKind, StateKey, StateStore};
 use chrono::Utc;
 use serde::Deserialize;
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::Notify;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -153,7 +153,7 @@ fn entry_to_profile(entry: StaticProfileEntry) -> TemplateProfile {
 
 pub async fn reload_from_file(
     path: &Path,
-    gateway: &Arc<RwLock<Gateway>>,
+    gateway: &Arc<Gateway>,
     state: &Arc<dyn StateStore>,
 ) -> Result<ReconcileReport, String> {
     let contents =
@@ -188,7 +188,7 @@ pub async fn reload_from_file(
 async fn reconcile(
     desired_templates: Vec<Template>,
     desired_profiles: Vec<TemplateProfile>,
-    gateway: &Arc<RwLock<Gateway>>,
+    gateway: &Arc<Gateway>,
     state: &Arc<dyn StateStore>,
 ) -> Result<ReconcileReport, String> {
     let desired_template_ids: std::collections::HashSet<String> =
@@ -203,17 +203,17 @@ async fn reconcile(
     let mut templates_upserted = 0usize;
     for tpl in desired_templates {
         write_template(state.as_ref(), &tpl).await?;
-        let gw = gateway.read().await;
+        let gw = gateway.as_ref();
         gw.set_template(tpl);
-        drop(gw);
+
         templates_upserted += 1;
     }
     let mut profiles_upserted = 0usize;
     for prof in desired_profiles {
         write_profile(state.as_ref(), &prof).await?;
-        let gw = gateway.read().await;
+        let gw = gateway.as_ref();
         gw.set_template_profile(prof);
-        drop(gw);
+
         profiles_upserted += 1;
     }
 
@@ -222,9 +222,9 @@ async fn reconcile(
     for tref in existing.templates {
         if !desired_template_ids.contains(&tref.id) {
             delete_template(state.as_ref(), &tref).await?;
-            let gw = gateway.read().await;
+            let gw = gateway.as_ref();
             gw.remove_template(&tref.namespace, &tref.tenant, &tref.name);
-            drop(gw);
+
             templates_deleted += 1;
         }
     }
@@ -232,9 +232,9 @@ async fn reconcile(
     for pref in existing.profiles {
         if !desired_profile_ids.contains(&pref.id) {
             delete_profile(state.as_ref(), &pref).await?;
-            let gw = gateway.read().await;
+            let gw = gateway.as_ref();
             gw.remove_template_profile(&pref.namespace, &pref.tenant, &pref.name);
-            drop(gw);
+
             profiles_deleted += 1;
         }
     }

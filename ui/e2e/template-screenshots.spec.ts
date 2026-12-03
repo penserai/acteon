@@ -1,7 +1,7 @@
 /**
  * Playwright script to capture Templates admin UI screenshots with realistic mock data.
  *
- * Usage: npx playwright test template-screenshots --project chromium
+ * Usage: npm run test:visual -- template-screenshots --project chromium
  */
 import { test } from '@playwright/test'
 import path from 'node:path'

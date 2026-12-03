@@ -508,6 +508,7 @@ mod tests {
         let now = Utc::now();
         ChainState {
             state_version: None,
+            history_retention: None,
             chain_id: chain_id.into(),
             chain_name: "test-chain".into(),
             origin_action: Action::new(

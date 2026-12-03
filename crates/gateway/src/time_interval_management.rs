@@ -84,6 +84,34 @@ pub fn time_interval_cache_id(namespace: &str, tenant: &str, name: &str) -> Stri
 }
 
 impl Gateway {
+    pub(crate) fn install_time_interval_sync_snapshot(
+        &self,
+        rows: Vec<(String, String)>,
+        version: i64,
+    ) -> usize {
+        let mut cache: IntervalCache = HashMap::new();
+        let mut loaded = 0;
+        for (_, raw) in rows {
+            let Ok(interval) = serde_json::from_str::<TimeInterval>(&raw) else {
+                warn!("time interval load: failed to parse record");
+                continue;
+            };
+            if let Err(error) = interval.validate() {
+                warn!(%error, "time interval load: skipping invalid record");
+                continue;
+            }
+            cache
+                .entry(interval.namespace.clone())
+                .or_default()
+                .push(interval);
+            loaded += 1;
+        }
+        *self.time_intervals.write() = cache;
+        self.sync_versions
+            .record(acteon_state::SyncDomain::TimeIntervals, version);
+        loaded
+    }
+
     /// Evaluate the matched rule's time-interval references against `now`.
     ///
     /// `rule_name` is the name returned by the rule engine for the matched
@@ -102,15 +130,31 @@ impl Gateway {
         rule_name: Option<&str>,
         now: DateTime<Utc>,
     ) -> TimeIntervalDecision {
+        self.check_time_intervals_with_rules(
+            &self.rule_snapshot(),
+            action_namespace,
+            action_tenant,
+            rule_name,
+            now,
+        )
+    }
+
+    pub(crate) fn check_time_intervals_with_rules(
+        &self,
+        engine: &acteon_rules::RuleEngine,
+        action_namespace: &str,
+        action_tenant: &str,
+        rule_name: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> TimeIntervalDecision {
         let Some(rule_name) = rule_name else {
             return TimeIntervalDecision::Proceed;
         };
 
-        // Look up the rule by name in the engine. If the rule can't be
-        // found (it was disabled or removed between evaluate and check),
-        // we conservatively proceed — the rule engine already determined
-        // the verdict and we don't want a stale lookup to silently mute.
-        let Some(rule) = self.engine.rules().iter().find(|r| r.name == rule_name) else {
+        // Dispatch supplies the engine that produced its verdict. Standalone
+        // callers may refer to a name absent from the current snapshot; that
+        // name has no interval references to evaluate.
+        let Some(rule) = engine.rules().iter().find(|r| r.name == rule_name) else {
             return TimeIntervalDecision::Proceed;
         };
 

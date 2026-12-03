@@ -147,6 +147,35 @@ fn action_labels(metadata: &ActionMetadata) -> &HashMap<String, String> {
 }
 
 impl Gateway {
+    pub(crate) fn install_silence_sync_snapshot(
+        &self,
+        rows: Vec<(String, String)>,
+        version: i64,
+    ) -> usize {
+        let mut cache: HashMap<String, Vec<CachedSilence>> = HashMap::new();
+        let mut loaded = 0;
+        for (_, raw) in rows {
+            let Ok(silence) = serde_json::from_str::<Silence>(&raw) else {
+                warn!("silence cache load: failed to parse silence record");
+                continue;
+            };
+            match CachedSilence::new(silence) {
+                Ok(cached) => {
+                    cache
+                        .entry(cached.silence.namespace.clone())
+                        .or_default()
+                        .push(cached);
+                    loaded += 1;
+                }
+                Err(error) => warn!(%error, "silence cache load: skipping malformed silence"),
+            }
+        }
+        *self.silences.write() = cache;
+        self.sync_versions
+            .record(acteon_state::SyncDomain::Silences, version);
+        loaded
+    }
+
     /// Check whether an action should be silenced.
     ///
     /// Returns the ID of the first matching silence, or `None`. Called

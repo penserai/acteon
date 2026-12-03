@@ -776,7 +776,7 @@ impl TaskScope {
         }
     }
 
-    fn task_key(&self, task_id: &str) -> StateKey {
+    pub(crate) fn task_key(&self, task_id: &str) -> StateKey {
         StateKey::new(
             self.namespace.clone(),
             self.tenant.clone(),
@@ -1072,53 +1072,56 @@ impl TaskEngine {
     /// state, its status timestamp and final state are sufficient to recreate
     /// the audit record after an unavailable audit backend or restart. A
     /// successful receipt is never duplicated because the audit ID is stable.
-    pub(crate) async fn reconcile_terminal_audits(&self) -> Result<usize, TaskEngineError> {
+    pub(crate) async fn reconcile_terminal_audit_key(
+        &self,
+        canonical: &str,
+    ) -> Result<bool, TaskEngineError> {
         let Some(audit) = &self.audit else {
-            return Ok(0);
+            return Ok(false);
         };
+        let parts: Vec<_> = canonical.splitn(4, ':').collect();
+        if parts.len() != 4 || parts[2] != KeyKind::A2aTask.as_str() {
+            return Err(TaskEngineError::InvalidDurableRecord(
+                "invalid audit discovery key".into(),
+            ));
+        }
+        let key = TaskScope::new(parts[0], parts[1]).task_key(parts[3]);
+        let Some(raw) = self.state.get(&key).await? else {
+            return Ok(false);
+        };
+        let task = decode_persisted_task(&raw)?;
+        if task.namespace != parts[0] || task.tenant != parts[1] || task.id != parts[3] {
+            return Err(TaskEngineError::InvalidDurableRecord(
+                "task audit identity mismatch".into(),
+            ));
+        }
+        if !task.status.state.is_terminal()
+            || audit
+                .get_by_id(&task_terminal_audit_id(&task))
+                .await?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        audit
+            .record(build_task_terminal_audit_record(
+                &task,
+                "terminal_recovery",
+                None,
+                task.status.timestamp,
+            ))
+            .await?;
+        Ok(true)
+    }
 
-        let entries = self.state.scan_keys_by_kind(KeyKind::A2aTask).await?;
+    /// Test-only whole-population harness; production recovery pages its keys.
+    #[cfg(test)]
+    async fn reconcile_terminal_audits(&self) -> Result<usize, TaskEngineError> {
         let mut replayed = 0;
-        let mut first_error = None;
-        for (_, raw) in entries {
-            let task = match decode_persisted_task(&raw) {
-                Ok(task) => task,
-                Err(error) => {
-                    warn!(%error, "skipping malformed task row during terminal audit recovery");
-                    continue;
-                }
-            };
-            if !task.status.state.is_terminal() {
-                continue;
-            }
-
-            let receipt_id = task_terminal_audit_id(&task);
-            match audit.get_by_id(&receipt_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    let record = build_task_terminal_audit_record(
-                        &task,
-                        "terminal_recovery",
-                        None,
-                        task.status.timestamp,
-                    );
-                    match audit.record(record).await {
-                        Ok(()) => replayed += 1,
-                        Err(error) => {
-                            first_error.get_or_insert(error);
-                        }
-                    }
-                }
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
+        for (key, _) in self.state.scan_keys_by_kind(KeyKind::A2aTask).await? {
+            replayed += usize::from(self.reconcile_terminal_audit_key(&key).await?);
         }
-
-        match first_error {
-            Some(error) => Err(TaskEngineError::Audit(error)),
-            None => Ok(replayed),
-        }
+        Ok(replayed)
     }
 
     /// Create a new task. Fails with [`TaskEngineError::AlreadyExists`]

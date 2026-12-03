@@ -169,6 +169,8 @@ pub struct WorkflowsQueryParams {
     pub status: Option<String>,
     /// Maximum executions to return (default 200).
     pub limit: Option<usize>,
+    /// Opaque continuation from the preceding response.
+    pub cursor: Option<String>,
 }
 
 /// Namespace/tenant query for workflow detail endpoints.
@@ -187,6 +189,8 @@ pub struct WorkflowNamespaceParams {
 pub struct ListWorkflowsResponse {
     /// Matching executions, most recently started first.
     pub executions: Vec<WorkflowExecutionDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Request body for signalling a workflow.
@@ -304,7 +308,7 @@ pub async fn start_workflow(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .start_workflow(
             &req.namespace,
@@ -345,16 +349,22 @@ pub async fn list_workflows(
         workflow: params.workflow.clone(),
         status: params.status.as_deref().and_then(parse_status),
         limit: params.limit,
+        cursor: params.cursor.clone(),
     };
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
-        .list_workflow_executions(&params.namespace, &params.tenant, &filter)
+        .list_workflow_executions_page(&params.namespace, &params.tenant, &filter)
         .await
     {
-        Ok(executions) => (
+        Ok(page) => (
             StatusCode::OK,
             Json(ListWorkflowsResponse {
-                executions: executions.iter().map(WorkflowExecutionDto::from).collect(),
+                executions: page
+                    .executions
+                    .iter()
+                    .map(WorkflowExecutionDto::from)
+                    .collect(),
+                next_cursor: page.next_cursor,
             }),
         )
             .into_response(),
@@ -386,7 +396,7 @@ pub async fn get_workflow(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .get_workflow_execution(&params.namespace, &params.tenant, &execution_id)
         .await
@@ -432,7 +442,7 @@ pub async fn signal_workflow(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .signal_workflow(
             &req.namespace,
@@ -479,7 +489,7 @@ pub async fn cancel_workflow(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .cancel_workflow(&req.namespace, &req.tenant, &execution_id, req.reason)
         .await
@@ -514,7 +524,7 @@ pub async fn record_checkpoint(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .record_workflow_checkpoint(
             &req.namespace,
@@ -579,7 +589,7 @@ pub async fn start_child_workflow(
                 .into_response();
         }
     };
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .start_child_workflow(
             &req.namespace,

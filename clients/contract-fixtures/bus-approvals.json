@@ -1,0 +1,94 @@
+{
+  "legacy": {
+    "approval_id": "appr-1",
+    "namespace": "agents",
+    "tenant": "demo",
+    "kind": "operator_approval",
+    "conversation_id": "thread-1",
+    "task_id": null,
+    "correlation_token": "call-1",
+    "envelope_kind": "tool_call",
+    "status": "pending",
+    "reason": null,
+    "created_at": "2026-12-02T00:00:00Z",
+    "expires_at": "2026-12-03T00:00:00Z",
+    "envelope": {
+      "kind": "tool_call",
+      "payload": {
+        "call_id": "call-1",
+        "tool": "billing.refund",
+        "arguments": {
+          "amount": 42
+        },
+        "created_at": "2026-12-02T00:00:00Z"
+      }
+    }
+  },
+  "blocked": {
+    "approval_id": "appr-1",
+    "namespace": "agents",
+    "tenant": "demo",
+    "kind": "operator_approval",
+    "conversation_id": "thread-1",
+    "task_id": null,
+    "correlation_token": "call-1",
+    "envelope_kind": "tool_call",
+    "status": "approving",
+    "reason": null,
+    "created_at": "2026-12-02T00:00:00Z",
+    "expires_at": "2026-12-03T00:00:00Z",
+    "envelope": {
+      "kind": "tool_call",
+      "payload": {
+        "call_id": "call-1",
+        "tool": "billing.refund",
+        "arguments": {
+          "amount": 42
+        },
+        "created_at": "2026-12-02T00:00:00Z"
+      }
+    },
+    "decided_by": "original-operator",
+    "decided_at": "2026-12-02T00:05:00Z",
+    "delivery_error": "payload does not match schema 'approval-envelope' v1"
+  },
+  "uncertain": {
+    "approval": {
+      "approval_id": "appr-1",
+      "namespace": "agents",
+      "tenant": "demo",
+      "kind": "operator_approval",
+      "conversation_id": "thread-1",
+      "task_id": null,
+      "correlation_token": "call-1",
+      "envelope_kind": "tool_call",
+      "status": "approving",
+      "reason": null,
+      "created_at": "2026-12-02T00:00:00Z",
+      "expires_at": "2026-12-03T00:00:00Z",
+      "envelope": {
+        "kind": "tool_call",
+        "payload": {
+          "call_id": "call-1",
+          "tool": "billing.refund",
+          "arguments": {
+            "amount": 42
+          },
+          "created_at": "2026-12-02T00:00:00Z"
+        }
+      },
+      "decided_by": "original-operator",
+      "decided_at": "2026-12-02T00:05:00Z",
+      "delivery_error": null
+    },
+    "receipt": {
+      "conversation_id": "thread-1",
+      "call_id": "call-1",
+      "events_topic": "agents.demo.conversations-events",
+      "partition": 0,
+      "offset": 42,
+      "produced_at": "2026-12-02T00:06:00Z",
+      "cursor": "opaque"
+    }
+  }
+}

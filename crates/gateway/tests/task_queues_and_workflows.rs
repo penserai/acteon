@@ -13,7 +13,7 @@ use acteon_core::{
     WORKFLOW_TASK_ACTION_TYPE, WorkerTask, WorkerTaskStatus, WorkflowDirective, WorkflowStatus,
 };
 use acteon_executor::ExecutorConfig;
-use acteon_gateway::{Gateway, GatewayBuilder};
+use acteon_gateway::{Gateway, GatewayBuilder, WorkflowFilter};
 use acteon_provider::{DynProvider, ProviderError};
 use acteon_rules::ir::expr::{BinaryOp, Expr};
 use acteon_rules::ir::rule::{Rule, RuleAction};
@@ -72,6 +72,51 @@ fn build_gateway(chains: Vec<ChainConfig>) -> Gateway {
 }
 
 // -- Task queue lifecycle ------------------------------------------------------
+
+#[tokio::test]
+async fn workflow_listing_uses_bounded_cursor_pages() {
+    let gateway = build_gateway(vec![]);
+    let first = gateway
+        .start_workflow(NS, TENANT, "wf", "q", serde_json::json!({}), HashMap::new())
+        .await
+        .unwrap();
+    let second = gateway
+        .start_workflow(NS, TENANT, "wf", "q", serde_json::json!({}), HashMap::new())
+        .await
+        .unwrap();
+    let page = gateway
+        .list_workflow_executions_page(
+            NS,
+            TENANT,
+            &WorkflowFilter {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.executions.len(), 1);
+    let next = gateway
+        .list_workflow_executions_page(
+            NS,
+            TENANT,
+            &WorkflowFilter {
+                limit: Some(1),
+                cursor: page.next_cursor,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.executions.len(), 1);
+    let ids = [
+        page.executions[0].execution_id.as_str(),
+        next.executions[0].execution_id.as_str(),
+    ];
+    assert!(ids.contains(&first.execution_id.as_str()));
+    assert!(ids.contains(&second.execution_id.as_str()));
+    assert!(next.next_cursor.is_none());
+}
 
 #[tokio::test]
 async fn task_lifecycle_enqueue_poll_complete() {

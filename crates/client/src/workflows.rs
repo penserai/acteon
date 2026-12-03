@@ -64,6 +64,8 @@ pub struct WorkflowExecution {
 pub struct ListWorkflowsResponse {
     /// Matching executions, most recently started first.
     pub executions: Vec<WorkflowExecution>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 /// Response from recording a checkpoint.

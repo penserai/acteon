@@ -103,7 +103,7 @@ pub async fn dlq_stats(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let enabled = gw.dlq_enabled();
     let count = gw
         .dlq_len_selected(&selection(&identity))
@@ -139,7 +139,7 @@ pub async fn dlq_drain(
             .into_response();
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     if !gw.dlq_enabled() {
         return (

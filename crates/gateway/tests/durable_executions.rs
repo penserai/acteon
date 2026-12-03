@@ -516,6 +516,37 @@ async fn list_executions_filters_by_status_and_attributes() {
             == Some(&serde_json::Value::String("payments".into())))
     );
 
+    let first_page = gateway
+        .list_executions_page(
+            "notifications",
+            "tenant-1",
+            &ExecutionFilter {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_page.executions.len(), 1);
+    let second_page = gateway
+        .list_executions_page(
+            "notifications",
+            "tenant-1",
+            &ExecutionFilter {
+                limit: Some(1),
+                cursor: first_page.next_cursor.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_page.executions.len(), 1);
+    assert_ne!(
+        first_page.executions[0].chain_id,
+        second_page.executions[0].chain_id
+    );
+    assert!(second_page.next_cursor.is_none());
+
     let waiting = gateway
         .list_executions(
             "notifications",
@@ -594,6 +625,32 @@ async fn history_records_terminal_failure_on_cancel() {
         &e.event,
         ExecutionEventType::ExecutionCancelled { reason: Some(r) } if r == "operator request"
     )));
+
+    let first_page = gateway
+        .get_execution_history_page("notifications", "tenant-1", &chain_id, None, 2)
+        .await
+        .unwrap();
+    assert_eq!(first_page.history.events.len(), 2);
+    let second_page = gateway
+        .get_execution_history_page(
+            "notifications",
+            "tenant-1",
+            &chain_id,
+            first_page.next_cursor,
+            acteon_core::MAX_HISTORY_EVENTS + 1,
+        )
+        .await
+        .unwrap();
+    let paged_ids: Vec<_> = first_page
+        .history
+        .events
+        .into_iter()
+        .chain(second_page.history.events)
+        .map(|event| event.event_id)
+        .collect();
+    let full_ids: Vec<_> = history.events.iter().map(|event| event.event_id).collect();
+    assert_eq!(paged_ids, full_ids);
+    assert!(second_page.next_cursor.is_none());
 }
 
 // -- Validation ------------------------------------------------------------------

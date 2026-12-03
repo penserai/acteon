@@ -8,6 +8,8 @@ pub mod resource_lookup;
 
 #[cfg(feature = "webhook")]
 pub mod webhook;
+#[cfg(feature = "reqwest")]
+pub mod webhook_transport;
 
 // Shared HTTP response helpers (bounded body reads) — require reqwest.
 #[cfg(feature = "reqwest")]

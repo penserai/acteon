@@ -75,7 +75,13 @@ enable_retention_reaper = true
 retention_check_interval_seconds = 3600
 ```
 
-The retention reaper runs on the configured interval and scans all registered retention policies.
+The retention reaper runs on the configured interval and advances bounded pages
+of policies, chain records, and event records. Each traversal uses the limits in
+`[background.recovery]`: `max_records`, `max_pages`, `page_size`, and
+`max_duration_ms`. Large populations continue across ticks. Policy pages are
+staged until a complete validated traversal is available, and each deletion
+decision reloads its current policy and record. Concurrent changes to a record
+prevent its conditional deletion. A restart begins new traversals.
 
 ## Compliance Hold
 
@@ -288,6 +294,53 @@ retention_check_interval_seconds = 3600
 ```
 
 The reaper operates independently of the audit TTL mechanism. Audit TTLs are enforced at write time (the audit store backend handles expiry), while the reaper handles state-store cleanup for chains and events.
+
+Chain removal and its history-cleanup receipt commit atomically, conditional on
+the chain, policy, and history sequence counter still matching their observed versions and contents.
+A hold or reset that wins this race prevents the deletion and receipt together.
+The receipt survives a crash or lost acknowledgement, allowing bounded history
+cleanup after the chain itself is gone. Cleanup preserves any later recorded
+native history deadline; otherwise the policy makes the sealed history eligible
+at deletion. An intervening sequence allocation aborts that deletion attempt, so
+the next reaper visit captures it. Appends with no canonical owner check the
+stable policy receipt and cannot recreate deleted history. Delayed writes whose
+sequences were already allocated remain covered by the committed boundary.
+
+Before admitting each policy-triggered history deletion, cleanup reloads the
+policy. Holds, disabled or missing policies, and increased TTLs defer that work.
+An already admitted conditional delete may finish. Independently configured
+native TTL expiry continues to follow its existing contract. Completed cleanup
+receipts currently remain durable to detect delayed writes; their metadata is
+not automatically purged.
+
+For native chain/workflow expiry, public history appends without an explicit TTL
+join an already applied retention intent. These events become invisible at that
+intent's deadline and are reclaimed by bounded cleanup, even if a delayed write
+lands after the first cleanup pass. A durable owner identity directory prevents
+appends after canonical expiry from recreating history. Directory metadata also
+remains durable. This does not change the public event response shape or the
+backend TTL behavior of older, untagged events. Explicit TTLs now publish a
+stable cleanup intent instead of rewriting event rows; its boundary covers prior
+untagged rows and becomes read-invisible at the deadline. Workflow and chain
+terminal events use the same native intent lifecycle, including events allocated
+after a chain seal through explicit membership. Legacy orphan histories still
+require migration. History reads remain a full-log operation pending the indexed
+query migration.
+
+Executions created by current writers initialize a permanent sequence counter
+after their canonical record commits. For an older execution whose counter has
+already expired, the first append or terminal seal performs a bounded one-record
+history-prefix probe. Existing history permanently exhausts that counter at
+`i64::MAX`, preventing ID reuse by an unseen delayed writer. Terminal cleanup
+adopts the full quarantined range. Further best-effort history appends for that
+legacy execution are dropped; its execution state is unaffected. Empty-prefix
+proof may require several bounded backend index-migration visits. Upgrade all
+writers before relying on permanent counter identity.
+
+Upgrade all writers sharing a state prefix before relying on the policy
+sequence fence. Older policy receipts with random identities remain eligible
+for their existing bounded cleanup, but do not yet provide the stable absent-owner
+lookup; their migration remains pending.
 
 ## Monitoring
 

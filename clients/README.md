@@ -130,3 +130,29 @@ rotation. Roles and grants still apply independently to each credential. Legacy
 credentials return a null principal. Principal metadata does not grant execution
 permits or bind a bus agent automatically. See the
 [authentication guide](https://penserai.github.io/acteon/api/authentication/).
+
+
+## Quota contracts
+
+All clients support disabled creation: set `enabled` / `Enabled` to false
+(`Some(false)` in Rust and a boolean pointer in Go). Omitting it retains the
+server default of true. Updates support `per_principal` / `perPrincipal` /
+`PerPrincipal`, including false, and full label replacement. An empty label map
+clears labels; Go uses a pointer to distinguish an empty map from omission.
+Use an empty description string to clear its displayed value.
+
+Existing string accessors remain compatible: named windows use `"daily"`, for
+example, while custom windows use decimal seconds such as `"120"`. Behaviors
+use `"block"`, `"warn"`, `"degrade:log"`, or `"notify:ops@example.com"`. SDK codecs
+translate parameterized behaviors into the server's structured JSON and decode
+custom-window responses back into seconds strings. For example, Python accepts:
+
+```python
+CreateQuotaRequest(
+    max_actions=100, window="120", overage_behavior="degrade:log", enabled=False
+)
+```
+
+Provider, principal, namespace, tenant, and ID cannot be updated. Unknown update
+fields are rejected by the server. See the [quota guide](../docs/book/features/tenant-quotas.md)
+and shared [quota fixtures](contract-fixtures/quotas.json) for the full wire contract.

@@ -18,7 +18,6 @@ use axum::{
     routing::{get, post},
 };
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use tower::ServiceExt;
 async fn server(identity: CallerIdentity) -> TestServer {
     seeded_server(identity, false).await
@@ -89,7 +88,7 @@ async fn seeded_server(identity: CallerIdentity, quarantine: bool) -> TestServer
     let metrics = gateway.metrics_arc();
     let state = AppState {
         timeline: None,
-        gateway: Arc::new(RwLock::new(gateway)),
+        gateway: Arc::new(gateway),
         metrics,
         audit: None,
         analytics: None,

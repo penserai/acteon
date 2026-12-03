@@ -1348,6 +1348,29 @@ class UpdateRecurringAction:
 # =============================================================================
 
 
+def _quota_behavior_to_wire(value: str) -> str | dict[str, dict[str, str]]:
+    kind, separator, target = value.partition(":")
+    if separator and kind == "degrade":
+        return {kind: {"fallback_provider": target}}
+    if separator and kind == "notify":
+        return {kind: {"target": target}}
+    return value
+
+
+def _quota_behavior_from_wire(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if "degrade" in value:
+        return f"degrade:{value['degrade']['fallback_provider']}"
+    if "notify" in value:
+        return f"notify:{value['notify']['target']}"
+    raise ValueError("Unsupported quota behavior")
+
+
+def _quota_window_from_wire(value: Any) -> str:
+    return value if isinstance(value, str) else str(value["custom"]["seconds"])
+
+
 @dataclass
 class CreateQuotaRequest:
     """Request to create a quota policy.
@@ -1368,14 +1391,17 @@ class CreateQuotaRequest:
     per_principal: bool = False
     description: str | None = None
     labels: dict[str, str] | None = None
+    enabled: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
         result: dict[str, Any] = {
             "max_actions": self.max_actions,
             "window": self.window,
-            "overage_behavior": self.overage_behavior,
+            "overage_behavior": _quota_behavior_to_wire(self.overage_behavior),
         }
+        if self.enabled is not None:
+            result["enabled"] = self.enabled
         if self.provider is not None:
             result["provider"] = self.provider
         if self.principal is not None:
@@ -1398,6 +1424,8 @@ class UpdateQuotaRequest:
     overage_behavior: str | None = None
     description: str | None = None
     enabled: bool | None = None
+    per_principal: bool | None = None
+    labels: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -1407,11 +1435,15 @@ class UpdateQuotaRequest:
         if self.window is not None:
             result["window"] = self.window
         if self.overage_behavior is not None:
-            result["overage_behavior"] = self.overage_behavior
+            result["overage_behavior"] = _quota_behavior_to_wire(self.overage_behavior)
         if self.description is not None:
             result["description"] = self.description
         if self.enabled is not None:
             result["enabled"] = self.enabled
+        if self.per_principal is not None:
+            result["per_principal"] = self.per_principal
+        if self.labels is not None:
+            result["labels"] = self.labels
         return result
 
 
@@ -1449,8 +1481,8 @@ class QuotaPolicy:
             principal=data.get("principal"),
             per_principal=data.get("per_principal", False),
             max_actions=data["max_actions"],
-            window=data["window"],
-            overage_behavior=data["overage_behavior"],
+            window=_quota_window_from_wire(data["window"]),
+            overage_behavior=_quota_behavior_from_wire(data["overage_behavior"]),
             enabled=data["enabled"],
             created_at=data["created_at"],
             updated_at=data["updated_at"],
@@ -1495,9 +1527,9 @@ class QuotaUsage:
             used=data["used"],
             limit=data["limit"],
             remaining=data["remaining"],
-            window=data["window"],
+            window=_quota_window_from_wire(data["window"]),
             resets_at=data["resets_at"],
-            overage_behavior=data["overage_behavior"],
+            overage_behavior=_quota_behavior_from_wire(data["overage_behavior"]),
         )
 
 

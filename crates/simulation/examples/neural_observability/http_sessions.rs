@@ -11,7 +11,6 @@ use acteon_server::{
 use acteon_state::StateStore;
 use acteon_state_memory::MemoryDistributedLock;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 pub struct HttpServer {
     pub client: ActeonClient,
@@ -31,7 +30,7 @@ impl HttpServer {
         let registry = Arc::new(BusSessionRegistry::default());
         let state = AppState {
             timeline: None,
-            gateway: Arc::new(RwLock::new(gateway)),
+            gateway: Arc::new(gateway),
             metrics,
             audit: None,
             analytics: None,

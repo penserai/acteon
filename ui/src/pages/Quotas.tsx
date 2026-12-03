@@ -36,22 +36,42 @@ import styles from './Quotas.module.css'
 
 // ---- Helpers ----
 
-const WINDOW_OPTIONS: { value: QuotaWindow; label: string }[] = [
+type WindowChoice = Exclude<QuotaWindow, object> | 'custom'
+type BehaviorChoice = 'block' | 'warn' | 'degrade' | 'notify'
+
+const WINDOW_OPTIONS: { value: WindowChoice; label: string }[] = [
   { value: 'hourly', label: 'Hourly' },
   { value: 'daily', label: 'Daily' },
   { value: 'weekly', label: 'Weekly' },
   { value: 'monthly', label: 'Monthly' },
+  { value: 'custom', label: 'Custom seconds' },
 ]
 
-const BEHAVIOR_OPTIONS: { value: OverageBehavior; label: string }[] = [
+const BEHAVIOR_OPTIONS: { value: BehaviorChoice; label: string }[] = [
   { value: 'block', label: 'Block' },
   { value: 'warn', label: 'Warn' },
   { value: 'degrade', label: 'Degrade' },
   { value: 'notify', label: 'Notify' },
 ]
 
+function windowLabel(window: QuotaWindow | undefined): string {
+  if (!window) return ''
+  return typeof window === 'string' ? capitalize(window) : `${window.custom.seconds}s`
+}
+
+function behaviorChoice(behavior: OverageBehavior): BehaviorChoice {
+  return typeof behavior === 'string' ? behavior : 'degrade' in behavior ? 'degrade' : 'notify'
+}
+
+function behaviorLabel(behavior: OverageBehavior): string {
+  if (typeof behavior === 'string') return capitalize(behavior)
+  return 'degrade' in behavior
+    ? `Degrade: ${behavior.degrade.fallback_provider}`
+    : `Notify: ${behavior.notify.target}`
+}
+
 function behaviorVariant(behavior: OverageBehavior): 'error' | 'warning' | 'info' | 'neutral' {
-  switch (behavior) {
+  switch (behaviorChoice(behavior)) {
     case 'block': return 'error'
     case 'warn': return 'warning'
     case 'degrade': return 'info'
@@ -161,7 +181,7 @@ export function Quotas() {
     }),
     col.accessor('window', {
       header: 'Window',
-      cell: (info) => capitalize(info.getValue()),
+      cell: (info) => windowLabel(info.getValue()),
     }),
     col.display({
       id: 'usage',
@@ -175,7 +195,7 @@ export function Quotas() {
       header: 'Behavior',
       cell: (info) => (
         <Badge variant={behaviorVariant(info.getValue())}>
-          {capitalize(info.getValue())}
+          {behaviorLabel(info.getValue())}
         </Badge>
       ),
     }),
@@ -264,24 +284,27 @@ export function Quotas() {
       />
 
       {/* Create modal */}
-      <QuotaFormModal
-        open={showCreate}
-        onClose={() => setShowCreate(false)}
-        onSubmit={(req) => {
-          createMutation.mutate(req, {
-            onSuccess: (res) => {
-              toast('success', 'Quota created', `ID: ${res.id}`)
-              setShowCreate(false)
-            },
-            onError: (e) => toast('error', 'Create failed', (e as Error).message),
-          })
-        }}
-        loading={createMutation.isPending}
-        title="Create Quota"
-      />
+      {showCreate && (
+        <QuotaFormModal
+          open
+          onClose={() => setShowCreate(false)}
+          onSubmit={(req) => {
+            createMutation.mutate(req, {
+              onSuccess: (res) => {
+                toast('success', 'Quota created', `ID: ${res.id}`)
+                setShowCreate(false)
+              },
+              onError: (e) => toast('error', 'Create failed', (e as Error).message),
+            })
+          }}
+          loading={createMutation.isPending}
+          title="Create Quota"
+        />
+      )}
 
       {/* Edit modal */}
       <QuotaFormModal
+        key={editTarget?.id ?? 'edit-closed'}
         open={!!editTarget}
         onClose={() => setEditTarget(null)}
         onSubmit={(req) => {
@@ -291,6 +314,7 @@ export function Quotas() {
             window: req.window,
             overage_behavior: req.overage_behavior,
             enabled: req.enabled,
+            per_principal: req.per_principal,
             description: req.description,
             labels: req.labels,
           }
@@ -356,37 +380,48 @@ function QuotaFormModal({ open, onClose, onSubmit, loading, title, initial }: {
   const [formPrincipal, setFormPrincipal] = useState(initial?.principal ?? '')
   const [perPrincipal, setPerPrincipal] = useState(initial?.per_principal ?? false)
   const [maxActions, setMaxActions] = useState(initial?.max_actions?.toString() ?? '1000')
-  const [window, setWindow] = useState<QuotaWindow>(initial?.window ?? 'daily')
-  const [behavior, setBehavior] = useState<OverageBehavior>(initial?.overage_behavior ?? 'block')
+  const [window, setWindow] = useState<WindowChoice>(
+    typeof initial?.window === 'object' ? 'custom' : initial?.window ?? 'daily',
+  )
+  const [customSeconds, setCustomSeconds] = useState(
+    typeof initial?.window === 'object' ? String(initial.window.custom.seconds) : '3600',
+  )
+  const [behavior, setBehavior] = useState<BehaviorChoice>(behaviorChoice(initial?.overage_behavior ?? 'block'))
+  const initialBehavior = initial?.overage_behavior
+  const [behaviorTarget, setBehaviorTarget] = useState(
+    typeof initialBehavior === 'object'
+      ? 'degrade' in initialBehavior ? initialBehavior.degrade.fallback_provider : initialBehavior.notify.target
+      : '',
+  )
   const [enabled, setEnabled] = useState(initial?.enabled ?? true)
   const [description, setDescription] = useState(initial?.description ?? '')
   const [labelsText, setLabelsText] = useState(
     initial?.labels ? labelsToText(initial.labels) : '',
   )
 
-  // Reset form when initial changes (opening edit modal for different item)
-  const initialId = initial?.id
-
   const handleSubmit = () => {
     const labels = parseLabels(labelsText)
     onSubmit({
       principal: formPrincipal.trim() ? formPrincipal.trim() : undefined,
-      per_principal: perPrincipal || undefined,
+      per_principal: perPrincipal,
       max_actions: parseInt(maxActions, 10) || 0,
-      window,
-      overage_behavior: behavior,
+      window: window === 'custom' ? customSeconds : window,
+      overage_behavior: behavior === 'degrade'
+        ? { degrade: { fallback_provider: behaviorTarget.trim() } }
+        : behavior === 'notify' ? { notify: { target: behaviorTarget.trim() } } : behavior,
       enabled,
-      description: description || undefined,
-      labels: Object.keys(labels).length > 0 ? labels : undefined,
+      description,
+      labels,
     })
   }
 
   const isEdit = !!initial
-  const isValid = maxActions && parseInt(maxActions, 10) > 0
+  const isValid = Number.isSafeInteger(Number(maxActions)) && Number(maxActions) > 0
+    && (window !== 'custom' || (Number.isSafeInteger(Number(customSeconds)) && Number(customSeconds) > 0))
+    && ((behavior !== 'degrade' && behavior !== 'notify') || !!behaviorTarget.trim())
 
   return (
     <Modal
-      key={initialId ?? 'create'}
       open={open}
       onClose={onClose}
       title={title}
@@ -423,7 +458,7 @@ function QuotaFormModal({ open, onClose, onSubmit, loading, title, initial }: {
             ]}
             value={perPrincipal ? 'true' : 'false'}
             onChange={(e) => setPerPrincipal(e.target.value === 'true')}
-            disabled={isEdit || !!formPrincipal.trim()}
+            disabled={!!formPrincipal.trim()}
           />
         </div>
 
@@ -440,16 +475,21 @@ function QuotaFormModal({ open, onClose, onSubmit, loading, title, initial }: {
             label="Window *"
             options={WINDOW_OPTIONS}
             value={window}
-            onChange={(e) => setWindow(e.target.value as QuotaWindow)}
+            onChange={(e) => setWindow(e.target.value as WindowChoice)}
           />
         </div>
+
+        {window === 'custom' && (
+          <Input label="Window seconds *" type="number" min="1" value={customSeconds}
+            onChange={(e) => setCustomSeconds(e.target.value)} />
+        )}
 
         <div className={shared.formGrid}>
           <Select
             label="Overage Behavior *"
             options={BEHAVIOR_OPTIONS}
             value={behavior}
-            onChange={(e) => setBehavior(e.target.value as OverageBehavior)}
+            onChange={(e) => setBehavior(e.target.value as BehaviorChoice)}
           />
           <Select
             label="Status"
@@ -461,6 +501,11 @@ function QuotaFormModal({ open, onClose, onSubmit, loading, title, initial }: {
             onChange={(e) => setEnabled(e.target.value === 'true')}
           />
         </div>
+
+        {(behavior === 'degrade' || behavior === 'notify') && (
+          <Input label={behavior === 'degrade' ? 'Fallback provider *' : 'Notification target *'}
+            value={behaviorTarget} onChange={(e) => setBehaviorTarget(e.target.value)} />
+        )}
 
         <Input
           label="Description"
@@ -525,8 +570,8 @@ function QuotaDetailView({ quota, usage, tab, onTabChange, onEdit, onDelete }: {
             'Tenant': quota.tenant,
             'Principal': quota.principal ?? (quota.per_principal ? '* (per caller)' : '* (any caller)'),
             'Max Actions': quota.max_actions.toLocaleString(),
-            'Window': capitalize(quota.window),
-            'Overage Behavior': capitalize(quota.overage_behavior),
+            'Window': windowLabel(quota.window),
+            'Overage Behavior': behaviorLabel(quota.overage_behavior),
             'Status': quota.enabled ? 'Enabled' : 'Disabled',
             'Description': quota.description ?? '-',
             'Created': relativeTime(quota.created_at),
@@ -557,7 +602,7 @@ function QuotaDetailView({ quota, usage, tab, onTabChange, onEdit, onDelete }: {
           {usage ? (
             <div className={styles.usageSection}>
               <h3 className={styles.usageSectionTitle}>
-                Current {capitalize(usage.window)} Usage
+                Current {windowLabel(usage.window)} Usage
               </h3>
               <div className={styles.usageBarLarge}>
                 <div

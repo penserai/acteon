@@ -316,7 +316,7 @@ pub struct Gateway {
     // Note: manual `Debug` impl below because trait objects lack `Debug`.
     pub(crate) state: Arc<dyn StateStore>,
     pub(crate) lock: Arc<dyn DistributedLock>,
-    pub(crate) engine: RuleEngine,
+    pub(crate) engine: Arc<crate::rule_configuration::RuleConfiguration>,
     pub(crate) providers: ProviderRegistry,
     pub(crate) provider_execution: Arc<dyn ProviderExecutionMediator>,
     pub(crate) chain_execution:
@@ -336,15 +336,8 @@ pub struct Gateway {
     pub(crate) llm_policy: String,
     pub(crate) llm_policies: HashMap<String, String>,
     pub(crate) llm_fail_open: bool,
-    pub(crate) chains: parking_lot::RwLock<HashMap<String, ChainConfig>>,
-    /// Pre-computed step-name-to-index maps for each chain config, built at
-    /// gateway construction time (and updated via runtime CRUD) to avoid
-    /// repeated `HashMap` allocations during chain advancement.
-    pub(crate) chain_step_indices: parking_lot::RwLock<HashMap<String, HashMap<String, usize>>>,
-    /// Process-local cache of pinned (immutable) chain definitions, keyed
-    /// `(namespace, tenant, name, version)`. Entries never invalidate —
-    /// a pinned definition cannot change — but the cache is size-capped.
-    pub(crate) pinned_config_cache: parking_lot::RwLock<PinnedConfigCache>,
+    /// Owns mutable chain configuration, step indexes, and pinned definitions.
+    pub(crate) chain_domain: crate::chain_domain::ChainDomain,
     pub(crate) completed_chain_ttl: Option<Duration>,
     pub(crate) embedding: Option<Arc<dyn acteon_rules::EmbeddingEvalSupport>>,
     pub(crate) default_timezone: Option<chrono_tz::Tz>,
@@ -725,6 +718,7 @@ impl Gateway {
         admission: Option<&crate::admission::DispatchAttempt>,
         execution_admission: Option<&dyn ProviderExecutionAdmission>,
     ) -> Result<ActionOutcome, GatewayError> {
+        let engine = self.rule_snapshot();
         if !dry_run && self.provider_execution.requires_authority() && execution_admission.is_none()
         {
             return Ok(ActionOutcome::Failed(acteon_core::ActionError {
@@ -937,7 +931,7 @@ impl Gateway {
         if let Some(tz) = self.default_timezone {
             eval_ctx = eval_ctx.with_timezone(tz);
         }
-        let verdict = self.engine.evaluate(&eval_ctx).await?;
+        let verdict = engine.evaluate(&eval_ctx).await?;
 
         // Propagate WASM counters to gateway metrics.
         if let Some(ref counters) = wasm_counters {
@@ -949,7 +943,7 @@ impl Gateway {
         info!(?verdict, "rule evaluation complete");
 
         // 3b. LLM guardrail check (skipped for already-denied/suppressed verdicts).
-        let verdict = self.apply_llm_guardrail(&action, verdict).await;
+        let verdict = self.apply_llm_guardrail(&engine, &action, verdict).await;
 
         // 3c. In dry-run mode, return early with the verdict without executing.
         if dry_run {
@@ -1026,7 +1020,8 @@ impl Gateway {
         //     them against the current wall-clock time and short-circuit
         //     to `Muted` when the schedule says the rule should not fire
         //     right now.
-        let ti_decision = self.check_time_intervals(
+        let ti_decision = self.check_time_intervals_with_rules(
+            &engine,
             action.namespace.as_str(),
             action.tenant.as_str(),
             crate::audit_helpers::rule_name_for_lookup(&verdict).as_deref(),
@@ -1324,10 +1319,15 @@ impl Gateway {
     /// 1. Rule metadata `llm_policy` key (per-rule override)
     /// 2. `self.llm_policies[action.action_type]` (per-action-type override)
     /// 3. `self.llm_policy` (global default)
-    fn resolve_llm_policy(&self, action: &Action, verdict: &RuleVerdict) -> String {
+    fn resolve_llm_policy(
+        &self,
+        engine: &RuleEngine,
+        action: &Action,
+        verdict: &RuleVerdict,
+    ) -> String {
         // 1. Check rule metadata for llm_policy.
         if let Some(rule_name) = verdict.rule_name()
-            && let Some(rule) = self.engine.rule_by_name(rule_name)
+            && let Some(rule) = engine.rule_by_name(rule_name)
             && let Some(policy) = rule.metadata.get("llm_policy")
         {
             return policy.clone();
@@ -1348,7 +1348,12 @@ impl Gateway {
     /// is already `Deny` or `Suppress`. On error, behaviour depends on
     /// `llm_fail_open`.
     #[instrument(name = "gateway.llm_guardrail", skip_all)]
-    async fn apply_llm_guardrail(&self, action: &Action, verdict: RuleVerdict) -> RuleVerdict {
+    async fn apply_llm_guardrail(
+        &self,
+        engine: &RuleEngine,
+        action: &Action,
+        verdict: RuleVerdict,
+    ) -> RuleVerdict {
         let Some(ref llm) = self.llm_evaluator else {
             return verdict;
         };
@@ -1358,7 +1363,7 @@ impl Gateway {
             return verdict;
         }
 
-        let policy = self.resolve_llm_policy(action, &verdict);
+        let policy = self.resolve_llm_policy(engine, action, &verdict);
 
         match llm.evaluate(action, &policy).await {
             Ok(response) => {
@@ -1415,23 +1420,29 @@ impl Gateway {
     }
 
     /// Replace the rule engine's rules with a new set, re-sorting by priority.
-    pub fn reload_rules(&mut self, rules: Vec<acteon_rules::Rule>) {
-        self.engine = RuleEngine::new(rules);
+    pub fn reload_rules(&self, rules: Vec<acteon_rules::Rule>) {
+        self.engine.replace(rules);
     }
 
-    /// Return a reference to the sorted rules in the engine.
-    pub fn rules(&self) -> &[acteon_rules::Rule] {
-        self.engine.rules()
+    /// Return an owned copy of the sorted rules. Use `rule_snapshot` to retain a
+    /// consistent engine without copying its rules.
+    pub fn rules(&self) -> Vec<acteon_rules::Rule> {
+        self.rule_snapshot().rules().to_vec()
+    }
+
+    /// Capture immutable rules without retaining a configuration lock.
+    pub fn rule_snapshot(&self) -> Arc<RuleEngine> {
+        self.engine.snapshot()
     }
 
     /// Return the registered chain configurations.
     pub fn chain_configs(&self) -> Vec<ChainConfig> {
-        self.chains.read().values().cloned().collect()
+        self.chain_domain.list()
     }
 
     /// Return a single chain config by name.
     pub fn chain_config(&self, name: &str) -> Option<ChainConfig> {
-        self.chains.read().get(name).cloned()
+        self.chain_domain.get(name)
     }
 
     /// Add or replace a chain definition. Validates the config and the full graph
@@ -1440,31 +1451,8 @@ impl Gateway {
     /// Replacing an existing definition bumps its version (`max(existing + 1,
     /// supplied)`). In-flight executions are unaffected: they advance against
     /// the definition snapshot pinned when they started.
-    pub fn set_chain_config(&self, mut config: ChainConfig) -> Result<(), Vec<String>> {
-        let errors = config.validate();
-        if !errors.is_empty() {
-            return Err(errors);
-        }
-        let name = config.name.clone();
-        let index_map = config.step_index_map();
-        // Validate the full graph including the new/updated chain.
-        {
-            let mut chains = self.chains.write();
-            if let Some(existing) = chains.get(&name) {
-                config.version = config.version.max(existing.version + 1);
-            }
-            let previous = chains.insert(name.clone(), config);
-            let graph_errors = acteon_core::validate_chain_graph(&chains);
-            if !graph_errors.is_empty() {
-                match previous {
-                    Some(prev) => chains.insert(name.clone(), prev),
-                    None => chains.remove(&name),
-                };
-                return Err(graph_errors);
-            }
-        }
-        self.chain_step_indices.write().insert(name, index_map);
-        Ok(())
+    pub fn set_chain_config(&self, config: ChainConfig) -> Result<(), Vec<String>> {
+        self.chain_domain.set(config)
     }
 
     /// Remove a chain definition by name. Returns the removed config, or
@@ -1472,30 +1460,17 @@ impl Gateway {
     /// definition still references it as a sub-chain, so deletions cannot
     /// leave dangling references for in-flight or future executions.
     pub fn remove_chain_config(&self, name: &str) -> Result<Option<ChainConfig>, Vec<String>> {
-        let removed = {
-            let mut chains = self.chains.write();
-            let Some(removed) = chains.remove(name) else {
-                return Ok(None);
-            };
-            let graph_errors = acteon_core::validate_chain_graph(&chains);
-            if !graph_errors.is_empty() {
-                chains.insert(name.to_owned(), removed);
-                return Err(graph_errors);
-            }
-            removed
-        };
-        self.chain_step_indices.write().remove(name);
-        Ok(Some(removed))
+        self.chain_domain.remove(name)
     }
 
     /// Enable a rule by name. Returns `true` if the rule was found.
-    pub fn enable_rule(&mut self, name: &str) -> bool {
-        self.engine.enable_rule(name)
+    pub fn enable_rule(&self, name: &str) -> bool {
+        self.engine.set_enabled(name, true)
     }
 
     /// Disable a rule by name. Returns `true` if the rule was found.
-    pub fn disable_rule(&mut self, name: &str) -> bool {
-        self.engine.disable_rule(name)
+    pub fn disable_rule(&self, name: &str) -> bool {
+        self.engine.set_enabled(name, false)
     }
 
     /// Gracefully shut down the gateway, waiting for all pending audit tasks.
@@ -1705,6 +1680,7 @@ impl Gateway {
         evaluate_at: Option<chrono::DateTime<chrono::Utc>>,
         mock_state: HashMap<String, String>,
     ) -> Result<acteon_rules::RuleEvaluationTrace, GatewayError> {
+        let engine = self.rule_snapshot();
         let state_store: Box<dyn acteon_state::StateStore> = if mock_state.is_empty() {
             // No overrides: use the real store directly.
             Box::new(BorrowedStateStore(self.state.as_ref()))
@@ -1729,8 +1705,7 @@ impl Gateway {
         if let Some(tz) = self.default_timezone {
             eval_ctx = eval_ctx.with_timezone(tz);
         }
-        let mut trace = self
-            .engine
+        let mut trace = engine
             .evaluate_with_trace(&eval_ctx, include_disabled, evaluate_all)
             .await?;
 
@@ -1738,7 +1713,7 @@ impl Gateway {
         // by applying the JSON merge patch so the user can inspect the diff.
         if trace.verdict == "modify"
             && let Some(ref matched_name) = trace.matched_rule
-            && let Some(rule) = self.engine.rules().iter().find(|r| &r.name == matched_name)
+            && let Some(rule) = engine.rules().iter().find(|r| &r.name == matched_name)
             && let acteon_rules::RuleAction::Modify { changes } = &rule.action
         {
             let mut patched = action.payload.clone();
@@ -1753,11 +1728,7 @@ impl Gateway {
             for entry in &mut trace.trace {
                 if entry.result == acteon_rules::RuleTraceResult::Matched
                     && entry.action == "modify"
-                    && let Some(rule) = self
-                        .engine
-                        .rules()
-                        .iter()
-                        .find(|r| r.name == entry.rule_name)
+                    && let Some(rule) = engine.rules().iter().find(|r| r.name == entry.rule_name)
                     && let acteon_rules::RuleAction::Modify { changes } = &rule.action
                 {
                     entry.modify_patch = Some(changes.clone());
@@ -1772,16 +1743,26 @@ impl Gateway {
 
     // -- Quota enforcement methods moved to quota_enforcement.rs ---------------
 
-    /// Load rules from a directory using the given frontends, replacing current rules.
+    /// Load a complete replacement rule set from a directory.
+    ///
+    /// Read or parse failures leave the current engine unchanged. A successful
+    /// load with no matching rules intentionally installs an empty rule set.
     pub fn load_rules_from_directory(
-        &mut self,
+        &self,
         path: &std::path::Path,
         frontends: &[&dyn acteon_rules::RuleFrontend],
     ) -> Result<usize, GatewayError> {
-        self.engine = RuleEngine::new(vec![]);
-        self.engine
-            .load_directory(path, frontends)
-            .map_err(|e| GatewayError::Configuration(e.to_string()))
+        self.engine.load_sync(path, frontends)
+    }
+
+    /// Parse on the blocking pool and publish only if no newer successful rule
+    /// update has already been installed. Parse failures retain active policy.
+    pub async fn load_rules_from_directory_async(
+        &self,
+        path: std::path::PathBuf,
+        frontends: Vec<Arc<dyn acteon_rules::RuleFrontend>>,
+    ) -> Result<usize, GatewayError> {
+        self.engine.load_owned(path, frontends).await
     }
 
     // -- Private helpers ------------------------------------------------------
@@ -3049,7 +3030,7 @@ impl Gateway {
 
         let chain_config = match admitted {
             Some(plan) => plan.config.clone(),
-            None => self.chains.read().get(chain_name).cloned().ok_or_else(|| {
+            None => self.chain_domain.get(chain_name).ok_or_else(|| {
                 GatewayError::ChainError(format!("chain configuration not found: {chain_name}"))
             })?,
         };
@@ -3086,12 +3067,7 @@ impl Gateway {
             let job_id = uuid::Uuid::parse_str(&chain_id)
                 .map_err(|_| GatewayError::ChainError("invalid admitted chain identity".into()))?;
             if let Some(admission) = execution_admission {
-                let mut definitions = self
-                    .chains
-                    .read()
-                    .iter()
-                    .map(|(name, definition)| (name.clone(), definition.clone()))
-                    .collect::<std::collections::BTreeMap<_, _>>();
+                let mut definitions = self.chain_domain.definitions();
                 definitions.insert(chain_name.to_owned(), chain_config.clone());
                 admission
                     .admit_chain(job_id, action, chain_name, &definitions)
@@ -3138,6 +3114,7 @@ impl Gateway {
 
         let mut chain_state = ChainState {
             state_version: None,
+            history_retention: None,
             chain_id: chain_id.clone(),
             chain_name: chain_name.to_owned(),
             origin_action,
@@ -3193,21 +3170,6 @@ impl Gateway {
             .await?;
         }
 
-        if admitted.is_none() {
-            self.append_execution_history(
-                action.namespace.as_str(),
-                action.tenant.as_str(),
-                &chain_id,
-                ExecutionEventType::ExecutionStarted {
-                    name: chain_name.to_owned(),
-                    version: chain_config.version,
-                    input: action.payload.clone(),
-                },
-                None,
-            )
-            .await;
-        }
-
         // Persist chain state.
         let chain_key = StateKey::new(
             action.namespace.as_str(),
@@ -3253,9 +3215,28 @@ impl Gateway {
             });
         }
 
+        self.initialize_execution_history(
+            action.namespace.as_str(),
+            action.tenant.as_str(),
+            &chain_id,
+        )
+        .await?;
         if admitted.is_some() {
             self.append_admitted_chain_start_history(&chain_state)
                 .await?;
+        } else {
+            self.append_execution_history(
+                action.namespace.as_str(),
+                action.tenant.as_str(),
+                &chain_id,
+                ExecutionEventType::ExecutionStarted {
+                    name: chain_name.to_owned(),
+                    version: chain_config.version,
+                    input: action.payload.clone(),
+                },
+                None,
+            )
+            .await;
         }
 
         // Add to pending chains index.
@@ -5618,6 +5599,22 @@ impl Gateway {
         sub_chain_name: &str,
         step_idx: usize,
     ) -> Result<Option<ChainState>, GatewayError> {
+        let admission = StateKey::new(
+            parent.namespace.as_str(),
+            parent.tenant.as_str(),
+            KeyKind::Custom(crate::execution::CHAIN_CHILD_ADMISSION_KIND.into()),
+            format!("{}:{step_idx}", parent.chain_id),
+        );
+        if let Some(child_id) = self.state.get(&admission).await?
+            && let Some(child) = self
+                .get_chain_status(&parent.namespace, &parent.tenant, &child_id)
+                .await?
+            && child.parent_chain_id.as_deref() == Some(parent.chain_id.as_str())
+            && child.parent_step_index == Some(step_idx)
+            && child.chain_name == sub_chain_name
+        {
+            return Ok(Some(child));
+        }
         for child_id in &parent.child_chain_ids {
             let child_key = StateKey::new(
                 parent.namespace.as_str(),
@@ -5636,44 +5633,22 @@ impl Gateway {
             }
         }
 
-        // The child carries its parent identity and step index in its primary
-        // record. Search that authoritative relation when the parent's
-        // redundant `child_chain_ids` write was interrupted.
-        let rows = self
-            .state
-            .scan_keys(
+        // A recoverable reverse projection avoids scanning the tenant's entire
+        // execution population after an interrupted parent-link write.
+        for child_id in self
+            .indexed_child_chain_ids(
                 parent.namespace.as_str(),
                 parent.tenant.as_str(),
-                KeyKind::Chain,
-                None,
+                parent.chain_id.as_str(),
             )
-            .await?;
-        for (key, raw) in rows {
-            let Some(child_id) = key.rsplit(':').next() else {
+            .await?
+        {
+            let Some(child_state) = self
+                .get_chain_status(&parent.namespace, &parent.tenant, &child_id)
+                .await?
+            else {
                 continue;
             };
-            if child_id == parent.chain_id {
-                continue;
-            }
-            let json = self.decrypt_state_value(&raw)?;
-            let child_state: ChainState = match serde_json::from_str(&json) {
-                Ok(state) => state,
-                Err(error) => {
-                    warn!(%error, %child_id, "invalid chain record retained during child admission lookup");
-                    return Err(GatewayError::ChainError(format!(
-                        "invalid chain record during child admission lookup: {error}"
-                    )));
-                }
-            };
-            if child_state.namespace != parent.namespace
-                || child_state.tenant != parent.tenant
-                || child_state.chain_id != child_id
-            {
-                warn!(%child_id, "invalid child chain scope retained during admission lookup");
-                return Err(GatewayError::ChainError(
-                    "invalid child chain scope during admission lookup".into(),
-                ));
-            }
             if child_state.parent_chain_id.as_deref() == Some(parent.chain_id.as_str())
                 && child_state.parent_step_index == Some(step_idx)
                 && child_state.chain_name == sub_chain_name
@@ -5684,31 +5659,23 @@ impl Gateway {
         Ok(None)
     }
 
-    /// Return child execution IDs from their authoritative parent relation.
-    /// The stored parent list is a convenient cache but cannot be the only
-    /// source used to cascade cancellation after an interrupted child admit.
+    /// Return child execution IDs from the recoverable reverse projection.
+    /// Every result is revalidated from canonical state by cancellation.
     async fn find_child_chain_ids(&self, parent: &ChainState) -> Result<Vec<String>, GatewayError> {
-        let rows = self
-            .state
-            .scan_keys(
+        let mut child_ids = Vec::new();
+        for child_id in self
+            .indexed_child_chain_ids(
                 parent.namespace.as_str(),
                 parent.tenant.as_str(),
-                KeyKind::Chain,
-                None,
+                parent.chain_id.as_str(),
             )
-            .await?;
-        let mut child_ids = Vec::new();
-        for (key, raw) in rows {
-            let Some(child_id) = key.rsplit(':').next() else {
+            .await?
+        {
+            let Some(child_state) = self
+                .get_chain_status(&parent.namespace, &parent.tenant, &child_id)
+                .await?
+            else {
                 continue;
-            };
-            let json = self.decrypt_state_value(&raw)?;
-            let child_state: ChainState = match serde_json::from_str(&json) {
-                Ok(state) => state,
-                Err(error) => {
-                    warn!(%error, %child_id, "invalid chain record retained during cancellation lookup");
-                    continue;
-                }
             };
             if child_state.namespace == parent.namespace
                 && child_state.tenant == parent.tenant
@@ -6674,16 +6641,11 @@ impl Gateway {
         step_idx: usize,
         sub_chain_name: &str,
     ) -> Result<String, GatewayError> {
-        let sub_config = self
-            .chains
-            .read()
-            .get(sub_chain_name)
-            .cloned()
-            .ok_or_else(|| {
-                GatewayError::ChainError(format!(
-                    "sub-chain configuration not found: {sub_chain_name}"
-                ))
-            })?;
+        let sub_config = self.chain_domain.get(sub_chain_name).ok_or_else(|| {
+            GatewayError::ChainError(format!(
+                "sub-chain configuration not found: {sub_chain_name}"
+            ))
+        })?;
 
         if sub_config.steps.is_empty() {
             return Err(GatewayError::ChainError(format!(
@@ -6691,7 +6653,35 @@ impl Gateway {
             )));
         }
 
-        let child_id = uuid::Uuid::new_v4().to_string();
+        let admission = StateKey::new(
+            parent.namespace.as_str(),
+            parent.tenant.as_str(),
+            KeyKind::Custom(crate::execution::CHAIN_CHILD_ADMISSION_KIND.into()),
+            format!("{}:{step_idx}", parent.chain_id),
+        );
+        let proposed_child_id = uuid::Uuid::new_v4().to_string();
+        let child_id = if self
+            .state
+            .check_and_set(&admission, &proposed_child_id, None)
+            .await?
+        {
+            proposed_child_id
+        } else {
+            self.state.get(&admission).await?.ok_or_else(|| {
+                GatewayError::ChainError(
+                    "child admission receipt disappeared during recovery".into(),
+                )
+            })?
+        };
+        if let Some(existing) = self
+            .get_chain_status(&parent.namespace, &parent.tenant, &child_id)
+            .await?
+        {
+            if !parent.child_chain_ids.contains(&child_id) {
+                parent.child_chain_ids.push(child_id.clone());
+            }
+            return Ok(existing.chain_id);
+        }
         let now = self.clock.now();
         let total_steps = sub_config.steps.len();
         let first_step = sub_config.steps[0].name.clone();
@@ -6710,6 +6700,7 @@ impl Gateway {
 
         let mut child_state = ChainState {
             state_version: None,
+            history_retention: None,
             chain_id: child_id.clone(),
             chain_name: sub_chain_name.to_owned(),
             origin_action: parent.origin_action.clone(),
@@ -6890,7 +6881,7 @@ impl Gateway {
             };
             let chain_config = match pinned {
                 Some(config) => config,
-                None => self.chains.read().get(chain_name).cloned().ok_or_else(|| {
+                None => self.chain_domain.get(chain_name).ok_or_else(|| {
                     GatewayError::ChainError(format!(
                         "chain configuration not found for DAG: {chain_name}"
                     ))
@@ -7151,6 +7142,27 @@ impl Gateway {
         } else {
             ttl
         };
+        if let Some(ttl) = ttl.filter(|_| !chain_state.status.is_active()) {
+            let proposed = crate::execution::retention::prepare_marker(self.clock.now(), ttl)?;
+            if let Some(marker) = &mut chain_state.history_retention {
+                if proposed.expires_at > marker.expires_at {
+                    marker.expires_at = proposed.expires_at;
+                    marker.high_water = None;
+                    marker.applied = false;
+                }
+            } else {
+                chain_state.history_retention = Some(proposed);
+            }
+        } else {
+            chain_state.history_retention = None;
+        }
+        // A prepared terminal record is the recovery anchor. Native expiry is
+        // only installed with the applied marker after its intent is durable.
+        let ttl = chain_state
+            .history_retention
+            .as_ref()
+            .filter(|marker| marker.applied)
+            .map(|marker| crate::execution::retention::remaining(marker, self.clock.now()));
         let json = serde_json::to_string(chain_state).map_err(|e| {
             GatewayError::ChainError(format!("failed to serialize chain state: {e}"))
         })?;
@@ -7176,6 +7188,33 @@ impl Gateway {
             1
         };
         chain_state.state_version = Some(version);
+        if let Err(error) = self.finish_chain_history_retention(chain_state).await {
+            warn!(%error, chain_id = %chain_state.chain_id,
+                "terminal state committed; history expiry handoff remains pending");
+        }
+        if let Err(error) = Box::pin(self.repair_execution_listing_index(chain_state)).await {
+            warn!(%error, chain_id = %chain_state.chain_id,
+                "execution listing projection deferred to canonical sweep");
+        }
+        if let Err(error) = Box::pin(self.repair_chain_child_index(chain_state)).await {
+            warn!(%error, chain_id = %chain_state.chain_id,
+                "child-chain projection deferred to canonical sweep");
+        }
+        // Canonical state has committed. A failed secondary ticket write must
+        // not misreport that mutation as rolled back; bounded canonical repair
+        // recovers this crash/error gap. Each ticket generation is immutable.
+        if let Err(error) = crate::execution::recovery::CHAIN_REPAIR_QUEUE
+            .enqueue(
+                self.state.as_ref(),
+                chain_key.clone(),
+                chain_state.state_version.unwrap_or(version),
+                self.clock.now().timestamp_millis(),
+            )
+            .await
+        {
+            warn!(%error, chain_id = %chain_state.chain_id,
+                "chain repair ticket deferred to canonical sweep");
+        }
         Ok(())
     }
 
@@ -7690,7 +7729,6 @@ impl Gateway {
     /// the gateway pipeline. The notification target is taken from the chain
     /// config's `on_cancel` field, falling back to provider `"webhook"` and
     /// action type `"chain_cancelled"`.
-    #[allow(clippy::too_many_lines)]
     pub async fn cancel_chain(
         &self,
         namespace: &str,
@@ -7698,6 +7736,32 @@ impl Gateway {
         chain_id: &str,
         reason: Option<String>,
         cancelled_by: Option<String>,
+    ) -> Result<ChainState, GatewayError> {
+        Box::pin(self.cancel_chain_with_cascade(
+            namespace,
+            tenant,
+            chain_id,
+            reason,
+            cancelled_by,
+            true,
+        ))
+        .await
+    }
+
+    /// Cancel one canonical row with the same authority fence and durable
+    /// notification handoff as the public operation. Background repair disables
+    /// the synchronous descendant walk: each child's canonical reverse relation
+    /// is independently revisited by the bounded audit, including after restart
+    /// or loss of the parent's cached child list.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn cancel_chain_with_cascade(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        reason: Option<String>,
+        cancelled_by: Option<String>,
+        cascade: bool,
     ) -> Result<ChainState, GatewayError> {
         let chain_key = StateKey::new(namespace, tenant, KeyKind::Chain, chain_id);
 
@@ -7796,17 +7860,39 @@ impl Gateway {
         // Cascade cancellation to running child chains. Include the reverse
         // relation from child primary records: a crash after child creation
         // but before the parent link was persisted must not strand that child.
-        let mut child_ids = chain_state.child_chain_ids.clone();
-        match self.find_child_chain_ids(&chain_state).await {
-            Ok(discovered) => {
-                for child_id in discovered {
-                    if !child_ids.contains(&child_id) {
-                        child_ids.push(child_id);
+        let mut child_ids = Vec::new();
+        if cascade {
+            child_ids.clone_from(&chain_state.child_chain_ids);
+            match self.find_child_chain_ids(&chain_state).await {
+                Ok(discovered) => {
+                    for child_id in discovered {
+                        if !child_ids.contains(&child_id) {
+                            child_ids.push(child_id);
+                        }
                     }
                 }
+                Err(error) => {
+                    warn!(%error, %chain_id, "child cancellation discovery failed; retained links will retry");
+                }
             }
-            Err(error) => {
-                warn!(%error, %chain_id, "child cancellation discovery failed; retained links will retry");
+            // Persist targeted child work before releasing the parent lock.
+            // The slower bounded canonical audit remains the crash-gap repair
+            // if an index or ticket write is unavailable.
+            for child_id in &child_ids {
+                if let Ok(Some(child)) = self.get_chain_status(namespace, tenant, child_id).await
+                    && child.status.is_active()
+                    && let Err(error) = crate::execution::recovery::CHAIN_REPAIR_QUEUE
+                        .enqueue(
+                            self.state.as_ref(),
+                            StateKey::new(namespace, tenant, KeyKind::Chain, child_id),
+                            child.state_version.unwrap_or_default(),
+                            cancelled_at.timestamp_millis(),
+                        )
+                        .await
+                {
+                    warn!(%error, parent_chain_id = %chain_id, child_chain_id = %child_id,
+                        "child cancellation repair ticket deferred to canonical sweep");
+                }
             }
         }
 
@@ -7984,7 +8070,8 @@ impl Gateway {
         if let Some(tz) = self.default_timezone {
             eval_ctx = eval_ctx.with_timezone(tz);
         }
-        let verdict = self.engine.evaluate(&eval_ctx).await?;
+        let engine = self.rule_snapshot();
+        let verdict = engine.evaluate(&eval_ctx).await?;
 
         // Suppress/Deny refuse execution; every other verdict runs the provider.
         let will_execute = !matches!(&verdict, RuleVerdict::Suppress(_) | RuleVerdict::Deny(_));
@@ -8286,7 +8373,8 @@ impl Gateway {
         if let Some(tz) = self.default_timezone {
             eval_ctx = eval_ctx.with_timezone(tz);
         }
-        let verdict = self.engine.evaluate(&eval_ctx).await?;
+        let engine = self.rule_snapshot();
+        let verdict = engine.evaluate(&eval_ctx).await?;
 
         let notify_provider = if let RuleVerdict::RequestApproval {
             notify_provider, ..
@@ -8465,8 +8553,24 @@ impl Gateway {
     /// and a projection hiccup must not unwind the chain mutation
     /// that just succeeded.
     pub(crate) async fn project_chain_to_task(&self, chain: &ChainState) -> bool {
+        match self.project_chain_to_task_checked(chain).await {
+            Ok(projected) => projected,
+            Err(error) => {
+                warn!(chain_id = %chain.chain_id, task_id = ?chain.task_id, %error,
+                    "bridge: chain → task projection failed");
+                false
+            }
+        }
+    }
+
+    /// Recovery must distinguish a failed projection from an unchanged one before
+    /// acknowledging its durable repair hint. Foreground writes remain best effort.
+    pub(crate) async fn project_chain_to_task_checked(
+        &self,
+        chain: &ChainState,
+    ) -> Result<bool, GatewayError> {
         if chain.task_id.is_none() {
-            return false;
+            return Ok(false);
         }
         let engine = match &self.audit {
             Some(audit) => TaskEngine::new(self.state.clone())
@@ -8474,18 +8578,9 @@ impl Gateway {
                 .with_audit(audit.clone()),
             None => TaskEngine::new(self.state.clone()).with_clock(self.clock.clone()),
         };
-        match crate::task_chain_bridge::project_chain_to_linked_task(&engine, chain).await {
-            Ok(projected) => projected,
-            Err(e) => {
-                warn!(
-                    chain_id = %chain.chain_id,
-                    task_id = ?chain.task_id,
-                    error = %e,
-                    "bridge: chain → task projection failed",
-                );
-                false
-            }
-        }
+        crate::task_chain_bridge::project_chain_to_linked_task(&engine, chain)
+            .await
+            .map_err(|error| GatewayError::ChainError(error.to_string()))
     }
 
     /// Shared clock used by gateway decisions and execution timers.
@@ -8670,6 +8765,27 @@ struct BorrowedStateStore<'a>(&'a dyn acteon_state::StateStore);
 
 #[async_trait::async_trait]
 impl acteon_state::StateStore for BorrowedStateStore<'_> {
+    async fn scan_due_page_bounded(
+        &self,
+        index: acteon_state::DueIndex,
+        now_ms: i64,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::BoundedStateScanPage, acteon_state::StateError> {
+        self.0
+            .scan_due_page_bounded(index, now_ms, after, limit)
+            .await
+    }
+
+    async fn compare_and_delete_value(
+        &self,
+        key: &acteon_state::StateKey,
+        version: u64,
+        value: &str,
+    ) -> Result<bool, acteon_state::StateError> {
+        self.0.compare_and_delete_value(key, version, value).await
+    }
+
     async fn compare_and_delete(
         &self,
         key: &acteon_state::StateKey,
@@ -9370,7 +9486,7 @@ mod tests {
 
     #[tokio::test]
     async fn reload_rules_takes_effect() {
-        let mut gw = build_gateway(vec![]);
+        let gw = build_gateway(vec![]);
 
         // Initially no rules -- action is executed.
         let outcome = gw.dispatch(test_action(), None).await.unwrap();
@@ -13502,6 +13618,7 @@ mod tests {
         let now = Utc::now();
         let chain_state = ChainState {
             state_version: None,
+            history_retention: None,
             chain_id: "c1".into(),
             chain_name: "shrink-test".into(),
             origin_action: test_action(),
@@ -13580,6 +13697,7 @@ mod tests {
         let now = Utc::now();
         let chain_state = ChainState {
             state_version: None,
+            history_retention: None,
             chain_id: "g1".into(),
             chain_name: "grow-test".into(),
             origin_action: test_action(),
@@ -13664,6 +13782,7 @@ mod tests {
         let now = Utc::now();
         let chain_state = ChainState {
             state_version: None,
+            history_retention: None,
             chain_id: "d1".into(),
             chain_name: "dag-grow".into(),
             origin_action: test_action(),
@@ -13732,6 +13851,7 @@ mod tests {
         let now = Utc::now();
         let chain_state = ChainState {
             state_version: None,
+            history_retention: None,
             chain_id: chain_id.to_owned(),
             chain_name: "compliance-chain".into(),
             origin_action: test_action(),
@@ -13962,6 +14082,7 @@ mod tests {
         let now = Utc::now();
         let chain_state = ChainState {
             state_version: None,
+            history_retention: None,
             chain_id: "cp1".into(),
             chain_name: "compliance-parallel".into(),
             origin_action: test_action(),

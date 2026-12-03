@@ -428,6 +428,7 @@ type BusApprovalView struct {
 	ProducedPartition *int32  `json:"produced_partition,omitempty"`
 	ProducedOffset    *int64  `json:"produced_offset,omitempty"`
 	ProducedAt        *string `json:"produced_at,omitempty"`
+	DeliveryError     *string `json:"delivery_error,omitempty"`
 	Envelope          any     `json:"envelope,omitempty"`
 }
 

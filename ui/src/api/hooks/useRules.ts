@@ -12,8 +12,8 @@ export function useRules() {
 export function useReloadRules() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (directory?: string) =>
-      apiPost('/v1/rules/reload', directory ? { directory } : undefined),
+    mutationFn: (directory: string) =>
+      apiPost('/v1/rules/reload', { directory }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['rules'] }),
   })
 }

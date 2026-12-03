@@ -732,7 +732,7 @@ function ApprovalsPanel() {
         <Select
           options={[
             { value: 'pending', label: 'Pending' },
-            { value: 'approving', label: 'Approving (mid-flight)' },
+            { value: 'approving', label: 'Approving (incomplete or blocked)' },
             { value: 'approved', label: 'Approved' },
             { value: 'rejected', label: 'Rejected' },
             { value: 'expired', label: 'Expired' },
@@ -770,8 +770,18 @@ function ApprovalsPanel() {
                 approve.mutate(
                   { id: a.approval_id, decision: { decided_by, decision_note } },
                   {
-                    onSuccess: () => toast('success', 'Approved'),
-                    onError: (err) => toast('error', 'Approve failed', (err as Error).message),
+                    onSuccess: (result) => {
+                      if (result.approval.status === 'approved') {
+                        toast('success', 'Approved')
+                      } else {
+                        setStatusFilter('approving')
+                        toast('warning', 'Published; finalization uncertain', 'The receipt is available. Recovery will reconcile the approval.')
+                      }
+                    },
+                    onError: (err) => {
+                      setStatusFilter('')
+                      toast('error', 'Approve failed', (err as Error).message)
+                    },
                   },
                 )
               }
@@ -897,9 +907,10 @@ function BusApprovalCard({
         <>
           {isRetrying && (
             <p className="text-xs mb-2" style={{ color: 'var(--text-warning, #d97706)' }}>
-              Produce failed mid-flight. Click Approve again to retry — the
-              original decided_by is preserved; idempotent producer + consumer-
-              side dedup on call_id keep the topic clean.
+              {approval.delivery_error
+                ? `Delivery blocked: ${approval.delivery_error}. Repair the configuration, then click Retry produce to retry. Automatic retries are paused.`
+                : 'Delivery is incomplete or its receipt is uncertain. Click Retry produce to retry. Consumers must deduplicate by call_id because an earlier attempt may have published.'}
+              {' '}The original decision identity is preserved.
             </p>
           )}
           <div className={styles.decisionForm}>

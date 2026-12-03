@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
-use crate::{CasResult, KeyKind, StateError, StateKey, StateStore};
+use crate::{
+    BoundedStateScanPage, CasResult, KeyKind, StateError, StateKey, StateScanPage, StateStore,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOperation {
@@ -16,6 +18,7 @@ pub enum WriteOperation {
     CheckAndSet,
     CompareAndSwap,
     CompareAndDelete,
+    DeleteWithReceipt,
     Delete,
     IndexTimeout,
     IndexChainReady,
@@ -217,6 +220,67 @@ impl FaultStore {
 
 #[async_trait::async_trait]
 impl StateStore for FaultStore {
+    async fn scan_due_page_bounded(
+        &self,
+        index: crate::DueIndex,
+        now_ms: i64,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        self.inner
+            .scan_due_page_bounded(index, now_ms, after, limit)
+            .await
+    }
+
+    async fn compare_and_delete_value(
+        &self,
+        key: &StateKey,
+        expected_version: u64,
+        expected_value: &str,
+    ) -> Result<bool, StateError> {
+        self.interrupt(
+            key,
+            WriteOperation::CompareAndDelete.into(),
+            FaultTiming::Before,
+        )
+        .await?;
+        let deleted = self
+            .inner
+            .compare_and_delete_value(key, expected_version, expected_value)
+            .await?;
+        if deleted {
+            self.interrupt(
+                key,
+                WriteOperation::CompareAndDelete.into(),
+                FaultTiming::After,
+            )
+            .await?;
+        }
+        Ok(deleted)
+    }
+
+    async fn delete_with_receipt(
+        &self,
+        request: crate::DeleteWithReceipt<'_>,
+    ) -> Result<bool, StateError> {
+        self.interrupt(
+            request.target.key,
+            WriteOperation::DeleteWithReceipt.into(),
+            FaultTiming::Before,
+        )
+        .await?;
+        let applied = self.inner.delete_with_receipt(request).await?;
+        if applied {
+            self.interrupt(
+                request.target.key,
+                WriteOperation::DeleteWithReceipt.into(),
+                FaultTiming::After,
+            )
+            .await?;
+        }
+        Ok(applied)
+    }
+
     async fn compare_and_delete(
         &self,
         key: &StateKey,
@@ -339,6 +403,62 @@ impl StateStore for FaultStore {
     }
     async fn scan_keys_by_kind(&self, kind: KeyKind) -> Result<Vec<(String, String)>, StateError> {
         self.inner.scan_keys_by_kind(kind).await
+    }
+    async fn scan_keys_page(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        kind: KeyKind,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<StateScanPage, StateError> {
+        self.inner
+            .scan_keys_page(namespace, tenant, kind, prefix, after, limit)
+            .await
+    }
+    async fn scan_keys_by_kind_page(
+        &self,
+        kind: KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<StateScanPage, StateError> {
+        self.inner.scan_keys_by_kind_page(kind, after, limit).await
+    }
+    async fn scan_keys_page_bounded(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        kind: KeyKind,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        self.inner
+            .scan_keys_page_bounded(namespace, tenant, kind, prefix, after, limit)
+            .await
+    }
+    async fn scan_hint_keys_page(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        kind: KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        self.inner
+            .scan_hint_keys_page(namespace, tenant, kind, after, limit)
+            .await
+    }
+    async fn scan_keys_by_kind_page_bounded(
+        &self,
+        kind: KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        self.inner
+            .scan_keys_by_kind_page_bounded(kind, after, limit)
+            .await
     }
     async fn index_timeout(&self, key: &StateKey, expires_at_ms: i64) -> Result<(), StateError> {
         self.interrupt(

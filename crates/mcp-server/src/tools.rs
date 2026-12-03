@@ -150,6 +150,7 @@ fn build_update_recurring(v: &serde_json::Value) -> UpdateRecurringAction {
 
 fn build_create_quota(v: &serde_json::Value) -> Result<CreateQuotaRequest, McpError> {
     Ok(CreateQuotaRequest {
+        enabled: val_opt_bool(v, "enabled"),
         provider: val_opt_str(v, "provider"),
         principal: val_opt_str(v, "principal"),
         per_principal: val_bool_or(v, "per_principal", false),

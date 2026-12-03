@@ -143,6 +143,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 acteon-client.workspace = true
+redis.workspace = true
 sqlx = { workspace = true }
 acteon-audit = { workspace = true }
 acteon-audit-memory = { workspace = true }
@@ -151,6 +152,9 @@ proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 serde_yaml_ng = { workspace = true }
 rcgen = "0.13"
+
+[build-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

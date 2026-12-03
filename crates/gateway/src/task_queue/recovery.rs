@@ -135,9 +135,8 @@ impl Gateway {
     /// attempted when a write fails. Discovery/pruning errors are returned;
     /// terminal cleanup is best-effort and logs failures for the next sweep.
     ///
-    /// Called on the background cleanup cadence when a gateway is attached.
-    /// Embedders without that processor must call this after restart and
-    /// periodically to repair interrupted initial enqueue writes.
+    /// Explicit whole-store maintenance facade. Background cleanup calls the
+    /// same scoped operations through bounded pages instead.
     pub async fn reconcile_worker_task_indexes(&self) -> Result<usize, GatewayError> {
         let rows = self
             .state
@@ -145,29 +144,12 @@ impl Gateway {
             .await?;
         let mut indexed = 0;
         let mut first_error = None;
-        for (key, raw) in rows {
-            let parts: Vec<_> = key.splitn(4, ':').collect();
-            if parts.len() != 4 || parts[2] != WORKER_TASK_KIND {
-                continue;
-            }
-            let task = match self.decode_worker_task(&raw, parts[0], parts[1], parts[3]) {
-                Ok(task) => task,
+        for (key, _) in rows {
+            match self.repair_worker_task_indexes_key(&key).await {
+                Ok(done) => indexed += usize::from(done),
                 Err(error) => {
-                    warn!(%error, task_id = parts[3], "invalid queue record; retained for repair");
-                    continue;
+                    first_error.get_or_insert(error);
                 }
-            };
-            if task.status.is_active() {
-                let key = pending_key(&task.namespace, &task.tenant, &task.queue, &task.task_id);
-                match self.state.set(&key, "active", None).await {
-                    Ok(()) => indexed += 1,
-                    Err(error) => {
-                        warn!(%error, task_id = %task.task_id, "queue discovery repair failed");
-                        first_error.get_or_insert(GatewayError::State(error));
-                    }
-                }
-            } else {
-                self.remove_worker_indexes(&task).await;
             }
         }
         // Legacy leased hints are retained for active rows until settlement;
@@ -183,6 +165,43 @@ impl Gateway {
         }
     }
 
+    pub(crate) async fn repair_worker_task_indexes_key(
+        &self,
+        canonical: &str,
+    ) -> Result<bool, GatewayError> {
+        let parts: Vec<_> = canonical.splitn(4, ':').collect();
+        if parts.len() != 4 || parts[2] != WORKER_TASK_KIND {
+            return Ok(false);
+        }
+        let Some(raw) = self
+            .state
+            .get(&super::task_key(parts[0], parts[1], parts[3]))
+            .await?
+        else {
+            return Ok(false);
+        };
+        let task = match self.decode_worker_task(&raw, parts[0], parts[1], parts[3]) {
+            Ok(task) => task,
+            Err(error) => {
+                warn!(%error, task_id = parts[3], "invalid queue record; retained for repair");
+                return Ok(false);
+            }
+        };
+        if task.status.is_active() {
+            self.state
+                .set(
+                    &pending_key(&task.namespace, &task.tenant, &task.queue, &task.task_id),
+                    "active",
+                    None,
+                )
+                .await?;
+            Ok(true)
+        } else {
+            self.remove_worker_indexes(&task).await;
+            Ok(false)
+        }
+    }
+
     async fn prune_worker_index(&self, kind: &str) -> Result<(), GatewayError> {
         let rows = self
             .state
@@ -190,37 +209,46 @@ impl Gateway {
             .await?;
         let mut first_error = None;
         for (canonical, _) in rows {
-            let parts: Vec<_> = canonical.splitn(5, ':').collect();
-            if parts.len() != 5 || parts[2] != kind {
-                continue;
-            }
-            let task = match self.get_worker_task(parts[0], parts[1], parts[4]).await {
-                Ok(task) => task,
-                Err(error) => {
-                    warn!(%error, task_id = parts[4], "queue index cannot be validated; retained for repair");
-                    if matches!(error, GatewayError::State(_)) {
-                        first_error.get_or_insert(error);
-                    }
-                    continue;
-                }
-            };
-            if task.is_some_and(|task| task.status.is_active() && task.queue == parts[3]) {
-                continue;
-            }
-            let key = StateKey::new(
-                parts[0],
-                parts[1],
-                KeyKind::Custom(kind.into()),
-                format!("{}:{}", parts[3], parts[4]),
-            );
-            if let Err(error) = self.state.delete(&key).await {
-                warn!(%error, "stale queue index cleanup failed");
-                first_error.get_or_insert(GatewayError::State(error));
+            if let Err(error) = self.prune_worker_index_key(kind, &canonical).await {
+                first_error.get_or_insert(error);
             }
         }
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    pub(crate) async fn prune_worker_index_key(
+        &self,
+        kind: &str,
+        canonical: &str,
+    ) -> Result<(), GatewayError> {
+        let parts: Vec<_> = canonical.splitn(5, ':').collect();
+        if parts.len() != 5 || parts[2] != kind {
+            return Ok(());
+        }
+        let task = match self.get_worker_task(parts[0], parts[1], parts[4]).await {
+            Ok(task) => task,
+            Err(error) => {
+                warn!(%error, task_id = parts[4], "queue index cannot be validated; retained for repair");
+                return if matches!(error, GatewayError::State(_)) {
+                    Err(error)
+                } else {
+                    Ok(())
+                };
+            }
+        };
+        if task.is_some_and(|task| task.status.is_active() && task.queue == parts[3]) {
+            return Ok(());
+        }
+        let key = StateKey::new(
+            parts[0],
+            parts[1],
+            KeyKind::Custom(kind.into()),
+            format!("{}:{}", parts[3], parts[4]),
+        );
+        self.state.delete(&key).await?;
+        Ok(())
     }
 }

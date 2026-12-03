@@ -20,11 +20,11 @@ use std::time::Duration;
 
 use acteon_core::{OverageBehavior, QuotaPolicy, QuotaWindow};
 use acteon_gateway::Gateway;
-use acteon_state::{KeyKind, StateKey, StateStore};
+use acteon_state::{KeyKind, StateStore};
 use chrono::Utc;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -40,12 +40,6 @@ pub const SOURCE_LABEL_TOML: &str = "toml";
 /// not change without a migration story (it would orphan every
 /// existing TOML-loaded policy record).
 const QUOTA_NS: Uuid = Uuid::from_u128(0x6c_36_8e_5a_42_24_4e_8a_a5_91_15_d8_e0_3a_77_61);
-
-/// State-store coordinates that the runtime uses for quota policy
-/// records. Mirrors the constants in `api/quotas.rs`; duplicated here
-/// to avoid making them `pub` across crate boundaries.
-const QUOTA_STORE_NS: &str = "_system";
-const QUOTA_STORE_TENANT: &str = "_quotas";
 
 /// Default debounce interval between file change events and the
 /// resulting reload, matching the auth watcher.
@@ -187,7 +181,7 @@ pub fn entry_to_policy(entry: StaticQuotaEntry) -> Result<QuotaPolicy, String> {
 /// file is a no-op aside from `updated_at` bookkeeping.
 pub async fn reload_from_file(
     path: &Path,
-    gateway: &Arc<RwLock<Gateway>>,
+    gateway: &Arc<Gateway>,
     state: &Arc<dyn StateStore>,
 ) -> Result<ReconcileReport, String> {
     let contents =
@@ -216,7 +210,7 @@ pub async fn reload_from_file(
 /// TOML-tagged records that are no longer present.
 pub async fn reconcile(
     desired: Vec<QuotaPolicy>,
-    gateway: &Arc<RwLock<Gateway>>,
+    gateway: &Arc<Gateway>,
     state: &Arc<dyn StateStore>,
 ) -> Result<ReconcileReport, String> {
     let desired_ids: HashSet<String> = desired.iter().map(|p| p.id.clone()).collect();
@@ -232,9 +226,9 @@ pub async fn reconcile(
     let mut upserted = 0usize;
     for policy in desired {
         write_policy(state.as_ref(), &policy).await?;
-        let gw = gateway.read().await;
+        let gw = gateway.as_ref();
         gw.set_quota_policy(policy);
-        drop(gw);
+
         upserted += 1;
     }
 
@@ -245,9 +239,9 @@ pub async fn reconcile(
     for existing in existing_toml {
         if !desired_ids.contains(&existing.id) {
             delete_policy(state.as_ref(), &existing).await?;
-            let gw = gateway.read().await;
+            let gw = gateway.as_ref();
             gw.remove_quota_policy_by_id(&existing.namespace, &existing.tenant, &existing.id);
-            drop(gw);
+
             deleted += 1;
         }
     }
@@ -295,66 +289,22 @@ async fn load_existing_toml_ids(state: &dyn StateStore) -> Result<Vec<ExistingPo
 /// index. The index format mirrors `api/quotas.rs` so the gateway
 /// cold-path loader picks it up identically to API-created records.
 async fn write_policy(state: &dyn StateStore, policy: &QuotaPolicy) -> Result<(), String> {
-    let policy_key = StateKey::new(
-        QUOTA_STORE_NS,
-        QUOTA_STORE_TENANT,
-        KeyKind::Quota,
-        &policy.id,
-    );
-    let data = serde_json::to_string(policy).map_err(|e| e.to_string())?;
-    state
-        .set(&policy_key, &data, None)
+    crate::quota_operations::upsert(state, policy)
         .await
-        .map_err(|e| e.to_string())?;
-
-    let idx_suffix = format!("idx:{}:{}", policy.namespace, policy.tenant);
-    let idx_key = StateKey::new(
-        QUOTA_STORE_NS,
-        QUOTA_STORE_TENANT,
-        KeyKind::Quota,
-        &idx_suffix,
-    );
-    let mut ids = read_index(state, &idx_key).await?;
-    if !ids.contains(&policy.id) {
-        ids.push(policy.id.clone());
-        write_index(state, &idx_key, &ids).await?;
-    }
-    Ok(())
+        .map_err(|error| error.to_string())
 }
 
 async fn delete_policy(state: &dyn StateStore, p: &ExistingPolicyRef) -> Result<(), String> {
-    let key = StateKey::new(QUOTA_STORE_NS, QUOTA_STORE_TENANT, KeyKind::Quota, &p.id);
-    state.delete(&key).await.map_err(|e| e.to_string())?;
-    let idx_suffix = format!("idx:{}:{}", p.namespace, p.tenant);
-    let idx_key = StateKey::new(
-        QUOTA_STORE_NS,
-        QUOTA_STORE_TENANT,
-        KeyKind::Quota,
-        &idx_suffix,
-    );
-    let mut ids = read_index(state, &idx_key).await?;
-    ids.retain(|id| id != &p.id);
-    write_index(state, &idx_key, &ids).await?;
+    crate::quota_operations::delete_canonical(
+        state,
+        &p.id,
+        &p.namespace,
+        &p.tenant,
+        Some((SOURCE_LABEL_KEY, SOURCE_LABEL_TOML)),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     Ok(())
-}
-
-async fn read_index(state: &dyn StateStore, key: &StateKey) -> Result<Vec<String>, String> {
-    let Some(raw) = state.get(key).await.map_err(|e| e.to_string())? else {
-        return Ok(Vec::new());
-    };
-    match serde_json::from_str::<Vec<String>>(&raw) {
-        Ok(ids) => Ok(ids),
-        Err(_) => Ok(vec![raw]), // legacy: bare UUID
-    }
-}
-
-async fn write_index(state: &dyn StateStore, key: &StateKey, ids: &[String]) -> Result<(), String> {
-    if ids.is_empty() {
-        state.delete(key).await.map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    let json = serde_json::to_string(ids).map_err(|e| e.to_string())?;
-    state.set(key, &json, None).await.map_err(|e| e.to_string())
 }
 
 /// Background file watcher mirroring [`crate::auth::watcher::AuthWatcher`].
@@ -362,7 +312,7 @@ async fn write_index(state: &dyn StateStore, key: &StateKey, ids: &[String]) -> 
 /// caught) and fires the reload routine on debounced change events.
 pub struct QuotaWatcher {
     path: PathBuf,
-    gateway: Arc<RwLock<Gateway>>,
+    gateway: Arc<Gateway>,
     state: Arc<dyn StateStore>,
     debounce: Duration,
     /// External nudger — `POST /v1/quotas/reload` notifies this so
@@ -373,7 +323,7 @@ pub struct QuotaWatcher {
 impl QuotaWatcher {
     pub fn new(
         path: impl Into<PathBuf>,
-        gateway: Arc<RwLock<Gateway>>,
+        gateway: Arc<Gateway>,
         state: Arc<dyn StateStore>,
         nudge: Arc<Notify>,
     ) -> Self {

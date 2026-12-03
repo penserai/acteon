@@ -1084,7 +1084,7 @@ async fn handle_agent_streaming_rpc(
         );
     };
     let rx = {
-        let gateway = context.state.gateway.read().await;
+        let gateway = context.state.gateway.as_ref();
         gateway.stream_tx().subscribe()
     };
     let Some(runtime) = context.state.execution_authority.clone() else {

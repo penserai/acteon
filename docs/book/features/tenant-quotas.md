@@ -167,7 +167,7 @@ window = "hourly"
 overage_behavior = { degrade = { fallback_provider = "log" } }
 ```
 
-**Reconciliation**: each entry gets a deterministic UUIDv5 ID derived from `(namespace, tenant, provider, principal, per_principal)`, and is tagged with the reserved label `_source = "toml"`. On reload the loader upserts the desired set and deletes only TOML-tagged records that disappeared from the file — API-managed quotas are never touched.
+**Reconciliation**: each entry gets a deterministic UUIDv5 ID derived from `(namespace, tenant, provider, principal, per_principal)`, and is tagged with the reserved label `_source = "toml"`. On reload the loader upserts the desired set and deletes only TOML-tagged records that disappeared from the file — API-managed quotas are never touched. Static reload and REST mutations share the same bounded, version-fenced persistence and tenant-index operations. If a manifest entry duplicates an API-managed enforcement scope, the reload fails without leaving an unindexed policy row; resolve the conflict explicitly instead of relying on load order.
 
 **Hot reload triggers**:
 - **File watcher** (default when `watch = true`) — debounced 500ms; mirrors the auth-config watcher.
@@ -193,15 +193,16 @@ All windows are **epoch-aligned**, meaning the window start is computed as `floo
 
 ### Custom Windows
 
-For non-standard billing periods, use the `custom` window with a duration in seconds:
+For API creation or update, send custom window seconds as a string:
 
 ```json
 {
-  "window": {"custom": {"seconds": 7200}}
+  "window": "7200"
 }
 ```
 
-This creates a rolling 2-hour window.
+This creates an epoch-aligned 2-hour window. The response represents it as
+`{"window":{"custom":{"seconds":7200}}}`.
 
 ## Overage Behaviors
 
@@ -261,7 +262,8 @@ All endpoints live under `/v1/quotas`. Namespace and tenant are provided as quer
 
 ### `POST /v1/quotas` -- Create
 
-Create a new quota policy.
+Create a new quota policy. An explicit `enabled: false` creates a disabled policy;
+omitting `enabled` preserves enabled-by-default behavior.
 
 **Request body:**
 
@@ -281,9 +283,12 @@ Create a new quota policy.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `max_actions` | integer | Yes | Maximum actions per window |
-| `window` | string/object | Yes | `"hourly"`, `"daily"`, `"weekly"`, `"monthly"`, or `{"custom": {"seconds": N}}` |
+| `window` | string | Yes | `"hourly"`, `"daily"`, `"weekly"`, `"monthly"`, or seconds such as `"120"` |
 | `overage_behavior` | string/object | Yes | `"block"`, `"warn"`, `{"degrade": {"fallback_provider": "..."}}`, or `{"notify": {"target": "..."}}` |
 | `enabled` | bool | No | Whether the policy is active (default: `true`) |
+| `provider` | string | No | Immutable provider scope |
+| `principal` | string | No | Immutable caller scope |
+| `per_principal` | bool | No | Separate counters per authenticated caller (default: `false`) |
 | `description` | string | No | Human-readable description |
 | `labels` | object | No | Arbitrary key-value labels |
 
@@ -337,7 +342,8 @@ List all quota policies, optionally filtered by namespace and tenant.
 
 Retrieve the full definition of a quota policy.
 
-**Query parameters:** `namespace`, `tenant`
+Namespace and tenant are derived from the authenticated credential. Do not supply
+caller-selected scope fields.
 
 **Response (200):** Full `QuotaPolicy` object.
 
@@ -347,7 +353,8 @@ Retrieve the full definition of a quota policy.
 
 Update an existing quota policy. Only provided fields are changed.
 
-**Query parameters:** `namespace`, `tenant`
+Namespace and tenant are derived from the authenticated credential. Do not supply
+caller-selected scope fields.
 
 **Request body (partial):**
 
@@ -358,7 +365,20 @@ Update an existing quota policy. Only provided fields are changed.
 }
 ```
 
-Updatable fields: `max_actions`, `window`, `overage_behavior`, `enabled`, `description`, `labels`.
+Updatable fields: `max_actions`, `window`, `overage_behavior`, `enabled`,
+`per_principal`, `description`, `labels`. Omitted fields remain unchanged;
+`labels: {}` replaces the label set with an empty set, and `description: ""`
+clears the displayed description. `max_actions` must remain greater than zero,
+and changing `per_principal` is rejected if it would duplicate another policy's
+enforcement scope. Scope fields (`provider`, `principal`,
+namespace, and tenant) and the policy ID are immutable. Unknown or immutable
+create or update fields return HTTP 422 rather than reporting a successful
+ignored value.
+
+Create, update, and delete mutations use bounded optimistic-concurrency retries.
+Independent concurrent updates are reapplied to the latest policy version, and
+tenant index changes cannot overwrite a concurrent create or delete. A request
+returns HTTP 409 when contention remains beyond the bounded retry window.
 
 **Response (200):** Updated `QuotaPolicy` object.
 
@@ -366,7 +386,8 @@ Updatable fields: `max_actions`, `window`, `overage_behavior`, `enabled`, `descr
 
 Permanently delete a quota policy. The usage counter is also cleaned up.
 
-**Query parameters:** `namespace`, `tenant`
+Namespace and tenant are derived from the authenticated credential. Do not supply
+caller-selected scope fields.
 
 **Response (204):** No content.
 
@@ -374,7 +395,8 @@ Permanently delete a quota policy. The usage counter is also cleaned up.
 
 Retrieve the current usage for a quota policy within the active window.
 
-**Query parameters:** `namespace`, `tenant`
+Namespace and tenant are derived from the authenticated credential. Do not supply
+caller-selected scope fields.
 
 **Response (200):**
 
@@ -472,3 +494,20 @@ curl -X DELETE "http://localhost:8080/v1/quotas/q-001"
 - **Ghost consumption on rollback failure**: When a Block outcome fires, the gateway rolls back every counter it just incremented using best-effort compensating decrements. If a decrement fails (state store blip), the counter stays slightly inflated — the tenant may be blocked marginally earlier than their actual usage warrants. Reconciliation is handled implicitly by window expiry.
 - **No per-action-type quotas**: Quotas apply to all action types within a namespace:tenant scope. Use rules for action-type-level control.
 - **Window granularity**: The minimum effective window is determined by the state backend's TTL precision (typically 1 second).
+
+
+### Native SDK representations
+
+The Rust, Python, Node.js, Go, and Java clients retain their existing string
+window and behavior fields. Use `"120"` for a custom 120-second window,
+`"degrade:log"` for a fallback provider, and `"notify:ops@example.com"` for a
+notification target. Request serialization converts parameterized behaviors to
+the structured JSON shown above; response decoding preserves their target in
+those same strings and returns custom windows as decimal seconds. The HTTP API
+continues to use structured behavior objects and structured custom-window responses.
+
+Set the create request's optional enabled field to false to create an inactive
+quota. For updates, send an explicit false for `per_principal` to disable separate
+caller counters. Empty replacement label maps clear labels; in Go, pass a pointer
+to the empty map so it differs from an omitted update. The browser supports the
+same custom windows, fallback providers, and notification targets.

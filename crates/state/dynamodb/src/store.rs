@@ -6,10 +6,15 @@ use aws_sdk_dynamodb::types::AttributeValue;
 
 use acteon_state::error::StateError;
 use acteon_state::key::{KeyKind, StateKey};
-use acteon_state::store::{CasResult, StateScanPage, StateStore};
+use acteon_state::store::{BoundedStateScanPage, CasResult, StateScanPage, StateStore};
 
 use crate::config::DynamoConfig;
 use crate::table::{build_pk, build_sk};
+
+#[path = "deletion.rs"]
+mod deletion;
+#[path = "due.rs"]
+mod due;
 
 /// DynamoDB-backed implementation of [`StateStore`].
 ///
@@ -24,6 +29,72 @@ pub struct DynamoStateStore {
 }
 
 impl DynamoStateStore {
+    async fn delete_version(
+        &self,
+        key: &StateKey,
+        expected_version: u64,
+        expected_value: Option<&str>,
+    ) -> Result<bool, StateError> {
+        // Values can be strings or native numeric counters. Read their exact
+        // representation, then include it in the atomic delete predicate. The
+        // read alone never authorizes deletion, even if a row is recreated.
+        let attribute = if let Some(value) = expected_value {
+            let snapshot = self
+                .client
+                .get_item()
+                .table_name(&self.table_name)
+                .key("pk", AttributeValue::S(build_pk(&self.prefix, key)))
+                .key("sk", AttributeValue::S(build_sk(key)))
+                .consistent_read(true)
+                .send()
+                .await
+                .map_err(|e| StateError::Backend(e.to_string()))?;
+            match snapshot.item().and_then(|item| item.get("value")) {
+                Some(attribute @ (AttributeValue::S(raw) | AttributeValue::N(raw)))
+                    if raw == value =>
+                {
+                    Some(attribute.clone())
+                }
+                _ => return Ok(false),
+            }
+        } else {
+            None
+        };
+        let condition = if attribute.is_some() {
+            "version = :expected AND #value = :value AND (attribute_not_exists(expires_at) OR expires_at > :now)"
+        } else {
+            "version = :expected AND (attribute_not_exists(expires_at) OR expires_at > :now)"
+        };
+        let mut request = self
+            .client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(build_pk(&self.prefix, key)))
+            .key("sk", AttributeValue::S(build_sk(key)))
+            .condition_expression(condition)
+            .expression_attribute_values(
+                ":expected",
+                AttributeValue::N(expected_version.to_string()),
+            )
+            .expression_attribute_values(":now", AttributeValue::N(Self::now_epoch().to_string()));
+        if let Some(attribute) = attribute {
+            request = request
+                .expression_attribute_names("#value", "value")
+                .expression_attribute_values(":value", attribute);
+        }
+        match request.send().await {
+            Ok(_) => Ok(true),
+            Err(error) => {
+                let error = error.into_service_error();
+                if error.is_conditional_check_failed_exception() {
+                    Ok(false)
+                } else {
+                    Err(StateError::Backend(error.to_string()))
+                }
+            }
+        }
+    }
+
     /// Create a new `DynamoStateStore` from the provided configuration.
     ///
     /// Loads AWS credentials and configuration from the environment and
@@ -50,65 +121,6 @@ impl DynamoStateStore {
             table_name: config.table_name.clone(),
             prefix: config.key_prefix.clone(),
         }
-    }
-
-    /// Delete every index item in `partition_key` whose `key` attribute equals
-    /// `canonical`. The sort key embeds the timestamp, so a given key may have
-    /// items under several sort keys after re-indexing; this removes all of
-    /// them. Shared by the `index_*` methods (to make re-indexing replace the
-    /// key's deadline rather than leave a stale duplicate, matching Redis /
-    /// Postgres) and the `remove_*` methods.
-    async fn delete_index_entries(
-        &self,
-        partition_key: &str,
-        canonical: &str,
-        keep_sort_key: Option<&str>,
-    ) -> Result<(), StateError> {
-        let mut exclusive_start_key = None;
-        loop {
-            let mut query = self
-                .client
-                .query()
-                .table_name(&self.table_name)
-                .key_condition_expression("pk = :pk")
-                .filter_expression("#key_attr = :key_val")
-                .expression_attribute_names("#key_attr", "key")
-                .expression_attribute_values(":pk", AttributeValue::S(partition_key.to_owned()))
-                .expression_attribute_values(":key_val", AttributeValue::S(canonical.to_owned()));
-
-            if let Some(start_key) = exclusive_start_key {
-                query = query.set_exclusive_start_key(Some(start_key));
-            }
-
-            let response = query
-                .send()
-                .await
-                .map_err(|e| StateError::Backend(e.to_string()))?;
-
-            for item in response.items() {
-                if let Some(AttributeValue::S(sk)) = item.get("sk") {
-                    // Never delete the entry the caller just wrote (the
-                    // put-before-delete ordering in `index_*` relies on this).
-                    if keep_sort_key == Some(sk.as_str()) {
-                        continue;
-                    }
-                    self.client
-                        .delete_item()
-                        .table_name(&self.table_name)
-                        .key("pk", AttributeValue::S(partition_key.to_owned()))
-                        .key("sk", AttributeValue::S(sk.clone()))
-                        .send()
-                        .await
-                        .map_err(|e| StateError::Backend(e.to_string()))?;
-                }
-            }
-
-            exclusive_start_key = response.last_evaluated_key().cloned();
-            if exclusive_start_key.is_none() {
-                break;
-            }
-        }
-        Ok(())
     }
 
     /// Return the current epoch seconds.
@@ -166,6 +178,85 @@ impl DynamoStateStore {
 
 #[async_trait]
 impl StateStore for DynamoStateStore {
+    async fn delete_with_receipt(
+        &self,
+        request: acteon_state::DeleteWithReceipt<'_>,
+    ) -> Result<bool, StateError> {
+        self.commit_deletion_receipt(request).await
+    }
+    async fn scan_due_page_bounded(
+        &self,
+        index: acteon_state::DueIndex,
+        now_ms: i64,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        use acteon_state::{DueIndex, due};
+        due::validate_limit(limit)?;
+        let pk = format!("{}:{}", self.prefix, index.name());
+        let identity = format!("dynamodb:{}:{pk}", self.table_name);
+        let position: Option<String> = due::decode_position(after, &identity, now_ms)?;
+        // Legacy negative timestamps are not lexically chronological. A bounded
+        // query over their prefix plus a numeric check preserves their meaning.
+        let upper = if now_ms < 0 {
+            "0".to_owned()
+        } else {
+            format!("{now_ms:020}~")
+        };
+        let mut query = self
+            .client
+            .query()
+            .table_name(&self.table_name)
+            .key_condition_expression("pk = :pk AND sk < :max_sk")
+            .expression_attribute_values(":pk", AttributeValue::S(pk.clone()))
+            .expression_attribute_values(":max_sk", AttributeValue::S(upper))
+            .consistent_read(true)
+            .limit(i32::try_from(limit).expect("validated page limit"));
+        if let Some(position) = position {
+            query = query
+                .exclusive_start_key("pk", AttributeValue::S(pk.clone()))
+                .exclusive_start_key("sk", AttributeValue::S(position));
+        }
+        let response = query
+            .send()
+            .await
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        let column = match index {
+            DueIndex::Timeout => "expires_at_ms",
+            DueIndex::ChainReady => "ready_at_ms",
+        };
+        let (rows, pointer_requests) = self.filter_due_rows(&pk, response.items()).await?;
+        let mut entries = Vec::new();
+        for item in &rows {
+            if let (Some(AttributeValue::S(key)), Some(AttributeValue::N(deadline))) =
+                (item.get("key"), item.get(column))
+                && deadline
+                    .parse::<i64>()
+                    .is_ok_and(|deadline| deadline <= now_ms)
+            {
+                entries.push((key.clone(), deadline.clone()));
+            }
+        }
+        let next_cursor = response
+            .last_evaluated_key()
+            .filter(|key| !key.is_empty())
+            .map(|key| {
+                let Some(AttributeValue::S(sk)) = key.get("sk") else {
+                    return Err(StateError::Backend("invalid due continuation".into()));
+                };
+                due::encode_position(sk, &identity, now_ms)
+            })
+            .transpose()?;
+        Ok(BoundedStateScanPage {
+            entries,
+            next_cursor,
+            examined: usize::try_from(response.scanned_count())
+                .map_err(|e| StateError::Backend(e.to_string()))?,
+            backend_requests: 1 + pointer_requests,
+            index_migration: false,
+        })
+    }
+
     async fn check_and_set(
         &self,
         key: &StateKey,
@@ -318,33 +409,17 @@ impl StateStore for DynamoStateStore {
         key: &StateKey,
         expected_version: u64,
     ) -> Result<bool, StateError> {
-        let result = self
-            .client
-            .delete_item()
-            .table_name(&self.table_name)
-            .key("pk", AttributeValue::S(build_pk(&self.prefix, key)))
-            .key("sk", AttributeValue::S(build_sk(key)))
-            .condition_expression(
-                "version = :expected AND (attribute_not_exists(expires_at) OR expires_at > :now)",
-            )
-            .expression_attribute_values(
-                ":expected",
-                AttributeValue::N(expected_version.to_string()),
-            )
-            .expression_attribute_values(":now", AttributeValue::N(Self::now_epoch().to_string()))
-            .send()
-            .await;
-        match result {
-            Ok(_) => Ok(true),
-            Err(error) => {
-                let error = error.into_service_error();
-                if error.is_conditional_check_failed_exception() {
-                    Ok(false)
-                } else {
-                    Err(StateError::Backend(error.to_string()))
-                }
-            }
-        }
+        self.delete_version(key, expected_version, None).await
+    }
+
+    async fn compare_and_delete_value(
+        &self,
+        key: &StateKey,
+        expected_version: u64,
+        expected_value: &str,
+    ) -> Result<bool, StateError> {
+        self.delete_version(key, expected_version, Some(expected_value))
+            .await
     }
 
     async fn delete(&self, key: &StateKey) -> Result<bool, StateError> {
@@ -630,6 +705,48 @@ impl StateStore for DynamoStateStore {
         if !(1..=1_000).contains(&limit) {
             return Err(StateError::Backend("invalid state scan page limit".into()));
         }
+        // Preserve legacy fill-to-limit semantics; recovery uses the explicitly
+        // bounded entry point and never enters this compatibility loop.
+        let mut entries = Vec::new();
+        let mut cursor = after.map(str::to_owned);
+        loop {
+            let page = self
+                .scan_keys_page_bounded(
+                    namespace,
+                    tenant,
+                    kind.clone(),
+                    prefix,
+                    cursor.as_deref(),
+                    (limit + 1 - entries.len()).min(1_000),
+                )
+                .await?;
+            entries.extend(page.entries);
+            cursor = page.next_cursor;
+            if entries.len() > limit || cursor.is_none() {
+                break;
+            }
+        }
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        let next_cursor = has_more.then(|| entries[entries.len() - 1].0.clone());
+        Ok(StateScanPage {
+            entries,
+            next_cursor,
+        })
+    }
+
+    async fn scan_keys_page_bounded(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        kind: KeyKind,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        if !(1..=1_000).contains(&limit) {
+            return Err(StateError::Backend("invalid state scan page limit".into()));
+        }
         let canonical_scope = format!("{namespace}:{tenant}:");
         let canonical_prefix = match prefix {
             Some(prefix) => format!("{canonical_scope}{kind}:{prefix}"),
@@ -646,7 +763,7 @@ impl StateStore for DynamoStateStore {
         let now_epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs());
-        let mut exclusive_start_key = after.map(|cursor| {
+        let exclusive_start_key = after.map(|cursor| {
             std::collections::HashMap::from([
                 ("pk".into(), AttributeValue::S(pk.clone())),
                 (
@@ -660,51 +777,50 @@ impl StateStore for DynamoStateStore {
                 ),
             ])
         });
-        let mut entries = Vec::new();
-        while entries.len() <= limit {
-            let remaining = i32::try_from(limit + 1 - entries.len())
-                .map_err(|_| StateError::Backend("invalid state scan page limit".into()))?;
-            let mut query = self
-                .client
-                .query()
-                .table_name(&self.table_name)
-                .key_condition_expression("pk = :pk AND begins_with(sk, :sk_prefix)")
-                .expression_attribute_values(":pk", AttributeValue::S(pk.clone()))
-                .expression_attribute_values(":sk_prefix", AttributeValue::S(sk_prefix.clone()))
-                .expression_attribute_values(":now", AttributeValue::N(now_epoch.to_string()))
-                .filter_expression("attribute_not_exists(expires_at) OR expires_at > :now")
-                .limit(remaining);
-            if let Some(key) = exclusive_start_key {
-                query = query.set_exclusive_start_key(Some(key));
-            }
-            let response = query
-                .send()
-                .await
-                .map_err(|error| StateError::Backend(error.to_string()))?;
-            for item in response.items() {
-                let Some(AttributeValue::S(sk)) = item.get("sk") else {
-                    continue;
-                };
-                let value = match item.get("value") {
-                    Some(AttributeValue::S(value) | AttributeValue::N(value)) => value.clone(),
-                    _ => continue,
-                };
-                entries.push((format!("{namespace}:{tenant}:{sk}"), value));
-                if entries.len() > limit {
-                    break;
-                }
-            }
-            exclusive_start_key = response.last_evaluated_key().cloned();
-            if exclusive_start_key.is_none() || entries.len() > limit {
-                break;
-            }
+        let mut query = self
+            .client
+            .query()
+            .table_name(&self.table_name)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :sk_prefix)")
+            .expression_attribute_values(":pk", AttributeValue::S(pk))
+            .expression_attribute_values(":sk_prefix", AttributeValue::S(sk_prefix))
+            .expression_attribute_values(":now", AttributeValue::N(now_epoch.to_string()))
+            .filter_expression("attribute_not_exists(expires_at) OR expires_at > :now")
+            .limit(i32::try_from(limit).expect("validated page limit"));
+        if let Some(key) = exclusive_start_key {
+            query = query.set_exclusive_start_key(Some(key));
         }
-        let has_more = entries.len() > limit;
-        entries.truncate(limit);
-        let next_cursor = has_more.then(|| entries[entries.len() - 1].0.clone());
-        Ok(StateScanPage {
+        let response = query
+            .send()
+            .await
+            .map_err(|error| StateError::Backend(error.to_string()))?;
+        let mut entries = Vec::new();
+        for item in response.items() {
+            let Some(AttributeValue::S(sk)) = item.get("sk") else {
+                continue;
+            };
+            let value = match item.get("value") {
+                Some(AttributeValue::S(value) | AttributeValue::N(value)) => value.clone(),
+                _ => continue,
+            };
+            entries.push((format!("{namespace}:{tenant}:{sk}"), value));
+        }
+        let next_cursor = response
+            .last_evaluated_key()
+            .filter(|key| !key.is_empty())
+            .map(|key| match key.get("sk") {
+                Some(AttributeValue::S(sk)) => Ok(format!("{namespace}:{tenant}:{sk}")),
+                _ => Err(StateError::Backend("invalid DynamoDB page cursor".into())),
+            })
+            .transpose()?;
+        let examined = usize::try_from(response.scanned_count())
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        Ok(BoundedStateScanPage {
             entries,
             next_cursor,
+            examined,
+            backend_requests: 1,
+            index_migration: false,
         })
     }
 
@@ -780,6 +896,20 @@ impl StateStore for DynamoStateStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<StateScanPage, StateError> {
+        self.scan_keys_by_kind_page_bounded(kind, after, limit)
+            .await
+            .map(Into::into)
+    }
+
+    async fn scan_keys_by_kind_page_bounded(
+        &self,
+        kind: KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        if !(1..=1_000).contains(&limit) {
+            return Err(StateError::Backend("invalid state scan page limit".into()));
+        }
         if !(1..=1_000).contains(&limit) {
             return Err(StateError::Backend("invalid state scan page limit".into()));
         }
@@ -864,183 +994,52 @@ impl StateStore for DynamoStateStore {
                     .map_err(|error| StateError::Serialization(error.to_string()))
             })
             .transpose()?;
-        Ok(StateScanPage {
+        let examined = usize::try_from(response.scanned_count())
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        Ok(BoundedStateScanPage {
             entries,
             next_cursor,
+            examined,
+            backend_requests: 1,
+            index_migration: false,
         })
     }
 
     async fn index_timeout(&self, key: &StateKey, expires_at_ms: i64) -> Result<(), StateError> {
-        let canonical = key.canonical();
-        // Use a composite sort key: "{expires_at_ms}#{canonical_key}"
-        // This allows efficient range queries by expiration time.
-        let partition_key = format!("{}:timeout_index", self.prefix);
-        let sort_key = format!("{expires_at_ms:020}#{canonical}");
-
-        // Replace-by-key, written PUT-BEFORE-DELETE so a transient error or
-        // crash can never leave the key un-indexed (which would orphan a
-        // recurring action or in-flight chain). Write the new entry first,
-        // then drop any stale entries under OLDER timestamp sort keys (keeping
-        // the one we just wrote). If the cleanup delete fails, a transient
-        // duplicate lingers — self-healing on the next re-index/remove and
-        // guarded by the per-key CAS claim — which is strictly safer than
-        // losing the entry.
-        self.client
-            .put_item()
-            .table_name(&self.table_name)
-            .item("pk", AttributeValue::S(partition_key.clone()))
-            .item("sk", AttributeValue::S(sort_key.clone()))
-            .item("key", AttributeValue::S(canonical.clone()))
-            .item(
-                "expires_at_ms",
-                AttributeValue::N(expires_at_ms.to_string()),
-            )
-            .send()
-            .await
-            .map_err(|e| StateError::Backend(e.to_string()))?;
-
-        if let Err(e) = self
-            .delete_index_entries(&partition_key, &canonical, Some(&sort_key))
-            .await
-        {
-            tracing::warn!(
-                error = %e,
-                key = %canonical,
-                "failed to prune stale timeout-index entries after re-index; \
-                 a transient duplicate may linger until the next re-index"
-            );
-        }
-
-        Ok(())
+        self.replace_due(
+            acteon_state::DueIndex::Timeout,
+            &key.canonical(),
+            Some(expires_at_ms),
+        )
+        .await
     }
 
     async fn remove_timeout_index(&self, key: &StateKey) -> Result<(), StateError> {
-        let partition_key = format!("{}:timeout_index", self.prefix);
-        self.delete_index_entries(&partition_key, &key.canonical(), None)
+        self.replace_due(acteon_state::DueIndex::Timeout, &key.canonical(), None)
             .await
     }
 
     async fn get_expired_timeouts(&self, now_ms: i64) -> Result<Vec<String>, StateError> {
-        let pk = format!("{}:timeout_index", self.prefix);
-        // Query for all items where sk < "{now_ms:020}~"
-        // The ~ character is greater than any digit, so this gets all expired items.
-        let max_sk = format!("{now_ms:020}~");
-
-        let mut results = Vec::new();
-        let mut exclusive_start_key = None;
-
-        loop {
-            let mut query = self
-                .client
-                .query()
-                .table_name(&self.table_name)
-                .key_condition_expression("pk = :pk AND sk < :max_sk")
-                .expression_attribute_values(":pk", AttributeValue::S(pk.clone()))
-                .expression_attribute_values(":max_sk", AttributeValue::S(max_sk.clone()));
-
-            if let Some(start_key) = exclusive_start_key {
-                query = query.set_exclusive_start_key(Some(start_key));
-            }
-
-            let response = query
-                .send()
-                .await
-                .map_err(|e| StateError::Backend(e.to_string()))?;
-
-            for item in response.items() {
-                if let Some(AttributeValue::S(key)) = item.get("key") {
-                    results.push(key.clone());
-                }
-            }
-
-            exclusive_start_key = response.last_evaluated_key().cloned();
-            if exclusive_start_key.is_none() {
-                break;
-            }
-        }
-
-        Ok(results)
+        self.all_due(acteon_state::DueIndex::Timeout, now_ms).await
     }
 
     async fn index_chain_ready(&self, key: &StateKey, ready_at_ms: i64) -> Result<(), StateError> {
-        let canonical = key.canonical();
-        let partition_key = format!("{}:chain_ready_index", self.prefix);
-        let sort_key = format!("{ready_at_ms:020}#{canonical}");
-
-        // Replace-by-key, PUT-BEFORE-DELETE: write the new entry first so a
-        // transient error / crash can never orphan an in-flight chain, then
-        // prune stale entries under older sort keys (keeping the new one). A
-        // failed cleanup leaves a self-healing duplicate, never a lost entry.
-        self.client
-            .put_item()
-            .table_name(&self.table_name)
-            .item("pk", AttributeValue::S(partition_key.clone()))
-            .item("sk", AttributeValue::S(sort_key.clone()))
-            .item("key", AttributeValue::S(canonical.clone()))
-            .item("ready_at_ms", AttributeValue::N(ready_at_ms.to_string()))
-            .send()
-            .await
-            .map_err(|e| StateError::Backend(e.to_string()))?;
-
-        if let Err(e) = self
-            .delete_index_entries(&partition_key, &canonical, Some(&sort_key))
-            .await
-        {
-            tracing::warn!(
-                error = %e,
-                key = %canonical,
-                "failed to prune stale chain-ready-index entries after re-index; \
-                 a transient duplicate may linger until the next re-index"
-            );
-        }
-
-        Ok(())
+        self.replace_due(
+            acteon_state::DueIndex::ChainReady,
+            &key.canonical(),
+            Some(ready_at_ms),
+        )
+        .await
     }
 
     async fn remove_chain_ready_index(&self, key: &StateKey) -> Result<(), StateError> {
-        let partition_key = format!("{}:chain_ready_index", self.prefix);
-        self.delete_index_entries(&partition_key, &key.canonical(), None)
+        self.replace_due(acteon_state::DueIndex::ChainReady, &key.canonical(), None)
             .await
     }
 
     async fn get_ready_chains(&self, now_ms: i64) -> Result<Vec<String>, StateError> {
-        let pk = format!("{}:chain_ready_index", self.prefix);
-        let max_sk = format!("{now_ms:020}~");
-
-        let mut results = Vec::new();
-        let mut exclusive_start_key = None;
-
-        loop {
-            let mut query = self
-                .client
-                .query()
-                .table_name(&self.table_name)
-                .key_condition_expression("pk = :pk AND sk < :max_sk")
-                .expression_attribute_values(":pk", AttributeValue::S(pk.clone()))
-                .expression_attribute_values(":max_sk", AttributeValue::S(max_sk.clone()));
-
-            if let Some(start_key) = exclusive_start_key {
-                query = query.set_exclusive_start_key(Some(start_key));
-            }
-
-            let response = query
-                .send()
-                .await
-                .map_err(|e| StateError::Backend(e.to_string()))?;
-
-            for item in response.items() {
-                if let Some(AttributeValue::S(key)) = item.get("key") {
-                    results.push(key.clone());
-                }
-            }
-
-            exclusive_start_key = response.last_evaluated_key().cloned();
-            if exclusive_start_key.is_none() {
-                break;
-            }
-        }
-
-        Ok(results)
+        self.all_due(acteon_state::DueIndex::ChainReady, now_ms)
+            .await
     }
 }
 
@@ -1130,6 +1129,47 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn bounded_scan_counts_expired_candidates_without_refilling() {
+        let config = test_config();
+        let store = DynamoStateStore::new(&config).await.unwrap();
+        create_table(&store.client, &store.table_name)
+            .await
+            .unwrap();
+        for number in 0..64 {
+            store
+                .set(
+                    &StateKey::new(
+                        "ns",
+                        "tenant",
+                        KeyKind::State,
+                        format!("expired-{number:03}"),
+                    ),
+                    "expired",
+                    Some(Duration::ZERO),
+                )
+                .await
+                .unwrap();
+        }
+        for scoped in [true, false] {
+            let page = if scoped {
+                store
+                    .scan_keys_page_bounded("ns", "tenant", KeyKind::State, None, None, 16)
+                    .await
+                    .unwrap()
+            } else {
+                store
+                    .scan_keys_by_kind_page_bounded(KeyKind::State, None, 16)
+                    .await
+                    .unwrap()
+            };
+            assert!(page.entries.is_empty());
+            assert!(page.next_cursor.is_some());
+            assert!(page.examined <= 16);
+            assert_eq!(page.backend_requests, 1);
+        }
+    }
+
+    #[tokio::test]
     async fn store_conformance() {
         let config = test_config();
         let store = DynamoStateStore::new(&config)
@@ -1141,6 +1181,9 @@ mod integration_tests {
         acteon_state::testing::run_store_conformance_tests(&store)
             .await
             .expect("conformance tests should pass");
+        acteon_state::testing::run_bounded_scan_conformance_tests(&store)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

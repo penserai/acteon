@@ -6,11 +6,14 @@ use redis::{AsyncCommands, Script};
 
 use acteon_state::error::StateError;
 use acteon_state::key::{KeyKind, StateKey};
-use acteon_state::store::{CasResult, StateScanPage, StateStore};
+use acteon_state::store::{BoundedStateScanPage, CasResult, StateScanPage, StateStore};
 
 use crate::config::RedisConfig;
 use crate::key_render::render_key;
 use crate::scripts;
+
+#[path = "bounded_scan.rs"]
+mod bounded_scan;
 
 /// Redis-backed implementation of [`StateStore`].
 ///
@@ -24,6 +27,32 @@ pub struct RedisStateStore {
 }
 
 impl RedisStateStore {
+    async fn delete_version(
+        &self,
+        key: &StateKey,
+        expected_version: u64,
+        expected_value: Option<&str>,
+    ) -> Result<bool, StateError> {
+        let mut conn = self.conn().await?;
+        let script = Script::new(scripts::COMPARE_AND_DELETE);
+        let mut invocation = script.prepare_invoke();
+        invocation
+            .key(self.hash_key(key))
+            .key(self.string_key(key))
+            .key(self.ordered_index_key(key))
+            .key(self.ordered_kind_index_key(key))
+            .arg(expected_version)
+            .arg(key.canonical());
+        if let Some(value) = expected_value {
+            invocation.arg(value);
+        }
+        let deleted: i64 = invocation
+            .invoke_async(&mut conn)
+            .await
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        Ok(deleted == 1)
+    }
+
     /// Create a new `RedisStateStore` from the provided configuration.
     ///
     /// # Errors
@@ -100,120 +129,26 @@ impl RedisStateStore {
             .map_err(|e| StateError::Connection(e.to_string()))
     }
 
+    // Legacy readers retain their fill-to-limit behavior, but share the same
+    // generation-fenced bootstrap as bounded recovery. Holding a pool connection
+    // while calling this helper would deadlock a one-connection pool.
     async fn ensure_ordered_index(
         &self,
-        conn: &mut deadpool_redis::Connection,
-        namespace: &str,
-        tenant: &str,
+        scope: Option<(&str, &str, Option<&str>)>,
         kind: &KeyKind,
     ) -> Result<(), StateError> {
-        let marker = self.ordered_index_marker(namespace, tenant, kind);
-        let index = self.ordered_index_for_scope(namespace, tenant, kind);
-        let (complete, index_exists): (bool, bool) = redis::pipe()
-            .exists(&marker)
-            .exists(&index)
-            .query_async(&mut **conn)
-            .await
-            .map_err(|error| StateError::Backend(error.to_string()))?;
-        if complete && index_exists {
-            return Ok(());
-        }
-        let pattern = format!("{}:{namespace}:{tenant}:{kind}:*", self.prefix);
-        let physical_prefix = format!("{}:", self.prefix);
-        let mut cursor = 0_u64;
+        let mut cursor = None;
+        let mut limit = 1;
         loop {
-            let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
-                .arg(cursor)
-                .arg("MATCH")
-                .arg(&pattern)
-                .arg("COUNT")
-                .arg(500)
-                .query_async(&mut **conn)
-                .await
-                .map_err(|error| StateError::Backend(error.to_string()))?;
-            if !keys.is_empty() {
-                let mut pipe = redis::pipe();
-                for key in keys {
-                    let stripped = key.strip_prefix(&physical_prefix).unwrap_or(&key);
-                    let canonical = stripped.strip_suffix(":h").unwrap_or(stripped);
-                    pipe.zadd(&index, canonical, 0).ignore();
-                }
-                pipe.query_async::<()>(&mut **conn)
-                    .await
-                    .map_err(|error| StateError::Backend(error.to_string()))?;
+            let page = self
+                .bounded_scan(scope, kind, cursor.as_deref(), limit, false)
+                .await?;
+            if !page.index_migration {
+                return Ok(());
             }
-            cursor = next;
-            if cursor == 0 {
-                break;
-            }
+            cursor = page.next_cursor;
+            limit = 500;
         }
-        redis::pipe()
-            .atomic()
-            .zadd(&index, "__acteon_state_index_sentinel__", 0)
-            .ignore()
-            .set(marker, "1")
-            .ignore()
-            .query_async::<()>(&mut **conn)
-            .await
-            .map_err(|error| StateError::Backend(error.to_string()))?;
-        Ok(())
-    }
-
-    async fn ensure_ordered_kind_index(
-        &self,
-        conn: &mut deadpool_redis::Connection,
-        kind: &KeyKind,
-    ) -> Result<(), StateError> {
-        let marker = self.ordered_kind_index_marker(kind);
-        let index = self.ordered_kind_index(kind);
-        let (complete, index_exists): (bool, bool) = redis::pipe()
-            .exists(&marker)
-            .exists(&index)
-            .query_async(&mut **conn)
-            .await
-            .map_err(|error| StateError::Backend(error.to_string()))?;
-        if complete && index_exists {
-            return Ok(());
-        }
-        let pattern = format!("{}:*:*:{kind}:*", self.prefix);
-        let physical_prefix = format!("{}:", self.prefix);
-        let mut cursor = 0_u64;
-        loop {
-            let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
-                .arg(cursor)
-                .arg("MATCH")
-                .arg(&pattern)
-                .arg("COUNT")
-                .arg(500)
-                .query_async(&mut **conn)
-                .await
-                .map_err(|error| StateError::Backend(error.to_string()))?;
-            if !keys.is_empty() {
-                let mut pipe = redis::pipe();
-                for key in keys {
-                    let stripped = key.strip_prefix(&physical_prefix).unwrap_or(&key);
-                    let canonical = stripped.strip_suffix(":h").unwrap_or(stripped);
-                    pipe.zadd(&index, canonical, 0).ignore();
-                }
-                pipe.query_async::<()>(&mut **conn)
-                    .await
-                    .map_err(|error| StateError::Backend(error.to_string()))?;
-            }
-            cursor = next;
-            if cursor == 0 {
-                break;
-            }
-        }
-        redis::pipe()
-            .atomic()
-            .zadd(&index, "__acteon_state_index_sentinel__", 0)
-            .ignore()
-            .set(marker, "1")
-            .ignore()
-            .query_async::<()>(&mut **conn)
-            .await
-            .map_err(|error| StateError::Backend(error.to_string()))?;
-        Ok(())
     }
 
     async fn indexed_value(
@@ -237,6 +172,127 @@ impl RedisStateStore {
 
 #[async_trait]
 impl StateStore for RedisStateStore {
+    async fn delete_with_receipt(
+        &self,
+        request: acteon_state::DeleteWithReceipt<'_>,
+    ) -> Result<bool, StateError> {
+        request.validate()?;
+        let mut conn = self.conn().await?;
+        let fence = request.fence.unwrap_or(request.guard);
+        let applied: i64 = Script::new(scripts::DELETE_WITH_RECEIPT)
+            .key(self.hash_key(request.target.key))
+            .key(self.string_key(request.target.key))
+            .key(self.hash_key(request.guard.key))
+            .key(self.string_key(request.guard.key))
+            .key(self.hash_key(request.receipt_key))
+            .key(self.string_key(request.receipt_key))
+            .key(self.ordered_index_key(request.target.key))
+            .key(self.ordered_kind_index_key(request.target.key))
+            .key(self.ordered_index_key(request.receipt_key))
+            .key(self.ordered_kind_index_key(request.receipt_key))
+            .key(self.hash_key(fence.key))
+            .key(self.string_key(fence.key))
+            .arg(request.target.version.to_string())
+            .arg(request.target.value)
+            .arg(request.guard.version.to_string())
+            .arg(request.guard.value)
+            .arg(request.receipt_value)
+            .arg(request.target.key.canonical())
+            .arg(request.receipt_key.canonical())
+            .arg(fence.version.to_string())
+            .arg(fence.value)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        Ok(applied == 1)
+    }
+
+    async fn scan_due_page_bounded(
+        &self,
+        index: acteon_state::DueIndex,
+        now_ms: i64,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        use acteon_state::due;
+        due::validate_limit(limit)?;
+        let key = format!("{}:{}", self.prefix, index.name());
+        let identity = format!("redis:{key}");
+        let position: Option<(i64, String)> = due::decode_position(after, &identity, now_ms)?;
+        let mut conn = self.conn().await?;
+        let candidates: Vec<(String, String)> = Script::new(scripts::READ_DUE_PAGE)
+            .key(key)
+            .arg(now_ms)
+            .arg(limit + 1)
+            .arg(position.as_ref().map_or("", |(_, key)| key.as_str()))
+            .arg(position.as_ref().map_or(0, |(deadline, _)| *deadline))
+            .invoke_async(&mut conn)
+            .await
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        let examined = candidates.len();
+        let mut entries = Vec::new();
+        let mut next_cursor = None;
+        for (key, raw) in candidates {
+            let deadline: i64 = raw
+                .parse()
+                .map_err(|e| StateError::Serialization(format!("invalid due deadline: {e}")))?;
+            if deadline > now_ms {
+                break;
+            }
+            if entries.len() == limit {
+                next_cursor = Some(due::encode_position((deadline, key), &identity, now_ms)?);
+                break;
+            }
+            entries.push((key, raw));
+        }
+        Ok(BoundedStateScanPage {
+            entries,
+            next_cursor,
+            examined,
+            backend_requests: 1,
+            index_migration: false,
+        })
+    }
+
+    async fn scan_hint_keys_page(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        kind: KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        self.bounded_scan(Some((namespace, tenant, None)), &kind, after, limit, true)
+            .await
+    }
+    async fn scan_keys_page_bounded(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        kind: KeyKind,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        self.bounded_scan(
+            Some((namespace, tenant, prefix)),
+            &kind,
+            after,
+            limit,
+            false,
+        )
+        .await
+    }
+
+    async fn scan_keys_by_kind_page_bounded(
+        &self,
+        kind: KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        self.bounded_scan(None, &kind, after, limit, false).await
+    }
+
     async fn check_and_set(
         &self,
         key: &StateKey,
@@ -365,18 +421,17 @@ impl StateStore for RedisStateStore {
         key: &StateKey,
         expected_version: u64,
     ) -> Result<bool, StateError> {
-        let mut conn = self.conn().await?;
-        let deleted: i64 = Script::new(scripts::COMPARE_AND_DELETE)
-            .key(self.hash_key(key))
-            .key(self.string_key(key))
-            .key(self.ordered_index_key(key))
-            .key(self.ordered_kind_index_key(key))
-            .arg(expected_version)
-            .arg(key.canonical())
-            .invoke_async(&mut conn)
+        self.delete_version(key, expected_version, None).await
+    }
+
+    async fn compare_and_delete_value(
+        &self,
+        key: &StateKey,
+        expected_version: u64,
+        expected_value: &str,
+    ) -> Result<bool, StateError> {
+        self.delete_version(key, expected_version, Some(expected_value))
             .await
-            .map_err(|e| StateError::Backend(e.to_string()))?;
-        Ok(deleted == 1)
     }
 
     async fn increment(
@@ -547,9 +602,9 @@ impl StateStore for RedisStateStore {
             return Err(StateError::Backend("invalid state scan page cursor".into()));
         }
         let index = self.ordered_index_for_scope(namespace, tenant, &kind);
-        let mut conn = self.conn().await?;
-        self.ensure_ordered_index(&mut conn, namespace, tenant, &kind)
+        self.ensure_ordered_index(Some((namespace, tenant, None)), &kind)
             .await?;
+        let mut conn = self.conn().await?;
 
         let mut entries = Vec::new();
         let mut cursor = after.map(str::to_owned);
@@ -682,8 +737,8 @@ impl StateStore for RedisStateStore {
             return Err(StateError::Backend("invalid state scan page cursor".into()));
         }
         let index = self.ordered_kind_index(&kind);
+        self.ensure_ordered_index(None, &kind).await?;
         let mut conn = self.conn().await?;
-        self.ensure_ordered_kind_index(&mut conn, &kind).await?;
         let mut entries = Vec::new();
         let mut cursor = after.map(str::to_owned);
         while entries.len() <= limit {
@@ -863,12 +918,380 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn repair_hints_are_immediate_and_lost_indexes_recover_through_bounded_audit() {
+        use acteon_state::repair::{RepairQueue, RepairScope};
+        let config = test_config();
+        let store = RedisStateStore::new(&config).unwrap();
+        let queue = RepairQueue::new("hint_test").unwrap();
+        let scope = RepairScope {
+            namespace: "ns".into(),
+            tenant: "tenant".into(),
+        };
+        let kind = KeyKind::Custom("repair_hint_test".into());
+        for version in 1..=2 {
+            queue
+                .enqueue(
+                    &store,
+                    StateKey::new("ns", "tenant", KeyKind::Chain, "chain"),
+                    version,
+                    0,
+                )
+                .await
+                .unwrap();
+        }
+        let first = queue.pending_page(&store, &scope, None, 1).await.unwrap();
+        assert_eq!(first.entries.len(), 1);
+        assert_eq!(first.backend_requests, 1);
+        assert!(!first.index_migration);
+        assert_eq!(first.examined, 2);
+        assert!(first.next_cursor.is_some());
+        // Hint cursors cannot weaken an authoritative scan's completeness contract.
+        assert!(
+            store
+                .scan_keys_page_bounded(
+                    "ns",
+                    "tenant",
+                    kind.clone(),
+                    None,
+                    first.next_cursor.as_deref(),
+                    1
+                )
+                .await
+                .is_err()
+        );
+        let catalog = queue.scopes_page(&store, None, 8).await.unwrap();
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.backend_requests, 1);
+        let mut conn = store.conn().await.unwrap();
+        let complete: bool = conn
+            .exists(store.ordered_index_marker("ns", "tenant", &kind))
+            .await
+            .unwrap();
+        assert!(
+            !complete,
+            "serving hints must not mark an incomplete canonical index complete"
+        );
+        let _: (usize, usize) = redis::pipe()
+            .del(store.ordered_index_for_scope("ns", "tenant", &kind))
+            .del(format!("{}:{}:h", config.prefix, catalog.entries[0].0))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(
+            queue
+                .pending_page(&store, &scope, None, 8)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert!(
+            queue
+                .scopes_page(&store, None, 8)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        // The slow audit uses the stronger API and restores discovery from durable
+        // tickets. It neither creates another ticket nor performs a domain effect.
+        let mut cursor = None;
+        let mut restored = 0;
+        for _ in 0..10_000 {
+            let page = queue
+                .audit_page(&store, cursor.as_deref(), 64)
+                .await
+                .unwrap();
+            for (key, raw) in page.entries {
+                restored += usize::from(
+                    queue
+                        .restore_ticket_scope(&store, &key, &raw)
+                        .await
+                        .unwrap(),
+                );
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(cursor.is_none());
+        assert_eq!(restored, 2);
+        assert_eq!(
+            queue
+                .scopes_page(&store, None, 8)
+                .await
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+        let pending = queue.pending_page(&store, &scope, None, 8).await.unwrap();
+        assert_eq!(pending.entries.len(), 2);
+        assert_eq!(pending.backend_requests, 1);
+        assert!(pending.entries.iter().any(|row| row == &first.entries[0]));
+    }
+
+    #[tokio::test]
     async fn store_conformance() {
         let config = test_config();
         let store = RedisStateStore::new(&config).expect("pool creation should succeed");
         acteon_state::testing::run_store_conformance_tests(&store)
             .await
             .expect("conformance tests should pass");
+        acteon_state::testing::run_bounded_scan_conformance_tests(&store)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_page_bootstrap_does_not_hold_a_connection_while_rebuilding() {
+        let store = RedisStateStore::new(&RedisConfig {
+            pool_size: 1,
+            ..test_config()
+        })
+        .unwrap();
+        store
+            .set(
+                &StateKey::new("ns", "tenant", KeyKind::State, "one"),
+                "one",
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            assert_eq!(
+                store
+                    .scan_keys_page("ns", "tenant", KeyKind::State, None, None, 1)
+                    .await
+                    .unwrap()
+                    .entries
+                    .len(),
+                1
+            );
+            assert_eq!(
+                store
+                    .scan_keys_by_kind_page(KeyKind::State, None, 1)
+                    .await
+                    .unwrap()
+                    .entries
+                    .len(),
+                1
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn recreated_partial_index_cannot_inherit_an_old_completion_marker() {
+        let store = RedisStateStore::new(&test_config()).unwrap();
+        let kind = KeyKind::Custom("index-loss-generation".into());
+        for id in ["a", "b", "c"] {
+            store
+                .set(&StateKey::new("ns", "tenant", kind.clone(), id), id, None)
+                .await
+                .unwrap();
+        }
+        for scoped in [true, false] {
+            // Establish a complete index and its marker.
+            if scoped {
+                store
+                    .scan_keys_page("ns", "tenant", kind.clone(), None, None, 8)
+                    .await
+                    .unwrap();
+            } else {
+                store
+                    .scan_keys_by_kind_page(kind.clone(), None, 8)
+                    .await
+                    .unwrap();
+            }
+            let index = if scoped {
+                store.ordered_index_for_scope("ns", "tenant", &kind)
+            } else {
+                store.ordered_kind_index(&kind)
+            };
+            let mut conn = store.conn().await.unwrap();
+            let _: usize = conn.del(index).await.unwrap();
+            // A normal write recreates an index containing just this new row.
+            // The old completion marker still exists outside the deleted ZSET.
+            store
+                .set(&StateKey::new("ns", "tenant", kind.clone(), "z"), "z", None)
+                .await
+                .unwrap();
+            let first = if scoped {
+                store
+                    .scan_keys_page_bounded("ns", "tenant", kind.clone(), None, None, 8)
+                    .await
+                    .unwrap()
+            } else {
+                store
+                    .scan_keys_by_kind_page_bounded(kind.clone(), None, 8)
+                    .await
+                    .unwrap()
+            };
+            assert!(
+                first.index_migration,
+                "a partial recreation must trigger discovery"
+            );
+            let mut cursor = first.next_cursor;
+            let mut rows = Vec::new();
+            for _ in 0..10_000 {
+                let page = if scoped {
+                    store
+                        .scan_keys_page_bounded(
+                            "ns",
+                            "tenant",
+                            kind.clone(),
+                            None,
+                            cursor.as_deref(),
+                            64,
+                        )
+                        .await
+                        .unwrap()
+                } else {
+                    store
+                        .scan_keys_by_kind_page_bounded(kind.clone(), cursor.as_deref(), 64)
+                        .await
+                        .unwrap()
+                };
+                rows.extend(page.entries);
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert!(cursor.is_none());
+            rows.sort();
+            assert_eq!(
+                rows.iter()
+                    .map(|(_, value)| value.as_str())
+                    .collect::<Vec<_>>(),
+                ["a", "b", "c", "z"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_index_discovery_survives_loss_and_legacy_readers() {
+        let store = RedisStateStore::new(&test_config()).unwrap();
+        let kind = KeyKind::Custom("bounded-legacy".into());
+        let mut conn = store.conn().await.unwrap();
+        for number in 0..64 {
+            let key = StateKey::new("ns", "tenant", kind.clone(), format!("key-{number:03}"));
+            let _: () = conn.set(store.string_key(&key), key.id).await.unwrap();
+        }
+        let first = store
+            .scan_keys_page_bounded("ns", "tenant", kind.clone(), None, None, 1)
+            .await
+            .unwrap();
+        assert!(first.index_migration);
+        assert!(first.entries.is_empty());
+        let marker = store.ordered_index_marker("ns", "tenant", &kind);
+        assert!(!conn.exists::<_, bool>(&marker).await.unwrap());
+        // Lose the partial index and continue with the old build's cursor.
+        let _: usize = conn
+            .del(store.ordered_index_for_scope("ns", "tenant", &kind))
+            .await
+            .unwrap();
+        let next = store
+            .scan_keys_page_bounded(
+                "ns",
+                "tenant",
+                kind.clone(),
+                None,
+                first.next_cursor.as_deref(),
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(next.index_migration);
+        assert!(next.entries.is_empty());
+        assert!(!conn.exists::<_, bool>(&marker).await.unwrap());
+        // An ordinary reader must backfill, never accept the partial index.
+        let legacy = store
+            .scan_keys_page("ns", "tenant", kind.clone(), None, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(legacy.entries.len(), 64);
+        let mut cursor = next.next_cursor;
+        let mut observed = std::collections::BTreeSet::new();
+        loop {
+            let page = store
+                .scan_keys_page_bounded("ns", "tenant", kind.clone(), None, cursor.as_deref(), 7)
+                .await
+                .unwrap();
+            assert!(!page.index_migration);
+            assert!(page.examined <= 8);
+            for (key, _) in page.entries {
+                assert!(observed.insert(key));
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(observed.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn bounded_pages_prune_expired_hints_without_refilling() {
+        let store = RedisStateStore::new(&test_config()).unwrap();
+        let mut conn = store.conn().await.unwrap();
+        let mut keys = Vec::new();
+        for number in 0..64 {
+            let key = StateKey::new(
+                "ns",
+                "tenant",
+                KeyKind::State,
+                format!("expired-{number:03}"),
+            );
+            store.set(&key, "expired", None).await.unwrap();
+            keys.push(key);
+        }
+        store
+            .set(
+                &StateKey::new("ns", "tenant", KeyKind::State, "live"),
+                "live",
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .scan_keys_page("ns", "tenant", KeyKind::State, None, None, 1)
+            .await
+            .unwrap();
+        store
+            .scan_keys_by_kind_page(KeyKind::State, None, 1)
+            .await
+            .unwrap();
+        for key in &keys {
+            let _: bool = conn.pexpire(store.hash_key(key), 0).await.unwrap();
+        }
+        for scoped in [true, false] {
+            let page = if scoped {
+                store
+                    .scan_keys_page_bounded("ns", "tenant", KeyKind::State, None, None, 16)
+                    .await
+                    .unwrap()
+            } else {
+                store
+                    .scan_keys_by_kind_page_bounded(KeyKind::State, None, 16)
+                    .await
+                    .unwrap()
+            };
+            assert!(!page.index_migration);
+            assert!(page.entries.is_empty());
+            assert!(page.next_cursor.is_some());
+            assert!(page.examined <= 17);
+            assert_eq!(page.backend_requests, 2);
+        }
+        store.set(&keys[0], "renewed", None).await.unwrap();
+        let page = store
+            .scan_keys_page_bounded("ns", "tenant", KeyKind::State, None, None, 16)
+            .await
+            .unwrap();
+        assert!(page.entries.iter().any(|(_, value)| value == "renewed"));
     }
 
     #[tokio::test]
@@ -962,17 +1385,44 @@ mod integration_tests {
             .unwrap();
         let before: i64 = conn.pttl(store.string_key(&key)).await.unwrap();
         assert!(!store.compare_and_delete(&key, 2).await.unwrap());
+        assert!(
+            !store
+                .compare_and_delete_value(&key, 1, "different")
+                .await
+                .unwrap()
+        );
         let after: i64 = conn.pttl(store.string_key(&key)).await.unwrap();
         assert!(after > 0 && after <= before);
         assert_eq!(
             conn.get::<_, String>(store.string_key(&key)).await.unwrap(),
             "legacy"
         );
-        assert!(store.compare_and_delete(&key, 1).await.unwrap());
+        assert!(
+            store
+                .compare_and_delete_value(&key, 1, "legacy")
+                .await
+                .unwrap()
+        );
         assert!(store.get(&key).await.unwrap().is_none());
 
         store.set(&key, "current", None).await.unwrap();
         let _: () = conn.set(store.string_key(&key), "shadow").await.unwrap();
+        assert!(
+            !store
+                .compare_and_delete_value(&key, 1, "shadow")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            conn.hget::<_, _, String>(store.hash_key(&key), "v")
+                .await
+                .unwrap(),
+            "current"
+        );
+        assert_eq!(
+            conn.get::<_, String>(store.string_key(&key)).await.unwrap(),
+            "shadow"
+        );
         assert!(store.compare_and_delete(&key, 1).await.unwrap());
         assert!(!conn.exists::<_, bool>(store.hash_key(&key)).await.unwrap());
         assert!(

@@ -1747,6 +1747,33 @@ async fn enabled_driver_executes_once_and_requester_observes_real_result() {
     webhook_task.abort();
 }
 
+#[tokio::test]
+async fn driver_reaches_new_work_across_multiple_retained_acceptance_pages() {
+    let (url, calls, webhook_task) = webhook().await;
+    let mut server = Server::configured(
+        &url,
+        Some("notifier-secret"),
+        "incident",
+        true,
+        "human",
+        &json!({"backend":"memory"}),
+    );
+    let client = reqwest::Client::new();
+    server.ready(&client).await;
+    // The driver has a four-candidate page budget and two execution slots.
+    // Retained completed acceptances must not stop later cursor traversal.
+    for i in 0..13 {
+        let (task, _) = send_task(&server, &client, &format!("paged-driver-job-{i}")).await;
+        await_completed(&server, &client, task["id"].as_str().unwrap()).await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 13);
+    let (replayed, _) = send_task(&server, &client, "paged-driver-job-0").await;
+    let observed = await_completed(&server, &client, replayed["id"].as_str().unwrap()).await;
+    assert_eq!(observed["status"]["state"], "completed");
+    assert_eq!(calls.load(Ordering::SeqCst), 13);
+    webhook_task.abort();
+}
+
 #[cfg(feature = "redis")]
 fn redis_state() -> (Value, acteon_state_redis::RedisConfig) {
     let config = acteon_state_redis::RedisConfig {
@@ -3324,6 +3351,90 @@ async fn redis_restart_recovers_queued_work_without_requester_resubmission_and_k
         .await
         .unwrap();
     assert_eq!(response.status(), 403);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    webhook_task.abort();
+}
+
+#[tokio::test]
+#[cfg(feature = "redis")]
+#[ignore = "requires ACTEON_GOVERNANCE_REDIS_URL; lost hint index with canonical audit recovery"]
+async fn redis_agent_audit_recovers_acceptance_after_hint_index_loss() {
+    use acteon_gateway::agent_runtime::ACCEPTANCE_KIND;
+    let (url, calls, webhook_task) = webhook().await;
+    let (backend, settings) = redis_state();
+    let store = acteon_state_redis::RedisStateStore::new(&settings).unwrap();
+    let mut server = Server::configured(
+        &url,
+        Some("notifier-secret"),
+        "incident",
+        false,
+        "human",
+        &backend,
+    );
+    let client = reqwest::Client::new();
+    server.ready(&client).await;
+    let (task, _) = send_task(&server, &client, "lost-acceptance-index").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let kind = KeyKind::Custom(ACCEPTANCE_KIND.into());
+    assert_eq!(
+        store
+            .scan_hint_keys_page("prod", "acme", kind.clone(), None, 1)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    let mut connection = redis::Client::open(settings.url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    // Deliberately remove only this test prefix's derived ordered index.
+    let deleted: usize = redis::cmd("DEL")
+        .arg(format!(
+            "{}:__state_ordered__:prod:acme:{ACCEPTANCE_KIND}",
+            settings.prefix
+        ))
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert!(
+        store
+            .scan_hint_keys_page("prod", "acme", kind.clone(), None, 1)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let path = server.directory.join("acteon.toml");
+    let mut config: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let driver = config["execution_authority"]["agent_driver"]
+        .as_table_mut()
+        .unwrap();
+    driver.insert("scan_audit_interval_ms".into(), toml::Value::Integer(100));
+    driver.insert("scan_batch_size".into(), toml::Value::Integer(256));
+    driver.insert("scan_max_pages".into(), toml::Value::Integer(64));
+    fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    server.restart(true);
+    server.ready(&client).await;
+    let completed = await_completed(&server, &client, task["id"].as_str().unwrap()).await;
+    assert_eq!(completed["id"], task["id"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store
+            .scan_hint_keys_page("prod", "acme", kind, None, 1)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    server.restart(true);
+    server.ready(&client).await;
+    let recovered = await_completed(&server, &client, task["id"].as_str().unwrap()).await;
+    assert_eq!(recovered["artifacts"], completed["artifacts"]);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     webhook_task.abort();
 }

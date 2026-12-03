@@ -1,302 +1,373 @@
 use std::collections::HashMap;
 
-use chrono::Utc;
-use tracing::{error, info, warn};
-
-use acteon_state::{KeyKind, StateKey};
+use acteon_core::RetentionPolicy;
+use acteon_crypto::PayloadEncryptor;
+use acteon_state::{
+    KeyKind, StateError, StateKey, StateStore,
+    scan::{ScanBudget, ScanProgress},
+};
+use acteon_time::Clock;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
 
 use super::super::BackgroundProcessor;
+use crate::GatewayMetrics;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Policy pages are staged until a complete validated traversal is available.
+/// Record cursors are independent: neither population must fit in one turn.
+#[derive(Default)]
+pub(crate) struct RetentionProgress {
+    policies: ScanProgress,
+    staged: HashMap<String, RetentionPolicy>,
+    staged_sources: HashMap<String, StateKey>,
+    sources: HashMap<String, StateKey>,
+    invalid: bool,
+    chains: ScanProgress,
+    events: ScanProgress,
+}
 
 impl BackgroundProcessor {
-    /// Run the data retention reaper.
-    ///
-    /// Loads retention policies from the state store, then scans for completed
-    /// chains and resolved events older than the configured TTLs and deletes them.
-    /// This implementation is optimized to scan each kind only once.
-    pub(crate) async fn run_retention_reaper(
-        &mut self,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Reload retention policies from the state store (hot-reload across instances).
-        let entries = self
-            .state
-            .scan_keys_by_kind(KeyKind::Retention)
-            .await
-            .unwrap_or_default();
-
-        let mut policies: HashMap<String, acteon_core::RetentionPolicy> = HashMap::new();
-        for (key, value) in entries {
-            // Skip index keys (format: idx:namespace:tenant).
-            if key.contains(":retention:idx:") {
-                continue;
-            }
-            if let Ok(policy) = serde_json::from_str::<acteon_core::RetentionPolicy>(&value)
-                && policy.enabled
-            {
-                let key = format!("{}:{}", policy.namespace, policy.tenant);
-                policies.insert(key, policy);
-            }
-        }
-        self.retention_policies = policies;
-
-        if self.retention_policies.is_empty() {
+    pub(crate) async fn run_retention_reaper(&mut self) -> Result<(), Error> {
+        self.refresh_retention_policies().await?;
+        if self.retention_policies.is_empty() || self.shutdown.is_cancelled() {
             return Ok(());
         }
-
-        let mut total_deleted = 0u64;
-        let mut total_skipped = 0u64;
-        let mut total_errors = 0u64;
-
-        // Check if any policy requires chain or event reaping (including
-        // compliance-hold policies so the skip metric is tracked).
-        let any_chain_reap = self
+        let context = RetentionContext {
+            state: self.state.as_ref(),
+            clock: self.clock.as_ref(),
+            encryptor: self.payload_encryptor.as_deref(),
+            metrics: self.metrics.as_ref(),
+            sources: &self.retention_progress.sources,
+            shutdown: &self.shutdown,
+        };
+        // Attempt the independent event population even if the chain page read
+        // fails. Every admitted row reloads its current policy and value.
+        let chains = if self
             .retention_policies
             .values()
-            .any(|p| p.state_ttl_seconds.is_some() || p.compliance_hold);
-        let any_event_reap = self
+            .any(|policy| policy.state_ttl_seconds.is_some() || policy.compliance_hold)
+        {
+            context
+                .reap(
+                    KeyKind::Chain,
+                    &mut self.retention_progress.chains,
+                    self.config.recovery_budget,
+                )
+                .await
+        } else {
+            Ok(())
+        };
+        let events = if self
             .retention_policies
             .values()
-            .any(|p| p.event_ttl_seconds.is_some() || p.compliance_hold);
+            .any(|policy| policy.event_ttl_seconds.is_some() || policy.compliance_hold)
+        {
+            context
+                .reap(
+                    KeyKind::EventState,
+                    &mut self.retention_progress.events,
+                    self.config.recovery_budget,
+                )
+                .await
+        } else {
+            Ok(())
+        };
+        chains?;
+        events
+    }
 
-        if any_chain_reap {
-            match self.reap_chains_optimized().await {
-                Ok((deleted, errors, skipped)) => {
-                    total_deleted += deleted;
-                    total_errors += errors;
-                    total_skipped += skipped;
+    async fn refresh_retention_policies(&mut self) -> Result<(), Error> {
+        let started = tokio::time::Instant::now();
+        let state = &self.state;
+        let progress = &mut self.retention_progress;
+        let mut tick = progress.policies.tick(self.config.recovery_budget)?;
+        loop {
+            let row = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => break,
+                result = tick.next(|after, limit| async move {
+                    state.scan_keys_by_kind_page_bounded(KeyKind::Retention, after.as_deref(), limit).await
+                }) => result?,
+            };
+            let Some((canonical, raw)) = row else {
+                break;
+            };
+            let Some(key) = canonical_key(&canonical, KeyKind::Retention) else {
+                progress.invalid = true;
+                continue;
+            };
+            if key.id.starts_with("idx:") {
+                continue;
+            }
+            let Ok(policy) = serde_json::from_str::<RetentionPolicy>(&raw) else {
+                progress.invalid = true;
+                warn!(
+                    key = canonical,
+                    "invalid retention policy; snapshot will not publish"
+                );
+                continue;
+            };
+            if !policy.enabled {
+                continue;
+            }
+            let scope = format!("{}:{}", policy.namespace, policy.tenant);
+            if progress
+                .staged_sources
+                .get(&scope)
+                .is_some_and(|source| source != &key)
+            {
+                progress.invalid = true;
+                warn!(%scope, "conflicting retention policies; snapshot will not publish");
+            }
+            progress.staged_sources.insert(scope.clone(), key);
+            progress.staged.insert(scope, policy);
+        }
+        let counts = tick.stats();
+        debug!(worker = "retention_policies", records = counts.records, examined = counts.examined,
+            pages = counts.pages, backend_requests = counts.backend_requests,
+            migration_pages = counts.migration_pages, complete = counts.traversal_complete,
+            exhausted = ?counts.exhausted, cancelled = self.shutdown.is_cancelled(),
+            elapsed_ms = started.elapsed().as_millis(), "retention policy scan turn");
+        if counts.traversal_complete {
+            if std::mem::take(&mut progress.invalid) {
+                progress.staged.clear();
+                progress.staged_sources.clear();
+                self.metrics.increment_retention_errors();
+                return Err(
+                    StateError::Serialization("invalid retention policy snapshot".into()).into(),
+                );
+            }
+            self.retention_policies = std::mem::take(&mut progress.staged);
+            progress.sources = std::mem::take(&mut progress.staged_sources);
+        }
+        Ok(())
+    }
+}
+
+struct RetentionContext<'a> {
+    state: &'a dyn StateStore,
+    clock: &'a dyn Clock,
+    encryptor: Option<&'a PayloadEncryptor>,
+    metrics: &'a GatewayMetrics,
+    sources: &'a HashMap<String, StateKey>,
+    shutdown: &'a CancellationToken,
+}
+
+enum Disposition {
+    Deleted,
+    Held,
+    Kept,
+}
+
+impl RetentionContext<'_> {
+    async fn reap(
+        &self,
+        kind: KeyKind,
+        progress: &mut ScanProgress,
+        budget: ScanBudget,
+    ) -> Result<(), Error> {
+        let started = tokio::time::Instant::now();
+        let mut tick = progress.tick(budget)?;
+        let mut deleted = 0;
+        let mut skipped = 0;
+        let mut errors = 0;
+        loop {
+            let row = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => break,
+                result = tick.next(|after, limit| {
+                    let kind = kind.clone();
+                    async move { self.state.scan_keys_by_kind_page_bounded(kind, after.as_deref(), limit).await }
+                }) => result?,
+            };
+            let Some((canonical, _)) = row else {
+                break;
+            };
+            match self.reap_record(&canonical, kind.clone()).await {
+                Ok(Disposition::Deleted) => {
+                    deleted += 1;
+                    self.metrics.increment_retention_deleted_state();
                 }
-                Err(e) => {
-                    error!(error = %e, "retention reaper: failed to scan chains");
-                    total_errors += 1;
+                Ok(Disposition::Held) => {
+                    skipped += 1;
+                    self.metrics.increment_retention_skipped_compliance();
+                }
+                Ok(Disposition::Kept) => {}
+                Err(error) => {
+                    errors += 1;
                     self.metrics.increment_retention_errors();
+                    warn!(%canonical, %error, "retention record failed; other records continue");
                 }
             }
         }
-
-        if any_event_reap {
-            match self.reap_events_optimized().await {
-                Ok((deleted, errors, skipped)) => {
-                    total_deleted += deleted;
-                    total_errors += errors;
-                    total_skipped += skipped;
-                }
-                Err(e) => {
-                    error!(error = %e, "retention reaper: failed to scan events");
-                    total_errors += 1;
-                    self.metrics.increment_retention_errors();
-                }
-            }
-        }
-
-        if total_deleted > 0 || total_errors > 0 || total_skipped > 0 {
-            info!(
-                deleted = total_deleted,
-                skipped_compliance = total_skipped,
-                errors = total_errors,
-                "retention reaper cycle complete"
-            );
-        }
-
+        let counts = tick.stats();
+        debug!(worker = "retention_records", %kind, records = counts.records, examined = counts.examined,
+            pages = counts.pages, backend_requests = counts.backend_requests,
+            migration_pages = counts.migration_pages, complete = counts.traversal_complete,
+            exhausted = ?counts.exhausted, cancelled = self.shutdown.is_cancelled(),
+            deleted, skipped, errors, elapsed_ms = started.elapsed().as_millis(), "retention scan turn");
         Ok(())
     }
 
-    /// Optimized chain reaping: scan once and process all policies.
-    async fn reap_chains_optimized(
-        &self,
-    ) -> Result<(u64, u64, u64), Box<dyn std::error::Error + Send + Sync>> {
-        let now = self.clock.now();
-        let entries = self.state.scan_keys_by_kind(KeyKind::Chain).await?;
-        let mut deleted = 0u64;
-        let mut errors = 0u64;
-        let mut skipped = 0u64;
-
-        for (key, _) in entries {
-            // Key format: {namespace}:{tenant}:chain:{id}
-            let parts: Vec<&str> = key.splitn(4, ':').collect();
-            if parts.len() < 4 {
-                continue;
-            }
-
-            let namespace = parts[0];
-            let tenant = parts[1];
-            let policy_key = format!("{namespace}:{tenant}");
-
-            let Some(policy) = self.retention_policies.get(&policy_key) else {
-                continue;
-            };
-
-            if policy.compliance_hold {
-                skipped += 1;
-                self.metrics.increment_retention_skipped_compliance();
-                continue;
-            }
-
-            if policy.state_ttl_seconds.is_none() {
-                continue;
-            }
-
-            let ttl_seconds = policy.state_ttl_seconds.unwrap();
-            #[allow(clippy::cast_possible_wrap)]
-            let cutoff = now - chrono::Duration::seconds(ttl_seconds as i64);
-
-            // Re-read the authoritative row: the scan may predate a reset or
-            // another update. The conditional delete below also fences changes
-            // made while this retention decision is in flight.
-            let state_key = StateKey::new(namespace, tenant, KeyKind::Chain, parts[3]);
-            let Some((raw_value, version)) = self.state.get_versioned(&state_key).await? else {
-                continue;
-            };
-
-            let Ok(value) = self.decrypt_state_value(&raw_value) else {
-                continue;
-            };
-
-            let Ok(chain_data) = serde_json::from_str::<serde_json::Value>(&value) else {
-                continue;
-            };
-
-            // An admitted chain must outlive receipt recovery. Expiring it
-            // independently could recreate completed operational effects.
-            if chain_data
+    async fn reap_record(&self, canonical: &str, kind: KeyKind) -> Result<Disposition, Error> {
+        let Some(key) = canonical_key(canonical, kind.clone()) else {
+            return Ok(Disposition::Kept);
+        };
+        let scope = format!("{}:{}", key.namespace, key.tenant);
+        let Some(source) = self.sources.get(&scope) else {
+            return Ok(Disposition::Kept);
+        };
+        let Some((raw_policy, policy_version)) = self.state.get_versioned(source).await? else {
+            return Ok(Disposition::Kept);
+        };
+        let policy: RetentionPolicy = serde_json::from_str(&raw_policy)?;
+        // A cached snapshot discovers scopes. Reload the policy before deciding
+        // whether a row can be deleted, including while a new snapshot is staged.
+        if !policy.enabled
+            || policy.namespace != key.namespace.as_str()
+            || policy.tenant != key.tenant.as_str()
+        {
+            return Ok(Disposition::Kept);
+        }
+        if policy.compliance_hold {
+            return Ok(Disposition::Held);
+        }
+        let ttl = if kind == KeyKind::Chain {
+            policy.state_ttl_seconds
+        } else {
+            policy.event_ttl_seconds
+        };
+        let Some(cutoff) = ttl
+            .and_then(|seconds| i64::try_from(seconds).ok())
+            .and_then(chrono::Duration::try_seconds)
+            .and_then(|duration| self.clock.now().checked_sub_signed(duration))
+        else {
+            return Ok(Disposition::Kept);
+        };
+        let Some((raw, version)) = self.state.get_versioned(&key).await? else {
+            return Ok(Disposition::Kept);
+        };
+        let value = match self.encryptor {
+            Some(encryptor) => encryptor.decrypt_str(&raw)?,
+            None => raw.clone(),
+        };
+        let record: serde_json::Value = serde_json::from_str(&value)?;
+        let timestamp = if kind == KeyKind::Chain {
+            // Receipt-owned executions must outlive operational recovery.
+            if record
                 .get("dispatch_receipt_id")
                 .and_then(serde_json::Value::as_str)
                 .is_some()
+                || !matches!(
+                    record.get("status").and_then(serde_json::Value::as_str),
+                    Some("completed" | "failed" | "cancelled" | "timed_out")
+                )
             {
-                continue;
+                return Ok(Disposition::Kept);
             }
-
-            // Only delete terminal chains.
-            let status = chain_data
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            if !matches!(status, "completed" | "failed" | "cancelled" | "timed_out") {
-                continue;
-            }
-
-            // Check age via started_at or updated_at.
-            let timestamp_str = chain_data
+            record
                 .get("started_at")
-                .or_else(|| chain_data.get("updated_at"))
-                .and_then(|v| v.as_str());
-            let Some(ts_str) = timestamp_str else {
-                continue;
-            };
-            let Ok(ts) = chrono::DateTime::parse_from_rfc3339(ts_str) else {
-                continue;
-            };
-
-            if ts.with_timezone(&Utc) < cutoff {
-                match self.state.compare_and_delete(&state_key, version).await {
-                    Ok(true) => {
-                        deleted += 1;
-                        self.metrics.increment_retention_deleted_state();
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        warn!(
-                            namespace = %namespace,
-                            tenant = %tenant,
-                            key = %key,
-                            error = %e,
-                            "retention reaper: error deleting chain"
-                        );
-                        errors += 1;
-                        self.metrics.increment_retention_errors();
-                    }
-                }
+                .or_else(|| record.get("updated_at"))
+        } else {
+            if record.get("state").and_then(serde_json::Value::as_str) != Some("resolved") {
+                return Ok(Disposition::Kept);
             }
+            record.get("updated_at")
+        };
+        let Some(timestamp) = timestamp
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        else {
+            return Ok(Disposition::Kept);
+        };
+        if timestamp >= cutoff {
+            return Ok(Disposition::Kept);
         }
-
-        Ok((deleted, errors, skipped))
+        let deleted = if kind == KeyKind::Chain {
+            self.delete_chain(
+                acteon_state::ObservedValue {
+                    key: &key,
+                    version,
+                    value: &raw,
+                },
+                acteon_state::ObservedValue {
+                    key: source,
+                    version: policy_version,
+                    value: &raw_policy,
+                },
+                &record,
+                timestamp.with_timezone(&chrono::Utc),
+            )
+            .await?
+        } else {
+            self.state
+                .compare_and_delete_value(&key, version, &raw)
+                .await?
+        };
+        if deleted {
+            return Ok(Disposition::Deleted);
+        }
+        Ok(Disposition::Kept)
     }
-
-    /// Optimized event reaping: scan once and process all policies.
-    async fn reap_events_optimized(
+    async fn delete_chain(
         &self,
-    ) -> Result<(u64, u64, u64), Box<dyn std::error::Error + Send + Sync>> {
-        let now = self.clock.now();
-        let entries = self.state.scan_keys_by_kind(KeyKind::EventState).await?;
-        let mut deleted = 0u64;
-        let mut errors = 0u64;
-        let mut skipped = 0u64;
-
-        for (key, raw_value) in entries {
-            // Key format: {namespace}:{tenant}:event_state:{id}
-            let parts: Vec<&str> = key.splitn(4, ':').collect();
-            if parts.len() < 4 {
-                continue;
-            }
-
-            let namespace = parts[0];
-            let tenant = parts[1];
-            let policy_key = format!("{namespace}:{tenant}");
-
-            let Some(policy) = self.retention_policies.get(&policy_key) else {
-                continue;
-            };
-
-            if policy.compliance_hold {
-                skipped += 1;
-                self.metrics.increment_retention_skipped_compliance();
-                continue;
-            }
-
-            if policy.event_ttl_seconds.is_none() {
-                continue;
-            }
-
-            let ttl_seconds = policy.event_ttl_seconds.unwrap();
-            #[allow(clippy::cast_possible_wrap)]
-            let cutoff = now - chrono::Duration::seconds(ttl_seconds as i64);
-
-            let Ok(value) = self.decrypt_state_value(&raw_value) else {
-                continue;
-            };
-
-            let Ok(event_data) = serde_json::from_str::<serde_json::Value>(&value) else {
-                continue;
-            };
-
-            // Only delete resolved events.
-            let state = event_data
-                .get("state")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            if state != "resolved" {
-                continue;
-            }
-
-            // Check age via updated_at.
-            let timestamp_str = event_data.get("updated_at").and_then(|v| v.as_str());
-            let Some(ts_str) = timestamp_str else {
-                continue;
-            };
-            let Ok(ts) = chrono::DateTime::parse_from_rfc3339(ts_str) else {
-                continue;
-            };
-
-            if ts.with_timezone(&Utc) < cutoff {
-                let state_key = StateKey::new(namespace, tenant, KeyKind::EventState, parts[3]);
-                match self.state.delete(&state_key).await {
-                    Ok(_) => {
-                        deleted += 1;
-                        self.metrics.increment_retention_deleted_state();
-                    }
-                    Err(e) => {
-                        warn!(
-                            namespace = %namespace,
-                            tenant = %tenant,
-                            key = %key,
-                            error = %e,
-                            "retention reaper: error deleting event state"
-                        );
-                        errors += 1;
-                        self.metrics.increment_retention_errors();
-                    }
-                }
-            }
+        target: acteon_state::ObservedValue<'_>,
+        guard: acteon_state::ObservedValue<'_>,
+        record: &serde_json::Value,
+        timestamp: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, Error> {
+        let native: Option<acteon_core::execution_history::HistoryRetention> = record
+            .get("history_retention")
+            .filter(|value| !value.is_null())
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()?;
+        let prepared = crate::execution::retention::prepare_policy_deletion(
+            self.state,
+            target.key,
+            guard.key.clone(),
+            timestamp,
+            native.as_ref(),
+            self.clock.now(),
+        )
+        .await?;
+        let receipt_value = serde_json::to_string(&prepared.intent)?;
+        let applied = self
+            .state
+            .delete_with_receipt(acteon_state::DeleteWithReceipt {
+                target,
+                guard,
+                fence: Some(acteon_state::ObservedValue {
+                    key: &prepared.counter_key,
+                    version: prepared.counter_version,
+                    value: &prepared.counter_value,
+                }),
+                receipt_key: &prepared.receipt_key,
+                receipt_value: &receipt_value,
+            })
+            .await?;
+        if applied
+            && let Err(error) = self
+                .state
+                .index_timeout(
+                    &prepared.receipt_key,
+                    prepared.intent.expires_at.timestamp_millis(),
+                )
+                .await
+        {
+            warn!(%error, intent_id = %prepared.intent.intent_id, "policy history cleanup hint requires repair");
         }
-
-        Ok((deleted, errors, skipped))
+        Ok(applied)
     }
+}
+
+fn canonical_key(canonical: &str, kind: KeyKind) -> Option<StateKey> {
+    let mut parts = canonical.splitn(4, ':');
+    let namespace = parts.next()?;
+    let tenant = parts.next()?;
+    if parts.next()? != kind.as_str() {
+        return None;
+    }
+    Some(StateKey::new(namespace, tenant, kind, parts.next()?))
 }

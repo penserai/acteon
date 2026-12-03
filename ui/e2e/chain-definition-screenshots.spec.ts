@@ -1,7 +1,7 @@
 /**
  * Playwright script to capture Chain Definitions admin UI screenshots with realistic mock data.
  *
- * Usage: npx playwright test chain-definition-screenshots --project chromium
+ * Usage: npm run test:visual -- chain-definition-screenshots --project chromium
  */
 import { test } from '@playwright/test'
 import path from 'node:path'

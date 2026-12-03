@@ -9,6 +9,7 @@
  */
 
 import { describe, it, expect, assert } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   createBusTopicBody,
   publishBusMessageBody,
@@ -680,4 +681,15 @@ describe("consumeBusSubscription reconnect", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+});
+
+it("approval fixture preserves blocking, legacy defaults, and publication uncertainty", () => {
+  const fixture = JSON.parse(readFileSync(new URL("../../contract-fixtures/bus-approvals.json", import.meta.url), "utf8"));
+  expect(parseBusApprovalView(fixture.legacy).deliveryError).toBeNull();
+  expect(parseBusApprovalView(fixture.blocked).deliveryError).toBe(fixture.blocked.delivery_error);
+  const uncertain = parseBusApprovalDecisionResponse(fixture.uncertain);
+  expect(uncertain.approval.status).toBe("approving");
+  expect(uncertain.approval.decidedBy).toBe("original-operator");
+  expect(uncertain.approval.producedOffset).toBeNull();
+  expect(uncertain.receipt?.offset).toBe(42);
 });

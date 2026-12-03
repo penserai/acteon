@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { createDataTableColumnHelper } from '../components/ui/tableFeatures'
 import { RefreshCw } from 'lucide-react'
 import { useRules, useReloadRules, useToggleRule } from '../api/hooks/useRules'
+import { useConfig } from '../api/hooks/useConfig'
 import { PageHeader } from '../components/layout/PageHeader'
 import { DataTable } from '../components/ui/DataTable'
 import { Badge } from '../components/ui/Badge'
@@ -19,6 +20,7 @@ const col = createDataTableColumnHelper<RuleSummary>()
 export function Rules() {
   const { data: rules, isLoading } = useRules()
   const reload = useReloadRules()
+  const config = useConfig()
   const toggleRule = useToggleRule()
   const { toast } = useToast()
   const [search, setSearch] = useState('')
@@ -26,7 +28,12 @@ export function Rules() {
   const [selected, setSelected] = useState<RuleSummary | null>(null)
 
   const handleReload = () => {
-    reload.mutate(undefined, {
+    const directory = config.data?.rules.directory
+    if (!directory) {
+      toast('error', 'No rule directory configured', 'Set the rules directory in the server configuration before reloading.')
+      return
+    }
+    reload.mutate(directory, {
       onSuccess: () => toast('success', 'Rules reloaded'),
       onError: (e) => toast('error', 'Failed to reload rules', (e as Error).message),
     })
@@ -70,6 +77,7 @@ export function Rules() {
             variant="secondary"
             size="sm"
             loading={reload.isPending}
+            disabled={config.isLoading}
             icon={<RefreshCw className="h-3.5 w-3.5" />}
             onClick={handleReload}
           >

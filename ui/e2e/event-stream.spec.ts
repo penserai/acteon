@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 test.describe('Event Stream', () => {
   test.beforeEach(async ({ page }) => {
@@ -31,9 +31,6 @@ test.describe('Event Stream', () => {
   })
 
   test('pause button toggles to resume', async ({ page }) => {
-    // BUG: On mobile viewports the Pause button is obscured by header/sidebar overlap
-    const viewport = page.viewportSize()
-    test.skip(!!viewport && viewport.width < 768, 'Pause button obscured on narrow viewports (mobile layout bug)')
 
     const pauseBtn = page.getByRole('button', { name: /Pause/i })
     await pauseBtn.click()
@@ -56,8 +53,6 @@ test.describe('Event Stream', () => {
   test('empty stream shows waiting message', async ({ page }) => {
     // On a fresh server, no events may be present
     const waitingMsg = page.getByText('Waiting for events...')
-    if (await waitingMsg.isVisible()) {
-      await expect(waitingMsg).toBeVisible()
-    }
+    await expect(waitingMsg).toBeVisible()
   })
 })

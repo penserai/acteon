@@ -25,6 +25,67 @@ use serde_json::json;
 const NAMESPACE: &str = "ns";
 const TENANT: &str = "tenant";
 
+#[tokio::test]
+async fn bounded_task_audit_recovery_advances_after_an_outage_and_replays_stable_receipts() {
+    use acteon_gateway::task_engine::{TaskEngine, TaskScope};
+    use acteon_gateway::{
+        BackgroundConfig, BackgroundJob, BackgroundProcessorBuilder, GatewayMetrics, GroupManager,
+    };
+    use std::time::Duration;
+
+    let state = Arc::new(MemoryStateStore::new());
+    let engine = TaskEngine::new(state.clone());
+    let scope = TaskScope::new(NAMESPACE, TENANT);
+    for index in 0..9 {
+        let id = format!("task-{index:03}");
+        engine
+            .create_task(acteon_core::Task::new(&id, NAMESPACE, TENANT))
+            .await
+            .unwrap();
+        engine
+            .transition_task(&scope, &id, acteon_core::TaskState::Working, None)
+            .await
+            .unwrap();
+        engine
+            .transition_task(&scope, &id, acteon_core::TaskState::Canceled, None)
+            .await
+            .unwrap();
+    }
+    let audit = Arc::new(ToggleAuditStore::new());
+    let (mut worker, _shutdown) = BackgroundProcessorBuilder::new()
+        .state(state)
+        .group_manager(Arc::new(GroupManager::new()))
+        .metrics(Arc::new(GatewayMetrics::default()))
+        .audit(audit.clone())
+        .config(BackgroundConfig {
+            recovery_budget: acteon_state::scan::ScanBudget {
+                max_records: 3,
+                max_pages: 1,
+                page_size: 3,
+                max_duration: Duration::from_secs(1),
+            },
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    audit.unavailable.store(true, Ordering::SeqCst);
+    assert!(worker.tick(BackgroundJob::Cleanup).await.is_err());
+    assert!(audit.records.lock().unwrap().is_empty());
+    audit.unavailable.store(false, Ordering::SeqCst);
+    for expected in [3, 6, 9, 9] {
+        worker.tick(BackgroundJob::Cleanup).await.unwrap();
+        assert_eq!(audit.records.lock().unwrap().len(), expected);
+    }
+    assert!(
+        audit
+            .records
+            .lock()
+            .unwrap()
+            .values()
+            .all(|record| record.outcome_details["operation"] == "terminal_recovery")
+    );
+}
+
 /// A store that can reject writes while preserving the durable records it has
 /// already accepted. It models an audit backend returning after the terminal
 /// chain state has committed.

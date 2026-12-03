@@ -58,7 +58,7 @@ const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8"
 )]
 #[allow(clippy::unused_async)]
 pub async fn prometheus_metrics(State(state): State<AppState>) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let snap = gw.metrics().snapshot();
 
     let mut buf = render_snapshot(&snap);

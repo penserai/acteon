@@ -21,6 +21,21 @@ use serde::{Deserialize, Serialize};
 /// at the append site) so the terminal outcome is always recorded.
 pub const MAX_HISTORY_EVENTS: usize = 5000;
 
+/// Durable handoff from a terminal execution to history retention.
+/// A prepared execution has no native TTL until its cleanup intent is durable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryRetention {
+    /// Identity of the independent cleanup intent.
+    pub intent_id: String,
+    /// Absolute deadline, preserved through retries and lost acknowledgements.
+    pub expires_at: DateTime<Utc>,
+    /// Sequence boundary committed with the owner before intent publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_water: Option<u64>,
+    /// Set atomically with the canonical record's native TTL.
+    pub applied: bool,
+}
+
 /// A single entry in an execution's history log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionEvent {

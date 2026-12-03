@@ -1,7 +1,7 @@
 use tracing::{debug, info, warn};
 
 use acteon_core::{StreamEvent, StreamEventType};
-use acteon_state::{KeyKind, StateKey};
+use acteon_state::{DueIndex, KeyKind, StateKey};
 
 use super::super::{BackgroundProcessor, TimeoutEvent};
 
@@ -12,13 +12,36 @@ impl BackgroundProcessor {
     /// where M is the number of expired entries, instead of scanning all timeout keys.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn process_timeouts(
-        &self,
+        &mut self,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let now = self.clock.now();
-        let now_ms = now.timestamp_millis();
-
-        // Get only the expired timeout keys using the efficient index query.
-        let expired_keys = self.state.get_expired_timeouts(now_ms).await?;
+        let horizon = *self
+            .timeout_due_horizon
+            .get_or_insert_with(|| now.timestamp_millis());
+        let state = &self.state;
+        let mut tick = self.timeout_due_scan.tick(self.config.recovery_budget)?;
+        let mut expired_keys = Vec::new();
+        loop {
+            let row = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => break,
+                result = tick.next(|after, limit| async move {
+                    state.scan_due_page_bounded(DueIndex::Timeout, horizon, after.as_deref(), limit).await
+                }) => result?,
+            };
+            let Some((key, _)) = row else { break };
+            if key.contains(":event_timeout:") {
+                expired_keys.push(key);
+            }
+        }
+        let counts = tick.stats();
+        if counts.traversal_complete {
+            self.timeout_due_horizon = None;
+        }
+        debug!(worker = "event_timeout_due", horizon, records = counts.records,
+            examined = counts.examined, pages = counts.pages,
+            backend_requests = counts.backend_requests, complete = counts.traversal_complete,
+            exhausted = ?counts.exhausted, "timeout due-index turn");
 
         if expired_keys.is_empty() {
             return Ok(());
@@ -29,6 +52,11 @@ impl BackgroundProcessor {
         for canonical_key in expired_keys {
             // Parse namespace and tenant from the key (format: namespace:tenant:kind:id)
             let key_parts: Vec<&str> = canonical_key.splitn(4, ':').collect();
+            if key_parts.get(2).copied() != Some(KeyKind::EventTimeout.as_str()) {
+                // The shared due index also contains scheduled work and history
+                // retention intents. Those hints cannot authorize event timeouts.
+                continue;
+            }
             let (namespace, tenant, fingerprint) = if key_parts.len() >= 4 {
                 (
                     key_parts[0].to_string(),

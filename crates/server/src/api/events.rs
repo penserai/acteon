@@ -144,7 +144,7 @@ pub async fn list_events(
         ));
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     // Scan for all EventState keys in the namespace/tenant
@@ -262,7 +262,7 @@ pub async fn get_event(
         ));
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     let state_key = StateKey::new(
@@ -357,7 +357,7 @@ pub async fn transition_event(
         ));
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     let state_key = StateKey::new(

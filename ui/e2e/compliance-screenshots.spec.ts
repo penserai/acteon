@@ -1,7 +1,7 @@
 /**
  * Playwright script to capture Compliance Status screenshots with realistic mock data.
  *
- * Usage: npx playwright test compliance-screenshots --project chromium
+ * Usage: npm run test:visual -- compliance-screenshots --project chromium
  */
 import { test } from '@playwright/test'
 import path from 'node:path'

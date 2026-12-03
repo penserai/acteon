@@ -1823,6 +1823,9 @@ pub struct BusApprovalView {
     pub produced_offset: Option<i64>,
     #[serde(default)]
     pub produced_at: Option<String>,
+    /// Validation refusal requiring repair and an explicit approve retry.
+    #[serde(default)]
+    pub delivery_error: Option<String>,
     #[serde(default)]
     pub envelope: serde_json::Value,
 }
@@ -2417,6 +2420,30 @@ fn backoff_for(attempt: u32, cfg: &ReconnectConfig) -> u64 {
 #[cfg(test)]
 mod consumer_tests {
     use super::*;
+
+    #[test]
+    fn approval_delivery_contract_preserves_blocking_and_uncertainty() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../clients/contract-fixtures/bus-approvals.json"
+        ))
+        .unwrap();
+        let legacy: BusApprovalView = serde_json::from_value(fixture["legacy"].clone()).unwrap();
+        assert!(legacy.delivery_error.is_none());
+        let blocked: BusApprovalView = serde_json::from_value(fixture["blocked"].clone()).unwrap();
+        assert_eq!(
+            blocked.delivery_error.as_deref(),
+            fixture["blocked"]["delivery_error"].as_str()
+        );
+        let uncertain: BusApprovalDecisionResponse =
+            serde_json::from_value(fixture["uncertain"].clone()).unwrap();
+        assert_eq!(uncertain.approval.status, BusApprovalStatus::Approving);
+        assert_eq!(
+            uncertain.approval.decided_by.as_deref(),
+            Some("original-operator")
+        );
+        assert!(uncertain.approval.produced_offset.is_none());
+        assert_eq!(uncertain.receipt.unwrap().offset, 42);
+    }
 
     #[test]
     fn backoff_caps_at_max() {

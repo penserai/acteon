@@ -1,4 +1,9 @@
+mod bounded_scan;
+mod deletion;
+mod due;
 pub mod faults;
+mod repair_queue;
+pub use bounded_scan::run_bounded_scan_conformance_tests;
 
 use std::time::Duration;
 
@@ -31,7 +36,10 @@ pub async fn run_store_conformance_tests(store: &dyn StateStore) -> Result<(), S
     test_check_and_set_existing(store).await?;
     test_delete(store).await?;
     test_compare_and_delete(store).await?;
+    test_compare_and_delete_value(store).await?;
+    deletion::run(store).await?;
     test_increment(store).await?;
+    due::run(store).await?;
     test_compare_and_swap(store).await?;
     test_create_then_cas_expiry(store).await?;
     test_ttl_set(store).await?;
@@ -173,6 +181,79 @@ async fn test_compare_and_delete(store: &dyn StateStore) -> Result<(), StateErro
     tokio::time::sleep(SHORT_TTL_WAIT).await;
     assert!(!store.compare_and_delete(&expiring, version).await?);
     assert!(store.get(&expiring).await?.is_none());
+    assert_eq!(store.get(&other).await?.as_deref(), Some("isolated"));
+    Ok(())
+}
+
+async fn test_compare_and_delete_value(store: &dyn StateStore) -> Result<(), StateError> {
+    let key = test_key(KeyKind::State, "value-conditional-delete");
+    assert!(!store.compare_and_delete_value(&key, 0, "missing").await?);
+    assert!(store.check_and_set(&key, "old", None).await?);
+    let (old, version) = store.get_versioned(&key).await?.unwrap();
+    assert!(
+        !store
+            .compare_and_delete_value(&key, version, "different")
+            .await?
+    );
+    assert_eq!(store.get(&key).await?.as_deref(), Some("old"));
+    assert!(store.delete(&key).await?);
+    assert!(store.check_and_set(&key, "recreated", None).await?);
+    let (current, restarted) = store.get_versioned(&key).await?.unwrap();
+    assert_eq!(version, restarted, "exercise a restarted storage revision");
+    assert!(!store.compare_and_delete_value(&key, version, &old).await?);
+    assert!(
+        !store
+            .compare_and_delete_value(&key, version + 1, &current)
+            .await?
+    );
+    assert_eq!(store.get(&key).await?.as_deref(), Some("recreated"));
+    let (deleted, updated) = tokio::join!(
+        store.compare_and_delete_value(&key, restarted, &current),
+        store.compare_and_swap(&key, restarted, "winner", None),
+    );
+    let deleted = deleted?;
+    assert_ne!(deleted, updated? == CasResult::Ok);
+    if !deleted {
+        assert_eq!(store.get(&key).await?.as_deref(), Some("winner"));
+        assert!(
+            store
+                .compare_and_delete_value(&key, restarted + 1, "winner")
+                .await?
+        );
+    }
+    assert!(store.get(&key).await?.is_none());
+
+    // Numeric backends must compare the same raw representation exposed by
+    // get_versioned, without treating a different string as numerically equal.
+    store.increment(&key, 7, None).await?;
+    let (value, revision) = store.get_versioned(&key).await?.unwrap();
+    assert_eq!(value, "7");
+    assert!(!store.compare_and_delete_value(&key, revision, "07").await?);
+    assert!(
+        store
+            .compare_and_delete_value(&key, revision, &value)
+            .await?
+    );
+    store.set(&key, "", None).await?;
+    let (_, revision) = store.get_versioned(&key).await?.unwrap();
+    assert!(store.compare_and_delete_value(&key, revision, "").await?);
+
+    store.set(&key, "expiring", Some(SHORT_TTL)).await?;
+    let (value, revision) = store.get_versioned(&key).await?.unwrap();
+    let other = StateKey::new("test-ns", "other-tenant", KeyKind::State, &key.id);
+    store.set(&other, "isolated", None).await?;
+    assert!(
+        !store
+            .compare_and_delete_value(&key, revision, "mismatch")
+            .await?
+    );
+    tokio::time::sleep(SHORT_TTL_WAIT).await;
+    assert!(
+        !store
+            .compare_and_delete_value(&key, revision, &value)
+            .await?
+    );
+    assert!(store.get(&key).await?.is_none());
     assert_eq!(store.get(&other).await?.as_deref(), Some("isolated"));
     Ok(())
 }
@@ -349,6 +430,30 @@ async fn test_increment(store: &dyn StateStore) -> Result<(), StateError> {
         store.get(&concurrent).await?.as_deref(),
         Some("64"),
         "concurrent increments must not lose updates"
+    );
+    let (_, version) = store.get_versioned(&concurrent).await?.unwrap();
+    assert_eq!(store.increment(&concurrent, 1, None).await?, 65);
+    assert!(
+        matches!(
+            store
+                .compare_and_swap(&concurrent, version, "64", Some(Duration::from_secs(60)))
+                .await?,
+            CasResult::Conflict { .. }
+        ),
+        "increment must invalidate a stale retention CAS"
+    );
+    let (value, version) = store.get_versioned(&concurrent).await?.unwrap();
+    assert_eq!(value, "65");
+    assert_eq!(
+        store
+            .compare_and_swap(&concurrent, version, &value, Some(Duration::from_secs(60)))
+            .await?,
+        CasResult::Ok
+    );
+    assert_eq!(
+        store.increment(&concurrent, 1, None).await?,
+        66,
+        "increment after retention must preserve the counter"
     );
     Ok(())
 }

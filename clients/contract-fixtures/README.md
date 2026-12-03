@@ -6,6 +6,12 @@ migrate between workers written in different languages mid-flight, so
 checkpoint-key derivation and directive shapes are a compatibility
 surface, not an implementation detail.
 
+`wire-contracts.json` is the complete machine-readable inventory of these
+families, their Rust canonical owners, generation mode, and checked consumers.
+`scripts/sdk/wire_contracts.py` rejects inventory drift. `quota-schema.json` is
+generated from the server's Rust OpenAPI DTOs by the `export_wire_schema` example;
+the server unit suite rejects stale checked output.
+
 | File | Pins |
 |---|---|
 | `workflow-contract.json` | Workflow directives (`complete` / `fail` / `sleep` / `await_signal`), checkpoint-key derivation (`step:{name}#{k}`, `sleep#{k}`, `signal:{name}#{k}`, `child:{workflow}#{k}`), integer-seconds coercions, the timed-out marker, and the reserved `__workflow__` / `__child:` constants |
@@ -21,7 +27,7 @@ When adding a workflow runner to another SDK (Go, Java), add a consumer
 for this file alongside it. When changing a wire shape, update the
 fixture and every consumer in the same PR.
 
-`platform-api.json` is generated from the server router by
+`platform-api.json` is generated from the canonical server route manifest by
 `scripts/sdk/platform_catalog.py`; its CI check keeps all five operation
 catalogs synchronized. Transport tests exercise authentication, paths, queries,
 bodies, response envelopes, and HTTP failures.
@@ -64,3 +70,14 @@ accepts only an accepted peer receipt, sends no caller-supplied authority
 fields, validates canonical UUIDv5 identities and the exact terminal remote
 task, and makes one HTTP request. `unsupported`, `rejected`, `uncertain`, and
 `reconciled` remain distinct cancellation outcomes.
+
+
+`bus-approvals.json` covers legacy optional-field defaults, durable validation
+refusals, and publication receipts with uncertain finalization. All five SDKs,
+the real HTTP router tests, and desktop/mobile browser tests consume it.
+
+`quotas.json` covers disabled creation, enabled-by-default legacy requests,
+explicit false updates, empty label/description replacements, immutable-field
+refusal, and custom windows with parameterized overage behaviors. Native SDKs
+retain string accessors while encoding and decoding the structured wire shapes.
+The server, all five SDKs, and the browser use these cases.

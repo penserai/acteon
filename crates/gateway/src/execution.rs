@@ -6,7 +6,11 @@
 //! task chains and workflow executions, so `GET /v1/executions/{id}/history`
 //! works uniformly for both.
 
-use std::collections::HashMap;
+pub(crate) mod recovery;
+pub(crate) mod retention;
+mod sequence;
+
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::time::Duration;
 
@@ -17,6 +21,7 @@ use acteon_core::chain::WaitState;
 use acteon_core::{
     Action, ActionOutcome, ChainState, ChainStatus, ExecutionEventType, ExecutionHistory,
 };
+use acteon_state::scan::{ScanBudget, ScanProgress};
 use acteon_state::{KeyKind, StateKey};
 
 use crate::error::GatewayError;
@@ -36,6 +41,10 @@ pub(crate) const CHAIN_SIGNAL_KIND: &str = "chain_signal";
 /// first execution pins a version; every execution of that version
 /// resolves it from here instead of embedding a snapshot per execution.
 pub(crate) const PINNED_CHAIN_DEF_KIND: &str = "chain_def_pinned";
+/// Newest-first durable discovery for execution visibility queries.
+pub(crate) const EXECUTION_LISTING_KIND: &str = "execution_listing";
+pub(crate) const CHAIN_CHILD_KIND: &str = "chain_child";
+pub(crate) const CHAIN_CHILD_ADMISSION_KIND: &str = "chain_child_admission";
 
 /// Size cap for the process-local pinned-definition cache; reaching it
 /// clears the cache (entries are immutable and re-loadable, so eviction
@@ -46,6 +55,22 @@ const PINNED_CONFIG_CACHE_CAP: usize = 256;
 const SIGNAL_BUFFER_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 const CANCELLATION_HANDOFF_LEASE_SECONDS: i64 = 60;
 const MAX_CANCELLATION_HANDOFF_CAS_ATTEMPTS: usize = 5;
+
+#[derive(Debug, Default)]
+pub(crate) struct PinnedDefinitionGcProgress {
+    chain_scan: ScanProgress,
+    pin_scan: ScanProgress,
+    referenced: HashSet<(String, String, String, u64)>,
+    current_versions: HashMap<String, u64>,
+    phase: PinnedDefinitionGcPhase,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum PinnedDefinitionGcPhase {
+    #[default]
+    References,
+    Pins,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct HistoryEventReceipt {
@@ -77,9 +102,271 @@ pub struct ExecutionFilter {
     pub attributes: Vec<(String, String)>,
     /// Maximum number of executions to return (default 200).
     pub limit: Option<usize>,
+    /// Opaque continuation returned by the preceding page.
+    pub cursor: Option<String>,
 }
 
+/// One bounded, newest-first execution query page.
+#[derive(Debug, Clone)]
+pub struct ExecutionPage {
+    pub executions: Vec<ChainState>,
+    pub next_cursor: Option<String>,
+    pub examined: usize,
+}
+
+/// One bounded execution-history page in ascending sequence order.
+#[derive(Debug, Clone)]
+pub struct ExecutionHistoryPage {
+    pub history: ExecutionHistory,
+    pub next_cursor: Option<String>,
+    pub examined: usize,
+}
+
+const MAX_EXECUTION_QUERY_LIMIT: usize = 200;
+const MAX_EXECUTION_QUERY_EXAMINED: usize = 1_000;
+
 impl Gateway {
+    fn execution_listing_key(chain: &ChainState) -> StateKey {
+        let rank =
+            u64::try_from(i128::from(i64::MAX) - i128::from(chain.started_at.timestamp_millis()))
+                .expect("the full signed timestamp range maps into u64");
+        StateKey::new(
+            chain.namespace.as_str(),
+            chain.tenant.as_str(),
+            KeyKind::Custom(EXECUTION_LISTING_KIND.into()),
+            format!("{rank:020}:{}", chain.chain_id),
+        )
+    }
+
+    /// Rebuild the query projection from canonical state. This carries no
+    /// execution authority and is safe for canonical recovery to repeat.
+    pub(crate) async fn repair_execution_listing_index(
+        &self,
+        chain: &ChainState,
+    ) -> Result<(), GatewayError> {
+        let ttl = chain
+            .history_retention
+            .as_ref()
+            .filter(|marker| marker.applied)
+            .map(|marker| retention::remaining(marker, self.clock.now()));
+        self.state
+            .set(
+                &Self::execution_listing_key(chain),
+                chain.chain_id.as_str(),
+                ttl,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn repair_chain_child_index(
+        &self,
+        chain: &ChainState,
+    ) -> Result<(), GatewayError> {
+        let Some(parent_id) = chain.parent_chain_id.as_deref() else {
+            return Ok(());
+        };
+        let key = StateKey::new(
+            chain.namespace.as_str(),
+            chain.tenant.as_str(),
+            KeyKind::Custom(CHAIN_CHILD_KIND.into()),
+            format!("{parent_id}:{}", chain.chain_id),
+        );
+        if chain.status.is_active() {
+            self.state.set(&key, chain.chain_id.as_str(), None).await?;
+        } else {
+            self.state.delete(&key).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn indexed_child_chain_ids(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        parent_id: &str,
+    ) -> Result<Vec<String>, GatewayError> {
+        Ok(self
+            .state
+            .scan_keys(
+                namespace,
+                tenant,
+                KeyKind::Custom(CHAIN_CHILD_KIND.into()),
+                Some(&format!("{parent_id}:")),
+            )
+            .await?
+            .into_iter()
+            .map(|(_, child_id)| child_id)
+            .collect())
+    }
+
+    /// Advance periodic pinned-definition collection by one bounded scheduling
+    /// turn. Reference discovery and pin deletion are separate resumable
+    /// traversals, so neither backend population is materialized in memory.
+    /// The explicit maintenance API below remains a complete sweep.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn gc_pinned_definitions_bounded(
+        &self,
+        progress: &mut PinnedDefinitionGcProgress,
+        budget: ScanBudget,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<usize, GatewayError> {
+        if progress.current_versions.is_empty()
+            && progress.referenced.is_empty()
+            && progress.phase == PinnedDefinitionGcPhase::References
+        {
+            progress.current_versions = self.chain_domain.current_versions();
+        }
+
+        if progress.phase == PinnedDefinitionGcPhase::References {
+            let mut tick = progress.chain_scan.tick(budget)?;
+            let mut abort = None;
+            loop {
+                let row = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => break,
+                    result = tick.next(|after, limit| async move {
+                        self.state
+                            .scan_keys_by_kind_page_bounded(
+                                KeyKind::Chain,
+                                after.as_deref(),
+                                limit,
+                            )
+                            .await
+                    }) => result?,
+                };
+                let Some((key, raw)) = row else { break };
+                let parts: Vec<&str> = key.splitn(4, ':').collect();
+                if parts.len() < 4 {
+                    continue;
+                }
+                let json = match self.decrypt_state_value(&raw) {
+                    Ok(json) => json,
+                    Err(error) => {
+                        abort = Some(GatewayError::ChainError(format!(
+                            "pinned-definition GC aborted: failed to decrypt chain state {key}: {error}"
+                        )));
+                        break;
+                    }
+                };
+                let value: serde_json::Value = match serde_json::from_str(&json) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        abort = Some(GatewayError::ChainError(format!(
+                            "pinned-definition GC aborted: failed to parse chain state {key}: {error}"
+                        )));
+                        break;
+                    }
+                };
+                let Some(name) = value.get("chain_name").and_then(|value| value.as_str()) else {
+                    continue;
+                };
+                let version = value
+                    .get("chain_version")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1);
+                progress.referenced.insert((
+                    parts[0].to_owned(),
+                    parts[1].to_owned(),
+                    name.to_owned(),
+                    version,
+                ));
+            }
+            let complete = tick.stats().traversal_complete;
+            if let Some(error) = abort {
+                *progress = PinnedDefinitionGcProgress::default();
+                return Err(error);
+            }
+            if complete {
+                progress.phase = PinnedDefinitionGcPhase::Pins;
+            }
+            return Ok(0);
+        }
+
+        let mut deleted = 0usize;
+        let mut tick = progress.pin_scan.tick(budget)?;
+        loop {
+            let row = tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                result = tick.next(|after, limit| async move {
+                    self.state
+                        .scan_keys_by_kind_page_bounded(
+                            KeyKind::Custom(PINNED_CHAIN_DEF_KIND.into()),
+                            after.as_deref(),
+                            limit,
+                        )
+                        .await
+                }) => result?,
+            };
+            let Some((key, _)) = row else { break };
+            let parts: Vec<&str> = key.splitn(4, ':').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let (namespace, tenant, id) = (parts[0], parts[1], parts[3]);
+            let Some((name, version)) = id.rsplit_once('@') else {
+                continue;
+            };
+            let Ok(version) = version.parse::<u64>() else {
+                continue;
+            };
+            if progress
+                .current_versions
+                .get(name)
+                .is_some_and(|current| version.saturating_add(1) >= *current)
+                || progress.referenced.contains(&(
+                    namespace.to_owned(),
+                    tenant.to_owned(),
+                    name.to_owned(),
+                    version,
+                ))
+            {
+                continue;
+            }
+            let state_key = StateKey::new(
+                namespace,
+                tenant,
+                KeyKind::Custom(PINNED_CHAIN_DEF_KIND.into()),
+                id,
+            );
+            match self.state.delete(&state_key).await {
+                Ok(_) => {
+                    deleted += 1;
+                    self.chain_domain.remove_pinned(&(
+                        namespace.to_owned(),
+                        tenant.to_owned(),
+                        name.to_owned(),
+                        version,
+                    ));
+                }
+                Err(error) => {
+                    warn!(%key, %error, "failed to delete unreferenced pinned definition");
+                }
+            }
+        }
+        if tick.stats().traversal_complete {
+            *progress = PinnedDefinitionGcProgress::default();
+        }
+        Ok(deleted)
+    }
+
+    pub(crate) async fn initialize_execution_history(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        execution_id: &str,
+    ) -> Result<(), GatewayError> {
+        let counter = StateKey::new(
+            namespace,
+            tenant,
+            KeyKind::Custom(EXEC_HISTORY_SEQ_KIND.into()),
+            execution_id,
+        );
+        sequence::initialize(self.state.as_ref(), &counter).await?;
+        Ok(())
+    }
+
     /// Recreate secondary discovery for one active chain from its authoritative
     /// state. A chain record is written before its pending/ready indexes, so
     /// this is safe to repeat after an interrupted create, reset, or handoff.
@@ -232,274 +519,6 @@ impl Gateway {
             self.state.remove_chain_ready_index(&pending_key).await?;
         }
         Ok(())
-    }
-
-    /// Rebuild chain pending/ready discovery from primary records and prune
-    /// orphaned or terminal hints. Run after restart and periodically when a
-    /// background cleanup processor is attached.
-    pub async fn reconcile_chain_discovery(&self) -> Result<usize, GatewayError> {
-        let rows = self.state.scan_keys_by_kind(KeyKind::Chain).await?;
-        let mut repaired = 0;
-        let mut first_error = None;
-        for (key, _) in rows {
-            let parts: Vec<_> = key.splitn(4, ':').collect();
-            if parts.len() != 4 || parts[2] != KeyKind::Chain.as_str() {
-                continue;
-            }
-            let repair = async {
-                let guard = self
-                    .lock
-                    .acquire(
-                        &format!("chain:{}", parts[3]),
-                        Duration::from_secs(30),
-                        Duration::from_secs(5),
-                    )
-                    .await
-                    .map_err(|error| GatewayError::LockFailed(error.to_string()))?;
-                let result = async {
-                    if let Some(chain_state) =
-                        self.get_chain_status(parts[0], parts[1], parts[3]).await?
-                    {
-                        if chain_state.status.is_active() {
-                            self.repair_chain_discovery(&chain_state).await?;
-                            return Ok(true);
-                        }
-                        self.cleanup_pending_chain(parts[0], parts[1], parts[3])
-                            .await?;
-                    }
-                    Ok(false)
-                }
-                .await;
-                guard
-                    .release()
-                    .await
-                    .map_err(|error| GatewayError::LockFailed(error.to_string()))?;
-                result
-            }
-            .await;
-            match repair {
-                Ok(true) => repaired += 1,
-                Ok(false) => {}
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-
-        // Primary scans do not reveal pending hints whose execution was
-        // retained only in an index, so validate and remove those separately.
-        for (key, _) in self.state.scan_keys_by_kind(KeyKind::PendingChains).await? {
-            let parts: Vec<_> = key.splitn(4, ':').collect();
-            if parts.len() != 4 || parts[2] != KeyKind::PendingChains.as_str() {
-                continue;
-            }
-            match self.get_chain_status(parts[0], parts[1], parts[3]).await {
-                Ok(Some(chain_state)) if chain_state.status.is_active() => {}
-                Ok(_) => {
-                    if let Err(error) = self
-                        .cleanup_pending_chain(parts[0], parts[1], parts[3])
-                        .await
-                    {
-                        first_error.get_or_insert(error);
-                    }
-                }
-                Err(error) => {
-                    warn!(%error, chain_id = parts[3], "chain index cannot be validated; retained for repair");
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-
-        // `cancel_chain` persists its own terminal state before it can walk
-        // children. If that process is interrupted, the reverse relation in
-        // child primary rows lets the next sweep finish the cascade.
-        if let Err(error) = self.reconcile_cancelled_chain_children().await {
-            first_error.get_or_insert(error);
-        }
-
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(repaired),
-        }
-    }
-
-    /// Retry cancellation notifications whose terminal chain write succeeded
-    /// before the notification could be acknowledged. The chain record is the
-    /// outbox: it carries a stable action ID, a delivery lease, and the
-    /// acknowledgement. Legacy cancelled records have no handoff metadata and
-    /// are deliberately not replayed because their prior side effect cannot be
-    /// inferred safely.
-    pub async fn reconcile_chain_cancellation_handoffs(&self) -> Result<usize, GatewayError> {
-        let rows = self.state.scan_keys_by_kind(KeyKind::Chain).await?;
-        let mut delivered = 0;
-        let mut first_error = None;
-        for (key, _) in rows {
-            let parts: Vec<_> = key.splitn(4, ':').collect();
-            if parts.len() != 4 || parts[2] != KeyKind::Chain.as_str() {
-                continue;
-            }
-            let chain = match self.get_chain_status(parts[0], parts[1], parts[3]).await {
-                Ok(Some(chain)) => chain,
-                Ok(None) => continue,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    continue;
-                }
-            };
-            if chain.status != ChainStatus::Cancelled
-                || chain
-                    .cancellation_handoff
-                    .as_ref()
-                    .is_none_or(|handoff| handoff.completed_at.is_some())
-            {
-                continue;
-            }
-            match Box::pin(self.deliver_chain_cancellation_handoff(parts[0], parts[1], parts[3]))
-                .await
-            {
-                Ok(true) => delivered += 1,
-                Ok(false) => {}
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(delivered),
-        }
-    }
-
-    /// Reapply terminal chain state to its linked A2A task after an
-    /// interruption between the authoritative chain write and the best-effort
-    /// bridge mutation. Task transitions and result artifacts are idempotent,
-    /// so retained terminal rows act as the recovery source until the task
-    /// records the matching terminal state.
-    pub async fn reconcile_chain_task_projections(&self) -> Result<usize, GatewayError> {
-        let rows = self.state.scan_keys_by_kind(KeyKind::Chain).await?;
-        let mut projected = 0;
-        let mut first_error = None;
-        for (key, _) in rows {
-            let parts: Vec<_> = key.splitn(4, ':').collect();
-            if parts.len() != 4 || parts[2] != KeyKind::Chain.as_str() {
-                continue;
-            }
-            match self.get_chain_status(parts[0], parts[1], parts[3]).await {
-                Ok(Some(chain)) if !chain.status.is_active() && chain.task_id.is_some() => {
-                    if self.project_chain_to_task(&chain).await {
-                        projected += 1;
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(projected),
-        }
-    }
-
-    /// Replay a terminal audit whose stable chain-derived audit ID is absent.
-    /// History is intentionally excluded here: it currently allocates its
-    /// sequence independently and needs its own receipt protocol.
-    pub async fn reconcile_chain_terminal_audits(&self) -> Result<usize, GatewayError> {
-        if self.audit.is_none() {
-            return Ok(0);
-        }
-        let rows = self.state.scan_keys_by_kind(KeyKind::Chain).await?;
-        let mut replayed = 0;
-        let mut first_error = None;
-        for (key, _) in rows {
-            let parts: Vec<_> = key.splitn(4, ':').collect();
-            if parts.len() != 4 || parts[2] != KeyKind::Chain.as_str() {
-                continue;
-            }
-            let chain = match self.get_chain_status(parts[0], parts[1], parts[3]).await {
-                Ok(Some(chain)) => chain,
-                Ok(None) => continue,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    continue;
-                }
-            };
-            let outcome = Self::persisted_terminal_chain_outcome(&chain);
-            let Some(outcome) = outcome else { continue };
-            let audit_id = format!("chain-terminal-{}", chain.chain_id);
-            let Some(audit) = self.audit.clone() else {
-                continue;
-            };
-            match audit.get_by_id(&audit_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    self.reconcile_chain_terminal_audit(&chain, outcome).await;
-                    match audit.get_by_id(&audit_id).await {
-                        Ok(Some(_)) => replayed += 1,
-                        Ok(None) => {
-                            first_error.get_or_insert(GatewayError::ChainError(
-                                "terminal audit replay was not acknowledged".to_owned(),
-                            ));
-                        }
-                        Err(error) => {
-                            first_error.get_or_insert(GatewayError::ChainError(error.to_string()));
-                        }
-                    }
-                }
-                Err(error) => {
-                    first_error.get_or_insert(GatewayError::ChainError(error.to_string()));
-                }
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(replayed),
-        }
-    }
-
-    /// Finish terminal history writes whose chain-state transition committed
-    /// before its receipt and event could both be acknowledged. The receipt
-    /// keeps the original event ID and payload, so replay cannot duplicate a
-    /// terminal history event after a lost write acknowledgement.
-    pub async fn reconcile_chain_terminal_histories(&self) -> Result<usize, GatewayError> {
-        let rows = self.state.scan_keys_by_kind(KeyKind::Chain).await?;
-        let mut replayed = 0;
-        let mut first_error = None;
-        for (key, _) in rows {
-            let parts: Vec<_> = key.splitn(4, ':').collect();
-            if parts.len() != 4 || parts[2] != KeyKind::Chain.as_str() {
-                continue;
-            }
-            let chain = match self.get_chain_status(parts[0], parts[1], parts[3]).await {
-                Ok(Some(chain)) => chain,
-                Ok(None) => continue,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    continue;
-                }
-            };
-            let outcome = Self::persisted_terminal_chain_outcome(&chain);
-            let Some(event) =
-                outcome.and_then(|outcome| Self::terminal_chain_history_event(&chain, outcome))
-            else {
-                continue;
-            };
-            match self
-                .append_chain_terminal_history(&chain, event, self.completed_chain_ttl)
-                .await
-            {
-                Ok(true) => replayed += 1,
-                Ok(false) => {}
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(replayed),
-        }
     }
 
     pub(crate) async fn try_chain_cancellation_handoff(
@@ -742,57 +761,6 @@ impl Gateway {
         }
     }
 
-    async fn reconcile_cancelled_chain_children(&self) -> Result<(), GatewayError> {
-        let rows = self.state.scan_keys_by_kind(KeyKind::Chain).await?;
-        let mut first_error = None;
-        for (key, _) in rows {
-            let parts: Vec<_> = key.splitn(4, ':').collect();
-            if parts.len() != 4 || parts[2] != KeyKind::Chain.as_str() {
-                continue;
-            }
-            let child = match self.get_chain_status(parts[0], parts[1], parts[3]).await {
-                Ok(Some(child)) => child,
-                Ok(None) => continue,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    continue;
-                }
-            };
-            if !child.status.is_active() {
-                continue;
-            }
-            let Some(parent_id) = child.parent_chain_id.as_deref() else {
-                continue;
-            };
-            let parent = match self.get_chain_status(parts[0], parts[1], parent_id).await {
-                Ok(Some(parent)) => parent,
-                Ok(None) => continue,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                    continue;
-                }
-            };
-            if parent.status != ChainStatus::Cancelled {
-                continue;
-            }
-            if let Err(error) = Box::pin(self.cancel_chain(
-                parts[0],
-                parts[1],
-                &child.chain_id,
-                Some(format!("parent chain {parent_id} cancelled")),
-                parent.cancelled_by,
-            ))
-            .await
-            {
-                first_error.get_or_insert(error);
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
     pub(crate) fn terminal_chain_history_event(
         chain_state: &ChainState,
         outcome: &str,
@@ -846,15 +814,47 @@ impl Gateway {
         event: ExecutionEventType,
         ttl: Option<Duration>,
     ) -> Result<bool, GatewayError> {
+        let Some(current) = self
+            .get_chain_status(
+                &chain_state.namespace,
+                &chain_state.tenant,
+                &chain_state.chain_id,
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        if current.status.is_active()
+            || current.status != chain_state.status
+            || current
+                .history_retention
+                .as_ref()
+                .map(|marker| &marker.intent_id)
+                != chain_state
+                    .history_retention
+                    .as_ref()
+                    .map(|marker| &marker.intent_id)
+            || current
+                .history_retention
+                .as_ref()
+                .is_some_and(|marker| !marker.applied)
+        {
+            return Ok(false);
+        }
+        let chain_state = &current;
         let revision = chain_state.state_version.ok_or_else(|| {
             GatewayError::ChainError("terminal chain state has no version".to_owned())
         })?;
+        let revision = chain_state
+            .history_retention
+            .as_ref()
+            .map_or_else(|| revision.to_string(), |marker| marker.intent_id.clone());
         self.append_chain_history_once(
             chain_state,
             event,
             ttl,
             EXEC_HISTORY_TERMINAL_KIND,
-            revision,
+            &revision,
             self.clock.now(),
         )
         .await
@@ -875,7 +875,7 @@ impl Gateway {
             },
             None,
             "exec_history_admission",
-            1,
+            "1",
             state.started_at,
         )
         .await
@@ -886,16 +886,11 @@ impl Gateway {
         &self,
         chain_state: &ChainState,
         event: ExecutionEventType,
-        ttl: Option<Duration>,
+        _ttl: Option<Duration>,
         receipt_kind: &str,
-        revision: u64,
+        revision: &str,
         event_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, GatewayError> {
-        let ttl = if chain_state.dispatch_receipt_id.is_some() {
-            None
-        } else {
-            ttl
-        };
         let receipt_key = StateKey::new(
             chain_state.namespace.as_str(),
             chain_state.tenant.as_str(),
@@ -918,9 +913,7 @@ impl Gateway {
                     KeyKind::Custom(EXEC_HISTORY_SEQ_KIND.into()),
                     &chain_state.chain_id,
                 );
-                let sequence = self.state.increment(&counter_key, 1, None).await?;
-                #[allow(clippy::cast_sign_loss)]
-                let event_id = sequence.max(1) as u64;
+                let event_id = sequence::allocate(self.state.as_ref(), &counter_key).await?;
                 let receipt = HistoryEventReceipt {
                     event: acteon_core::ExecutionEvent {
                         event_id,
@@ -934,7 +927,11 @@ impl Gateway {
                     ))
                 })?;
                 let stored = self.encrypt_state_value(&json)?;
-                if self.state.check_and_set(&receipt_key, &stored, ttl).await? {
+                if self
+                    .state
+                    .check_and_set(&receipt_key, &stored, None)
+                    .await?
+                {
                     receipt
                 } else {
                     let raw = self.state.get(&receipt_key).await?.ok_or_else(|| {
@@ -957,44 +954,32 @@ impl Gateway {
             KeyKind::Custom(EXEC_HISTORY_KIND.into()),
             format!("{}:{:08}", chain_state.chain_id, receipt.event.event_id),
         );
-        let json = serde_json::to_string(&receipt.event).map_err(|error| {
+        let membership = chain_state
+            .history_retention
+            .as_ref()
+            .filter(|marker| marker.applied)
+            .map(|marker| {
+                retention::EventRetention::new(
+                    StateKey::new(
+                        chain_state.namespace.as_str(),
+                        chain_state.tenant.as_str(),
+                        KeyKind::Chain,
+                        &chain_state.chain_id,
+                    ),
+                    marker.intent_id.clone(),
+                )
+            });
+        let stored_event = retention::StoredHistoryEvent {
+            event: receipt.event.clone(),
+            retention: membership,
+        };
+        let json = serde_json::to_string(&stored_event).map_err(|error| {
             GatewayError::ChainError(format!(
                 "failed to serialize execution history event: {error}"
             ))
         })?;
         let stored = self.encrypt_state_value(&json)?;
-        let appended = self.state.check_and_set(&event_key, &stored, ttl).await?;
-
-        if let Some(ttl) = ttl {
-            let entries = self
-                .state
-                .scan_keys(
-                    chain_state.namespace.as_str(),
-                    chain_state.tenant.as_str(),
-                    KeyKind::Custom(EXEC_HISTORY_KIND.into()),
-                    Some(&format!("{}:", chain_state.chain_id)),
-                )
-                .await?;
-            for (canonical, value) in entries {
-                if let Some(id) = canonical.splitn(4, ':').nth(3) {
-                    let key = StateKey::new(
-                        chain_state.namespace.as_str(),
-                        chain_state.tenant.as_str(),
-                        KeyKind::Custom(EXEC_HISTORY_KIND.into()),
-                        id,
-                    );
-                    self.state.set(&key, &value, Some(ttl)).await?;
-                }
-            }
-            let counter_key = StateKey::new(
-                chain_state.namespace.as_str(),
-                chain_state.tenant.as_str(),
-                KeyKind::Custom(EXEC_HISTORY_SEQ_KIND.into()),
-                &chain_state.chain_id,
-            );
-            let value = receipt.event.event_id.to_string();
-            self.state.set(&counter_key, &value, Some(ttl)).await?;
-        }
+        let appended = self.state.check_and_set(&event_key, &stored, None).await?;
         Ok(appended)
     }
 
@@ -1004,10 +989,17 @@ impl Gateway {
     ///
     /// Storage is append-only: each event lives under its own key
     /// (`{execution_id}:{seq:08}`) with the sequence allocated by an atomic
-    /// counter, so appends are O(1) regardless of history length. `ttl` is
-    /// applied to the whole history (every event key + the counter) when
-    /// set — used on terminal events so history expires together with the
-    /// execution state.
+    /// counter, so sequence allocation is bounded independently of history length.
+    /// The counter remains durable to prevent ID reuse by delayed operations.
+    /// Appends without an explicit TTL join an applied native retention intent;
+    /// reads hide them at its deadline while bounded cleanup reclaims them.
+    /// An explicit TTL publishes or extends one stable intent for the execution;
+    /// it never rewrites prior event rows. Receipt-owned history ignores it.
+    /// Appends after known native owner expiry are dropped. Receipt-owned chain
+    /// history ignores an explicit TTL. Scope lookup failures are best-effort
+    /// drops, like sequence or storage failures.
+    /// `ttl` remains an API compatibility parameter and now controls logical
+    /// visibility plus bounded physical cleanup through that intent.
     pub async fn append_execution_history(
         &self,
         namespace: &str,
@@ -1022,15 +1014,13 @@ impl Gateway {
             KeyKind::Custom(EXEC_HISTORY_SEQ_KIND.into()),
             execution_id,
         );
-        let seq = match self.state.increment(&counter_key, 1, None).await {
-            Ok(seq) => seq,
+        let event_id = match sequence::allocate(self.state.as_ref(), &counter_key).await {
+            Ok(event_id) => event_id,
             Err(e) => {
                 warn!(execution_id, error = %e, "failed to allocate history sequence; event dropped");
                 return;
             }
         };
-        #[allow(clippy::cast_sign_loss)]
-        let event_id = seq.max(1) as u64;
 
         if event_id > acteon_core::MAX_HISTORY_EVENTS as u64 && !event.is_terminal() {
             warn!(
@@ -1040,10 +1030,48 @@ impl Gateway {
             return;
         }
 
-        let entry = acteon_core::ExecutionEvent {
-            event_id,
-            timestamp: self.clock.now(),
-            event,
+        let scope = match Box::pin(self.history_append_scope(namespace, tenant, execution_id)).await
+        {
+            Ok(scope) => scope,
+            Err(error) => {
+                warn!(execution_id, %error, "failed to resolve history retention; event dropped");
+                return;
+            }
+        };
+        let membership = match scope {
+            retention::AppendScope::Protected => None,
+            retention::AppendScope::Gone => return,
+            retention::AppendScope::Retained(membership) if ttl.is_none() => Some(membership),
+            retention::AppendScope::Open | retention::AppendScope::Retained(_) => {
+                if let Some(ttl) = ttl {
+                    match retention::prepare_explicit(
+                        self,
+                        namespace,
+                        tenant,
+                        execution_id,
+                        event_id,
+                        ttl,
+                    )
+                    .await
+                    {
+                        Ok(membership) => Some(membership),
+                        Err(error) => {
+                            warn!(execution_id, %error, "failed to prepare explicit history retention; event dropped");
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        let entry = retention::StoredHistoryEvent {
+            event: acteon_core::ExecutionEvent {
+                event_id,
+                timestamp: self.clock.now(),
+                event,
+            },
+            retention: membership,
         };
         let json = match serde_json::to_string(&entry) {
             Ok(json) => json,
@@ -1068,68 +1096,115 @@ impl Gateway {
         if let Err(e) = self.state.set(&event_key, &stored, None).await {
             warn!(execution_id, error = %e, "failed to persist execution history event");
         }
-
-        // A terminal event seals the history: apply the TTL to every event
-        // key and the counter so the log expires with the execution. This
-        // is O(events) exactly once per execution.
-        if let Some(ttl) = ttl {
-            if let Ok(entries) = self
-                .state
-                .scan_keys(
-                    namespace,
-                    tenant,
-                    KeyKind::Custom(EXEC_HISTORY_KIND.into()),
-                    Some(&format!("{execution_id}:")),
-                )
-                .await
-            {
-                for (canonical, value) in entries {
-                    if let Some(id) = canonical.splitn(4, ':').nth(3) {
-                        let key = StateKey::new(
-                            namespace,
-                            tenant,
-                            KeyKind::Custom(EXEC_HISTORY_KIND.into()),
-                            id,
-                        );
-                        let _ = self.state.set(&key, &value, Some(ttl)).await;
-                    }
-                }
-            }
-            let _ = self
-                .state
-                .set(&counter_key, &seq.to_string(), Some(ttl))
-                .await;
-        }
     }
 
     /// Load the history log for an execution (events ordered by sequence).
     /// Returns an empty history when none has been recorded.
+    /// Events with internal retention membership and untagged rows within an
+    /// explicit or native seal are hidden at the intent deadline. Older records
+    /// written with backend TTL retain that behavior. This response still loads
+    /// the whole log; intent deadlines are cached within the read.
     pub async fn get_execution_history(
         &self,
         namespace: &str,
         tenant: &str,
         execution_id: &str,
     ) -> Result<ExecutionHistory, GatewayError> {
-        let entries = self
-            .state
-            .scan_keys(
+        Ok(self
+            .get_execution_history_page(
                 namespace,
                 tenant,
-                KeyKind::Custom(EXEC_HISTORY_KIND.into()),
-                Some(&format!("{execution_id}:")),
+                execution_id,
+                None,
+                acteon_core::MAX_HISTORY_EVENTS + 1,
             )
-            .await?;
+            .await?
+            .history)
+    }
 
-        let mut events = Vec::with_capacity(entries.len());
-        for (_, raw) in entries {
-            let json = self.decrypt_state_value(&raw)?;
-            let event: acteon_core::ExecutionEvent = serde_json::from_str(&json).map_err(|e| {
-                GatewayError::ChainError(format!("failed to deserialize execution history: {e}"))
-            })?;
-            events.push(event);
+    /// Read a bounded history page. The continuation is the backend's opaque
+    /// page-boundary token; restart may repeat the current traversal but cannot
+    /// grant authority or create an execution effect.
+    pub async fn get_execution_history_page(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        execution_id: &str,
+        initial_cursor: Option<String>,
+        requested_limit: usize,
+    ) -> Result<ExecutionHistoryPage, GatewayError> {
+        let hard_limit = acteon_core::MAX_HISTORY_EVENTS + 1;
+        let limit = requested_limit.clamp(1, hard_limit);
+        let explicit = retention::explicit_intent(self, namespace, tenant, execution_id).await?;
+        let native = retention::native_intent(self, namespace, tenant, execution_id).await?;
+        let explicit_expired = explicit
+            .as_ref()
+            .is_some_and(|intent| intent.expires_at <= self.clock.now());
+        let native_expired = native
+            .as_ref()
+            .is_some_and(|intent| intent.expires_at <= self.clock.now());
+        let mut events = Vec::with_capacity(limit);
+        let mut retention_cache = HashMap::new();
+        let mut cursor = initial_cursor;
+        let mut examined = 0usize;
+        loop {
+            if events.len() >= limit || examined >= hard_limit {
+                break;
+            }
+            let storage_limit = (limit - events.len()).min(256).min(hard_limit - examined);
+            let page = self
+                .state
+                .scan_keys_page_bounded(
+                    namespace,
+                    tenant,
+                    KeyKind::Custom(EXEC_HISTORY_KIND.into()),
+                    Some(&format!("{execution_id}:")),
+                    cursor.as_deref(),
+                    storage_limit,
+                )
+                .await?;
+            examined = examined.saturating_add(page.examined);
+            cursor = page.next_cursor;
+            for (canonical, raw) in page.entries {
+                let json = self.decrypt_state_value(&raw)?;
+                let stored: retention::StoredHistoryEvent =
+                    serde_json::from_str(&json).map_err(|error| {
+                        GatewayError::ChainError(format!(
+                            "failed to deserialize execution history: {error}"
+                        ))
+                    })?;
+                let sequence = canonical
+                    .rsplit(':')
+                    .next()
+                    .and_then(|sequence| sequence.parse::<u64>().ok());
+                if (explicit_expired
+                    && explicit.as_ref().is_some_and(|intent| {
+                        sequence.is_some_and(|sequence| sequence <= intent.high_water)
+                    }))
+                    || (native_expired
+                        && native.as_ref().is_some_and(|intent| {
+                            sequence.is_some_and(|sequence| sequence <= intent.high_water)
+                        }))
+                {
+                    continue;
+                }
+                if let Some(membership) = &stored.retention {
+                    let key = membership.key(namespace, tenant, execution_id)?;
+                    if membership.expired(self, &key, &mut retention_cache).await? {
+                        continue;
+                    }
+                }
+                events.push(stored.event);
+            }
+            if cursor.is_none() {
+                break;
+            }
         }
-        events.sort_by_key(|e| e.event_id);
-        Ok(ExecutionHistory { events })
+        Ok(ExecutionHistoryPage {
+            history: ExecutionHistory { events },
+            next_cursor: cursor,
+            examined,
+        })
     }
 
     /// Persist the definition an execution pins at start. Write-once per
@@ -1190,12 +1265,7 @@ impl Gateway {
         // Read the registry versions BEFORE the reference scan: a version
         // that becomes non-current during the scan stays protected for
         // this cycle and is reconsidered on the next one.
-        let current_versions: HashMap<String, u64> = self
-            .chains
-            .read()
-            .iter()
-            .map(|(name, config)| (name.clone(), config.version))
-            .collect();
+        let current_versions: HashMap<String, u64> = self.chain_domain.current_versions();
 
         // Reference set: every (namespace, tenant, name, version) some
         // chain state still resolves.
@@ -1272,7 +1342,7 @@ impl Gateway {
             match self.state.delete(&state_key).await {
                 Ok(_) => {
                     deleted += 1;
-                    self.pinned_config_cache.write().remove(&(
+                    self.chain_domain.remove_pinned(&(
                         namespace.to_owned(),
                         tenant.to_owned(),
                         name.to_owned(),
@@ -1310,8 +1380,8 @@ impl Gateway {
             chain_state.chain_name.clone(),
             chain_state.chain_version,
         );
-        if let Some(config) = self.pinned_config_cache.read().get(&cache_key) {
-            return Ok(Some((**config).clone()));
+        if let Some(config) = self.chain_domain.pinned(&cache_key) {
+            return Ok(Some((*config).clone()));
         }
 
         let key = StateKey::new(
@@ -1327,17 +1397,17 @@ impl Gateway {
                     "failed to deserialize pinned chain definition: {e}"
                 ))
             })?;
-            let mut cache = self.pinned_config_cache.write();
-            if cache.len() >= PINNED_CONFIG_CACHE_CAP {
-                cache.clear();
-            }
-            cache.insert(cache_key, std::sync::Arc::new(config.clone()));
+            self.chain_domain.cache_pinned(
+                cache_key,
+                std::sync::Arc::new(config.clone()),
+                PINNED_CONFIG_CACHE_CAP,
+            );
             return Ok(Some(config));
         }
 
         // Pre-pinning executions (no snapshot, no store entry): fall back
         // to the live registry, matching their original behavior.
-        Ok(self.chains.read().get(&chain_state.chain_name).cloned())
+        Ok(self.chain_domain.get(&chain_state.chain_name))
     }
 
     /// Deliver an external signal to a chain execution.
@@ -1744,64 +1814,111 @@ impl Gateway {
 
     /// List chain executions for visibility queries, including terminal
     /// executions (unlike [`Gateway::list_chains`], which only scans the
-    /// pending index).
-    ///
-    /// Results are sorted most-recently-started first and capped at
-    /// `filter.limit` (default 200).
+    /// pending index). This compatibility adapter returns one bounded page;
+    /// callers that need to continue should use [`Self::list_executions_page`].
     pub async fn list_executions(
         &self,
         namespace: &str,
         tenant: &str,
         filter: &ExecutionFilter,
     ) -> Result<Vec<ChainState>, GatewayError> {
-        let entries = self
-            .state
-            .scan_keys(namespace, tenant, KeyKind::Chain, None)
-            .await?;
+        Ok(self
+            .list_executions_page(namespace, tenant, filter)
+            .await?
+            .executions)
+    }
 
-        let limit = filter.limit.unwrap_or(200);
+    /// Query the durable newest-first projection with fixed storage and memory
+    /// bounds. Selective filters may return fewer than `limit`; `next_cursor`
+    /// continues from the exact backend page boundary.
+    pub async fn list_executions_page(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        filter: &ExecutionFilter,
+    ) -> Result<ExecutionPage, GatewayError> {
+        let limit = filter
+            .limit
+            .unwrap_or(MAX_EXECUTION_QUERY_LIMIT)
+            .clamp(1, MAX_EXECUTION_QUERY_LIMIT);
         let mut executions = Vec::new();
-        for (_, raw) in entries {
-            let Ok(json) = self.decrypt_state_value(&raw) else {
-                continue;
-            };
-            let Ok(state) = serde_json::from_str::<ChainState>(&json) else {
-                continue;
-            };
-            if let Some(ref name) = filter.chain_name
-                && &state.chain_name != name
-            {
-                continue;
+        let mut cursor = filter.cursor.clone();
+        let mut examined = 0usize;
+        loop {
+            if executions.len() >= limit || examined >= MAX_EXECUTION_QUERY_EXAMINED {
+                break;
             }
-            if let Some(ref status) = filter.status
-                && &state.status != status
-            {
-                continue;
+            let storage_limit = (limit - executions.len())
+                .min(100)
+                .min(MAX_EXECUTION_QUERY_EXAMINED - examined);
+            let page = self
+                .state
+                .scan_keys_page_bounded(
+                    namespace,
+                    tenant,
+                    KeyKind::Custom(EXECUTION_LISTING_KIND.into()),
+                    None,
+                    cursor.as_deref(),
+                    storage_limit,
+                )
+                .await?;
+            examined = examined.saturating_add(page.examined);
+            cursor = page.next_cursor;
+            for (_, execution_id) in page.entries {
+                let key = StateKey::new(namespace, tenant, KeyKind::Chain, execution_id);
+                let Some(raw) = self.state.get(&key).await? else {
+                    continue;
+                };
+                let Ok(json) = self.decrypt_state_value(&raw) else {
+                    continue;
+                };
+                let Ok(state) = serde_json::from_str::<ChainState>(&json) else {
+                    continue;
+                };
+                if state.namespace != namespace || state.tenant != tenant {
+                    continue;
+                }
+                if let Some(ref name) = filter.chain_name
+                    && &state.chain_name != name
+                {
+                    continue;
+                }
+                if let Some(ref status) = filter.status
+                    && &state.status != status
+                {
+                    continue;
+                }
+                if let Some(after) = filter.started_after
+                    && state.started_at < after
+                {
+                    continue;
+                }
+                if let Some(before) = filter.started_before
+                    && state.started_at > before
+                {
+                    continue;
+                }
+                let attrs_match = filter.attributes.iter().all(|(key, expected)| {
+                    state
+                        .search_attributes
+                        .get(key)
+                        .is_some_and(|value| match value {
+                            serde_json::Value::String(value) => value == expected,
+                            other => &other.to_string() == expected,
+                        })
+                });
+                if attrs_match {
+                    executions.push(state);
+                }
             }
-            if let Some(after) = filter.started_after
-                && state.started_at < after
-            {
-                continue;
+            if cursor.is_none() {
+                break;
             }
-            if let Some(before) = filter.started_before
-                && state.started_at > before
-            {
-                continue;
-            }
-            let attrs_match = filter.attributes.iter().all(|(k, expected)| {
-                state.search_attributes.get(k).is_some_and(|v| match v {
-                    serde_json::Value::String(s) => s == expected,
-                    other => &other.to_string() == expected,
-                })
-            });
-            if !attrs_match {
-                continue;
-            }
-            executions.push(state);
         }
-
-        executions.sort_by_key(|e| std::cmp::Reverse(e.started_at));
-        executions.truncate(limit);
-        Ok(executions)
+        Ok(ExecutionPage {
+            executions,
+            next_cursor: cursor,
+            examined,
+        })
     }
 }

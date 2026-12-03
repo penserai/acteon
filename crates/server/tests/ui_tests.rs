@@ -1,7 +1,6 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use tower::ServiceExt;
 
 use acteon_executor::ExecutorConfig;
@@ -36,7 +35,7 @@ async fn ui_serves_index_html() {
 
     let state = AppState {
         timeline: None,
-        gateway: Arc::new(RwLock::new(gw)),
+        gateway: Arc::new(gw),
         metrics,
         audit: None,
         analytics: None,

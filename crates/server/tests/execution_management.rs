@@ -1312,7 +1312,7 @@ fn history_router_with_runtime(
     let metrics = gateway.metrics_arc();
     acteon_server::api::router(acteon_server::api::AppState {
         timeline: None,
-        gateway: Arc::new(tokio::sync::RwLock::new(gateway)),
+        gateway: Arc::new(gateway),
         metrics,
         audit: None,
         analytics: None,

@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -6,9 +7,10 @@ use acteon_time::{Clock, SystemClock};
 use async_trait::async_trait;
 use dashmap::DashMap;
 
+use crate::due::DueEntries;
 use acteon_state::error::StateError;
 use acteon_state::key::{KeyKind, StateKey};
-use acteon_state::store::{CasResult, StateStore};
+use acteon_state::store::{BoundedStateScanPage, CasResult, StateScanPage, StateStore};
 
 /// A single entry in the in-memory store.
 #[derive(Debug, Clone)]
@@ -39,11 +41,29 @@ fn expiry_from_ttl(clock: &dyn Clock, ttl: Option<Duration>) -> Option<Duration>
 pub struct MemoryStateStore {
     clock: Arc<dyn Clock>,
     data: DashMap<String, Entry>,
-    /// Sorted index for timeout queries: maps `expiration_ms` -> set of keys.
-    /// Using `RwLock` because `BTreeMap` doesn't support concurrent access.
-    timeout_index: RwLock<BTreeMap<i64, Vec<String>>>,
-    /// Sorted index for chain-ready queries: maps `ready_at_ms` -> set of keys.
-    chain_ready_index: RwLock<BTreeMap<i64, Vec<String>>>,
+    /// Ordinary canonical operations share this read barrier. A bounded
+    /// multi-key commit takes it exclusively, without holding it across await.
+    transaction: RwLock<()>,
+    /// Canonical keys ordered within each kind. Mutations take this lock before
+    /// touching data, so pages cannot observe partially published index entries.
+    /// Live point reads retain `DashMap`'s independent shard concurrency.
+    ordered: DashMap<String, Arc<RwLock<BTreeSet<String>>>>,
+    /// Ordered deadline/key pairs, with reverse lookup for atomic rescheduling.
+    timeout_index: RwLock<DueEntries>,
+    chain_ready_index: RwLock<DueEntries>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct MemoryStateSweepCursor {
+    kind: Option<String>,
+    after: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MemorySweepStats {
+    pub examined: usize,
+    pub removed: usize,
+    pub complete: bool,
 }
 
 impl Default for MemoryStateStore {
@@ -57,8 +77,10 @@ impl std::fmt::Debug for MemoryStateStore {
         f.debug_struct("MemoryStateStore")
             .field("clock", &self.clock)
             .field("data", &self.data)
-            .field("timeout_index", &"<RwLock<BTreeMap>>")
-            .field("chain_ready_index", &"<RwLock<BTreeMap>>")
+            .field("transaction", &"<canonical commit barrier>")
+            .field("ordered", &"<per-kind ordered keys>")
+            .field("timeout_index", &"<ordered deadlines>")
+            .field("chain_ready_index", &"<ordered deadlines>")
             .finish()
     }
 }
@@ -75,13 +97,15 @@ impl MemoryStateStore {
         Self {
             clock,
             data: DashMap::new(),
-            timeout_index: RwLock::new(BTreeMap::new()),
-            chain_ready_index: RwLock::new(BTreeMap::new()),
+            transaction: RwLock::new(()),
+            ordered: DashMap::new(),
+            timeout_index: RwLock::default(),
+            chain_ready_index: RwLock::default(),
         }
     }
 
-    /// Proactively evict every entry whose TTL has elapsed and drop any
-    /// empty index buckets. Returns the number of data entries removed.
+    /// Proactively evict every entry whose TTL has elapsed.
+    /// Returns the number of data entries removed.
     ///
     /// Expired entries are normally evicted lazily — `Entry::is_expired`
     /// is only consulted when a key is read (`get`, `scan_*`). A TTL'd
@@ -91,27 +115,144 @@ impl MemoryStateStore {
     /// periodically from a background task to bound memory.
     ///
     /// The `timeout` and `chain_ready` indexes are drained by their
-    /// `remove_*_index` counterparts as keys are processed, so this only
-    /// GCs empty buckets defensively, ensuring the `BTreeMap`s never
-    /// retain dead timestamp keys.
+    /// `remove_*_index` counterparts as keys are processed. They hold ordered
+    /// deadline/key pairs rather than timestamp buckets that can remain empty.
     pub fn sweep_expired(&self) -> usize {
+        let Ok(_transaction) = self.transaction.read() else {
+            return 0;
+        };
         let mut removed = 0usize;
-        self.data.retain(|_, entry| {
-            let keep = !entry.is_expired(self.clock.monotonic());
-            if !keep {
-                removed += 1;
+        // Always acquire the kind index before a data shard, as writers do.
+        // This explicitly requested maintenance operation traverses all kinds;
+        // bounded background traversals use the page methods instead.
+        let indexes: Vec<_> = self
+            .ordered
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        for index in indexes {
+            if let Ok(mut keys) = index.write() {
+                keys.retain(|key| {
+                    if self
+                        .data
+                        .remove_if(key, |_, entry| entry.is_expired(self.clock.monotonic()))
+                        .is_some()
+                    {
+                        removed += 1;
+                    }
+                    self.data.contains_key(key)
+                });
             }
-            keep
-        });
-
-        if let Ok(mut index) = self.timeout_index.write() {
-            index.retain(|_, keys| !keys.is_empty());
-        }
-        if let Ok(mut index) = self.chain_ready_index.write() {
-            index.retain(|_, keys| !keys.is_empty());
         }
 
         removed
+    }
+
+    /// Examine at most `limit` indexed records and resume from `cursor` on the
+    /// next turn. Insertions before the cursor wait for the next traversal;
+    /// deletions and expiry at the cursor are harmless because continuation is
+    /// exclusive. A completed traversal resets the caller-owned cursor.
+    pub fn sweep_expired_bounded(
+        &self,
+        cursor: &mut MemoryStateSweepCursor,
+        limit: usize,
+    ) -> MemorySweepStats {
+        if limit == 0 {
+            return MemorySweepStats::default();
+        }
+        let Ok(_transaction) = self.transaction.read() else {
+            return MemorySweepStats::default();
+        };
+        let mut kinds: Vec<String> = self
+            .ordered
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        kinds.sort();
+        let start = cursor.kind.as_ref().map_or(0, |kind| {
+            kinds.partition_point(|candidate| candidate < kind)
+        });
+        let mut stats = MemorySweepStats::default();
+        for kind in kinds.into_iter().skip(start) {
+            if cursor.kind.as_ref().is_some_and(|current| current > &kind) {
+                continue;
+            }
+            let after = (cursor.kind.as_deref() == Some(kind.as_str()))
+                .then_some(cursor.after.as_deref())
+                .flatten();
+            let Some(index) = self
+                .ordered
+                .get(&kind)
+                .map(|entry| Arc::clone(entry.value()))
+            else {
+                continue;
+            };
+            let candidates: Vec<String> = if let Ok(keys) = index.read() {
+                use std::ops::Bound::{Excluded, Unbounded};
+                match after {
+                    Some(after) => keys
+                        .range::<str, _>((Excluded(after), Unbounded))
+                        .take(limit - stats.examined)
+                        .cloned()
+                        .collect(),
+                    None => keys.iter().take(limit - stats.examined).cloned().collect(),
+                }
+            } else {
+                Vec::new()
+            };
+            for key in &candidates {
+                let removed = self
+                    .data
+                    .remove_if(key, |_, entry| entry.is_expired(self.clock.monotonic()))
+                    .is_some();
+                stats.examined += 1;
+                stats.removed += usize::from(removed);
+                if (removed || !self.data.contains_key(key))
+                    && let Ok(mut keys) = index.write()
+                {
+                    keys.remove(key);
+                }
+            }
+            if stats.examined >= limit {
+                cursor.kind = Some(kind);
+                cursor.after = candidates.last().cloned();
+                return stats;
+            }
+            cursor.kind = None;
+            cursor.after = None;
+        }
+        stats.complete = true;
+        *cursor = MemoryStateSweepCursor::default();
+        stats
+    }
+
+    fn delete_version(
+        &self,
+        key: &StateKey,
+        expected_version: u64,
+        expected_value: Option<&str>,
+    ) -> Result<bool, StateError> {
+        let _transaction = self
+            .transaction
+            .read()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        let rendered = Self::render_key(key);
+        let index = self.ordered_index(&key.kind);
+        let mut keys = index
+            .write()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        let deleted = self
+            .data
+            .remove_if(&rendered, |_, entry| {
+                entry.version == expected_version
+                    && expected_value.is_none_or(|value| entry.value == value)
+                    && !entry.is_expired(self.clock.monotonic())
+            })
+            .is_some();
+        if deleted {
+            keys.remove(&rendered);
+        }
+        Ok(deleted)
     }
 
     /// Render a [`StateKey`] into the string used as the map key.
@@ -119,37 +260,198 @@ impl MemoryStateStore {
         key.canonical()
     }
 
-    /// Remove every occurrence of `canonical` from a sorted timeout/ready
-    /// index, dropping any bucket left empty.
-    ///
-    /// Shared by the `index_*` methods (so a re-index *replaces* the key's
-    /// deadline instead of leaving a stale duplicate in an older bucket —
-    /// matching Redis `ZADD` and Postgres `UPSERT`) and the `remove_*`
-    /// methods. `O(N)` over the buckets, but (re)indexing and removal are
-    /// infrequent relative to reads.
-    fn remove_key_from_index(index: &mut BTreeMap<i64, Vec<String>>, canonical: &str) {
-        let mut empty_buckets = Vec::new();
-        for (ts, keys) in index.iter_mut() {
-            keys.retain(|k| k != canonical);
-            if keys.is_empty() {
-                empty_buckets.push(*ts);
-            }
+    fn ordered_index(&self, kind: &KeyKind) -> Arc<RwLock<BTreeSet<String>>> {
+        Arc::clone(self.ordered.entry(kind.to_string()).or_default().value())
+    }
+
+    fn live_entry(&self, key: &StateKey) -> Result<Option<Entry>, StateError> {
+        let _transaction = self
+            .transaction
+            .read()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        let canonical = Self::render_key(key);
+        let entry = self.data.get(&canonical).map(|entry| entry.clone());
+        if entry
+            .as_ref()
+            .is_none_or(|entry| !entry.is_expired(self.clock.monotonic()))
+        {
+            return Ok(entry);
         }
-        for bucket in empty_buckets {
-            index.remove(&bucket);
+        let index = self.ordered_index(&key.kind);
+        let mut keys = index
+            .write()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        // A concurrent replacement may have renewed this key after our read.
+        self.data.remove_if(&canonical, |_, entry| {
+            entry.is_expired(self.clock.monotonic())
+        });
+        if !self.data.contains_key(&canonical) {
+            keys.remove(&canonical);
         }
+        Ok(None)
+    }
+
+    fn ordered_page(
+        &self,
+        kind: &KeyKind,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        let _transaction = self
+            .transaction
+            .read()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        if !(1..=1_000).contains(&limit) {
+            return Err(StateError::Backend("invalid state scan page limit".into()));
+        }
+        if after.is_some_and(|cursor| match prefix {
+            Some(prefix) => !cursor.starts_with(prefix),
+            None => !cursor.contains(&format!(":{kind}:")),
+        }) {
+            return Err(StateError::Backend("invalid state scan page cursor".into()));
+        }
+        let index = self.ordered_index(kind);
+        let keys = index
+            .read()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        let start = after.map_or_else(
+            || {
+                prefix.map_or(Bound::Unbounded, |prefix| {
+                    Bound::Included(prefix.to_owned())
+                })
+            },
+            |after| Bound::Excluded(after.to_owned()),
+        );
+        let mut candidates: Vec<_> = keys
+            .range((start, Bound::Unbounded))
+            .take_while(|key| prefix.is_none_or(|prefix| key.starts_with(prefix)))
+            .take(limit + 1)
+            .collect();
+        let examined = candidates.len();
+        let has_more = examined > limit;
+        candidates.truncate(limit);
+        // The cursor follows examined keys, including expired keys. A page can
+        // be empty and still have a continuation. Never refill by scanning ahead.
+        let next_cursor = has_more.then(|| (*candidates[candidates.len() - 1]).clone());
+        let now = self.clock.monotonic();
+        let entries = candidates
+            .into_iter()
+            .filter_map(|key| {
+                self.data
+                    .get(key)
+                    .filter(|entry| !entry.is_expired(now))
+                    .map(|entry| (key.clone(), entry.value.clone()))
+            })
+            .collect();
+        Ok(BoundedStateScanPage {
+            entries,
+            next_cursor,
+            examined,
+            backend_requests: 0,
+            index_migration: false,
+        })
     }
 }
 
 #[async_trait]
 impl StateStore for MemoryStateStore {
+    async fn delete_with_receipt(
+        &self,
+        request: acteon_state::DeleteWithReceipt<'_>,
+    ) -> Result<bool, StateError> {
+        request.validate()?;
+        let _transaction = self
+            .transaction
+            .write()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        let now = self.clock.monotonic();
+        for observed in [request.target, request.guard]
+            .into_iter()
+            .chain(request.fence)
+        {
+            if self.data.get(&observed.key.canonical()).is_none_or(|row| {
+                row.is_expired(now)
+                    || row.version != observed.version
+                    || row.value != observed.value
+            }) {
+                return Ok(false);
+            }
+        }
+        let receipt = request.receipt_key.canonical();
+        if self
+            .data
+            .get(&receipt)
+            .is_some_and(|row| !row.is_expired(now))
+        {
+            return Ok(false);
+        }
+        // Acquire both index guards before mutating data so poisoning cannot
+        // turn an otherwise failed commit into a partial write. Same-kind keys
+        // share one guard.
+        let target_index = self.ordered_index(&request.target.key.kind);
+        let receipt_index = self.ordered_index(&request.receipt_key.kind);
+        let mut target_keys = target_index
+            .write()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        let mut receipt_keys = if Arc::ptr_eq(&target_index, &receipt_index) {
+            None
+        } else {
+            Some(
+                receipt_index
+                    .write()
+                    .map_err(|e| StateError::Backend(e.to_string()))?,
+            )
+        };
+        self.data.insert(
+            receipt.clone(),
+            Entry {
+                value: request.receipt_value.into(),
+                version: 1,
+                expires_at: None,
+            },
+        );
+        self.data.remove(&request.target.key.canonical());
+        target_keys.remove(&request.target.key.canonical());
+        receipt_keys
+            .as_mut()
+            .map_or(&mut *target_keys, |keys| &mut **keys)
+            .insert(receipt);
+        Ok(true)
+    }
+
+    async fn scan_due_page_bounded(
+        &self,
+        kind: acteon_state::DueIndex,
+        now_ms: i64,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        let index = match kind {
+            acteon_state::DueIndex::Timeout => &self.timeout_index,
+            acteon_state::DueIndex::ChainReady => &self.chain_ready_index,
+        };
+        index
+            .read()
+            .map_err(|_| StateError::Backend("due index lock poisoned".into()))?
+            .page(kind, now_ms, after, limit)
+    }
     async fn check_and_set(
         &self,
         key: &StateKey,
         value: &str,
         ttl: Option<Duration>,
     ) -> Result<bool, StateError> {
+        let _transaction = self
+            .transaction
+            .read()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
         let rendered = Self::render_key(key);
+        let index = self.ordered_index(&key.kind);
+        let mut keys = index
+            .write()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        keys.insert(rendered.clone());
 
         // Check if a live entry already exists.
         if let Some(existing) = self.data.get(&rendered)
@@ -180,33 +482,13 @@ impl StateStore for MemoryStateStore {
     }
 
     async fn get(&self, key: &StateKey) -> Result<Option<String>, StateError> {
-        let rendered = Self::render_key(key);
-
-        match self.data.entry(rendered) {
-            dashmap::mapref::entry::Entry::Occupied(entry) => {
-                if entry.get().is_expired(self.clock.monotonic()) {
-                    entry.remove();
-                    Ok(None)
-                } else {
-                    Ok(Some(entry.get().value.clone()))
-                }
-            }
-            dashmap::mapref::entry::Entry::Vacant(_) => Ok(None),
-        }
+        Ok(self.live_entry(key)?.map(|entry| entry.value))
     }
 
     async fn get_versioned(&self, key: &StateKey) -> Result<Option<(String, u64)>, StateError> {
-        match self.data.entry(Self::render_key(key)) {
-            dashmap::mapref::entry::Entry::Occupied(entry) => {
-                if entry.get().is_expired(self.clock.monotonic()) {
-                    entry.remove();
-                    Ok(None)
-                } else {
-                    Ok(Some((entry.get().value.clone(), entry.get().version)))
-                }
-            }
-            dashmap::mapref::entry::Entry::Vacant(_) => Ok(None),
-        }
+        Ok(self
+            .live_entry(key)?
+            .map(|entry| (entry.value, entry.version)))
     }
 
     async fn set(
@@ -215,7 +497,16 @@ impl StateStore for MemoryStateStore {
         value: &str,
         ttl: Option<Duration>,
     ) -> Result<(), StateError> {
+        let _transaction = self
+            .transaction
+            .read()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
         let rendered = Self::render_key(key);
+        let index = self.ordered_index(&key.kind);
+        let mut keys = index
+            .write()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        keys.insert(rendered.clone());
         let expires_at = expiry_from_ttl(self.clock.as_ref(), ttl);
 
         self.data
@@ -235,7 +526,16 @@ impl StateStore for MemoryStateStore {
     }
 
     async fn delete(&self, key: &StateKey) -> Result<bool, StateError> {
+        let _transaction = self
+            .transaction
+            .read()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
         let rendered = Self::render_key(key);
+        let index = self.ordered_index(&key.kind);
+        let mut keys = index
+            .write()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        keys.remove(&rendered);
 
         // Remove, but treat expired entries as "not found".
         match self.data.remove(&rendered) {
@@ -249,12 +549,16 @@ impl StateStore for MemoryStateStore {
         key: &StateKey,
         expected_version: u64,
     ) -> Result<bool, StateError> {
-        Ok(self
-            .data
-            .remove_if(&Self::render_key(key), |_, entry| {
-                entry.version == expected_version && !entry.is_expired(self.clock.monotonic())
-            })
-            .is_some())
+        self.delete_version(key, expected_version, None)
+    }
+
+    async fn compare_and_delete_value(
+        &self,
+        key: &StateKey,
+        expected_version: u64,
+        expected_value: &str,
+    ) -> Result<bool, StateError> {
+        self.delete_version(key, expected_version, Some(expected_value))
     }
 
     async fn increment(
@@ -263,7 +567,16 @@ impl StateStore for MemoryStateStore {
         delta: i64,
         ttl: Option<Duration>,
     ) -> Result<i64, StateError> {
+        let _transaction = self
+            .transaction
+            .read()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
         let rendered = Self::render_key(key);
+        let index = self.ordered_index(&key.kind);
+        let mut keys = index
+            .write()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        keys.insert(rendered.clone());
         let expires_at = expiry_from_ttl(self.clock.as_ref(), ttl);
 
         // Remove any expired entry first so the counter starts fresh.
@@ -303,7 +616,16 @@ impl StateStore for MemoryStateStore {
         new_value: &str,
         ttl: Option<Duration>,
     ) -> Result<CasResult, StateError> {
+        let _transaction = self
+            .transaction
+            .read()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
         let rendered = Self::render_key(key);
+        let index = self.ordered_index(&key.kind);
+        let mut keys = index
+            .write()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        keys.insert(rendered.clone());
 
         // Remove expired entries so they appear as missing.
         self.data.remove_if(&rendered, |_, entry| {
@@ -311,6 +633,7 @@ impl StateStore for MemoryStateStore {
         });
 
         let Some(mut entry) = self.data.get_mut(&rendered) else {
+            keys.remove(&rendered);
             return Ok(CasResult::Conflict {
                 current_value: None,
                 current_version: 0,
@@ -338,6 +661,10 @@ impl StateStore for MemoryStateStore {
         kind: KeyKind,
         prefix: Option<&str>,
     ) -> Result<Vec<(String, String)>, StateError> {
+        let _transaction = self
+            .transaction
+            .read()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
         // Build the key prefix to match
         let key_prefix = format!("{namespace}:{tenant}:{kind}:");
         let full_prefix = match prefix {
@@ -358,6 +685,10 @@ impl StateStore for MemoryStateStore {
     }
 
     async fn scan_keys_by_kind(&self, kind: KeyKind) -> Result<Vec<(String, String)>, StateError> {
+        let _transaction = self
+            .transaction
+            .read()
+            .map_err(|e| StateError::Backend(e.to_string()))?;
         // Keys are formatted as "{namespace}:{tenant}:{kind}:{id}"
         // We need to find all keys where the third segment matches the kind.
         let kind_str = kind.to_string();
@@ -378,16 +709,58 @@ impl StateStore for MemoryStateStore {
         Ok(results)
     }
 
+    async fn scan_keys_page(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        kind: KeyKind,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<StateScanPage, StateError> {
+        let prefix = format!("{namespace}:{tenant}:{kind}:{}", prefix.unwrap_or_default());
+        self.ordered_page(&kind, Some(&prefix), after, limit)
+            .map(Into::into)
+    }
+
+    async fn scan_keys_by_kind_page(
+        &self,
+        kind: KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<StateScanPage, StateError> {
+        self.ordered_page(&kind, None, after, limit).map(Into::into)
+    }
+
+    async fn scan_keys_page_bounded(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        kind: KeyKind,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        let prefix = format!("{namespace}:{tenant}:{kind}:{}", prefix.unwrap_or_default());
+        self.ordered_page(&kind, Some(&prefix), after, limit)
+    }
+
+    async fn scan_keys_by_kind_page_bounded(
+        &self,
+        kind: KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        self.ordered_page(&kind, None, after, limit)
+    }
+
     async fn index_timeout(&self, key: &StateKey, expires_at_ms: i64) -> Result<(), StateError> {
         let canonical = Self::render_key(key);
         let mut index = self
             .timeout_index
             .write()
             .map_err(|_| StateError::Backend("timeout index lock poisoned".into()))?;
-        // Replace-by-key: drop any prior entry so re-indexing updates the
-        // deadline rather than leaving a stale duplicate that re-fires.
-        Self::remove_key_from_index(&mut index, &canonical);
-        index.entry(expires_at_ms).or_default().push(canonical);
+        index.insert(canonical, expires_at_ms);
         Ok(())
     }
 
@@ -397,7 +770,7 @@ impl StateStore for MemoryStateStore {
             .timeout_index
             .write()
             .map_err(|_| StateError::Backend("timeout index lock poisoned".into()))?;
-        Self::remove_key_from_index(&mut index, &canonical);
+        index.remove(&canonical);
         Ok(())
     }
 
@@ -407,13 +780,7 @@ impl StateStore for MemoryStateStore {
             .read()
             .map_err(|_| StateError::Backend("timeout index lock poisoned".into()))?;
 
-        // BTreeMap range query: get all entries with key <= now_ms
-        // This is O(log N + M) where M is the number of expired entries.
-        let mut expired = Vec::new();
-        for (_expires_at, keys) in index.range(..=now_ms) {
-            expired.extend(keys.iter().cloned());
-        }
-        Ok(expired)
+        Ok(index.all_due(now_ms))
     }
 
     async fn index_chain_ready(&self, key: &StateKey, ready_at_ms: i64) -> Result<(), StateError> {
@@ -422,10 +789,7 @@ impl StateStore for MemoryStateStore {
             .chain_ready_index
             .write()
             .map_err(|_| StateError::Backend("chain ready index lock poisoned".into()))?;
-        // Replace-by-key: drop any prior entry so re-indexing updates the
-        // ready time rather than leaving a stale duplicate that re-fires.
-        Self::remove_key_from_index(&mut index, &canonical);
-        index.entry(ready_at_ms).or_default().push(canonical);
+        index.insert(canonical, ready_at_ms);
         Ok(())
     }
 
@@ -435,7 +799,7 @@ impl StateStore for MemoryStateStore {
             .chain_ready_index
             .write()
             .map_err(|_| StateError::Backend("chain ready index lock poisoned".into()))?;
-        Self::remove_key_from_index(&mut index, &canonical);
+        index.remove(&canonical);
         Ok(())
     }
 
@@ -445,11 +809,7 @@ impl StateStore for MemoryStateStore {
             .read()
             .map_err(|_| StateError::Backend("chain ready index lock poisoned".into()))?;
 
-        let mut ready = Vec::new();
-        for (_ready_at, keys) in index.range(..=now_ms) {
-            ready.extend(keys.iter().cloned());
-        }
-        Ok(ready)
+        Ok(index.all_due(now_ms))
     }
 }
 
@@ -509,6 +869,9 @@ mod tests {
         run_store_conformance_tests(&store)
             .await
             .expect("conformance tests should pass");
+        acteon_state::testing::run_bounded_scan_conformance_tests(&store)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -552,6 +915,142 @@ mod tests {
             ["c", "d"]
         );
         assert!(second.next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_rows_consume_the_page_budget_and_preserve_cursor_progress() {
+        let clock = Arc::new(acteon_time::ManualClock::new(chrono::Utc::now()));
+        let store = MemoryStateStore::with_clock(clock.clone());
+        for number in 0..128 {
+            store
+                .set(
+                    &test_key(KeyKind::State, &format!("expired-{number:03}")),
+                    "expired",
+                    Some(Duration::from_secs(1)),
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .set(&test_key(KeyKind::State, "live"), "live", None)
+            .await
+            .unwrap();
+        clock.advance_to(Duration::from_secs(1)).unwrap();
+        for scoped in [true, false] {
+            let mut cursor = None;
+            let mut seen = Vec::new();
+            for page_number in 0..9 {
+                let page = if scoped {
+                    store
+                        .scan_keys_page_bounded(
+                            "test-ns",
+                            "test-tenant",
+                            KeyKind::State,
+                            None,
+                            cursor.as_deref(),
+                            16,
+                        )
+                        .await
+                        .unwrap()
+                } else {
+                    store
+                        .scan_keys_by_kind_page_bounded(KeyKind::State, cursor.as_deref(), 16)
+                        .await
+                        .unwrap()
+                };
+                assert!(page.examined <= 17);
+                assert_eq!(page.backend_requests, 0);
+                if page_number < 8 {
+                    assert!(
+                        page.entries.is_empty(),
+                        "expired rows must consume the work budget"
+                    );
+                    assert!(page.next_cursor.is_some());
+                    assert_ne!(page.next_cursor, cursor);
+                } else {
+                    assert!(page.next_cursor.is_none());
+                }
+                seen.extend(page.entries.into_iter().map(|(_, value)| value));
+                cursor = page.next_cursor;
+            }
+            assert_eq!(seen, vec!["live"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn ordered_cursor_survives_deletion_and_mutations_keep_discovery_complete() {
+        let store = MemoryStateStore::new();
+        let key = |id| test_key(KeyKind::State, id);
+        store.check_and_set(&key("b"), "b", None).await.unwrap();
+        store.increment(&key("d"), 4, None).await.unwrap();
+        store.set(&key("f"), "f", None).await.unwrap();
+        let first = store
+            .scan_keys_by_kind_page(KeyKind::State, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(first.entries, vec![(key("b").canonical(), "b".into())]);
+        let cursor = first.next_cursor.unwrap();
+        store.delete(&key("b")).await.unwrap();
+        // Insertion before the cursor is seen on the next complete traversal;
+        // insertion after it is eligible in this traversal.
+        store.set(&key("a"), "a", None).await.unwrap();
+        store.set(&key("c"), "c", None).await.unwrap();
+        let (_, version) = store.get_versioned(&key("d")).await.unwrap().unwrap();
+        assert_eq!(
+            store
+                .compare_and_swap(&key("d"), version, "updated", None)
+                .await
+                .unwrap(),
+            CasResult::Ok
+        );
+        let (_, version) = store.get_versioned(&key("f")).await.unwrap().unwrap();
+        assert!(store.compare_and_delete(&key("f"), version).await.unwrap());
+        assert!(matches!(
+            store
+                .compare_and_swap(&key("missing"), 1, "ghost", None)
+                .await
+                .unwrap(),
+            CasResult::Conflict { .. }
+        ));
+        store
+            .set(&test_key(KeyKind::Counter, "other-kind"), "hidden", None)
+            .await
+            .unwrap();
+        store
+            .set(
+                &StateKey::new("other", "tenant", KeyKind::State, "z"),
+                "other-scope",
+                None,
+            )
+            .await
+            .unwrap();
+        let page = store
+            .scan_keys_page(
+                "test-ns",
+                "test-tenant",
+                KeyKind::State,
+                None,
+                Some(&cursor),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            page.entries,
+            vec![
+                (key("c").canonical(), "c".into()),
+                (key("d").canonical(), "updated".into())
+            ]
+        );
+        assert!(page.next_cursor.is_none());
+        let page = store
+            .scan_keys_by_kind_page(KeyKind::State, None, 10)
+            .await
+            .unwrap();
+        let mut canonical = store.scan_keys_by_kind(KeyKind::State).await.unwrap();
+        canonical.sort();
+        assert_eq!(page.entries, canonical);
+        assert_eq!(page.entries.len(), 4);
     }
 
     #[tokio::test(start_paused = true)]
@@ -608,28 +1107,55 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn bounded_sweep_resumes_without_exceeding_record_budget() {
+        let store = MemoryStateStore::new();
+        for index in 0..5 {
+            store
+                .set(
+                    &test_key(KeyKind::Dedup, &format!("bounded-{index}")),
+                    "v",
+                    Some(Duration::from_secs(1)),
+                )
+                .await
+                .unwrap();
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let mut cursor = MemoryStateSweepCursor::default();
+        let mut removed = 0;
+        let mut turns = 0;
+        loop {
+            let stats = store.sweep_expired_bounded(&mut cursor, 2);
+            assert!(stats.examined <= 2);
+            removed += stats.removed;
+            turns += 1;
+            if stats.complete {
+                break;
+            }
+        }
+        assert_eq!(removed, 5);
+        assert!(turns >= 3);
+    }
+
     #[tokio::test]
-    async fn sweep_expired_drops_empty_index_buckets() {
+    async fn removing_due_entries_reclaims_the_ordered_and_reverse_indexes() {
         let store = MemoryStateStore::new();
 
-        // Simulate a drained-but-not-removed bucket (e.g. a key removed via
-        // a path that left the bucket empty) lingering in the index.
-        store.timeout_index.write().unwrap().insert(123, Vec::new());
-        store
-            .chain_ready_index
-            .write()
-            .unwrap()
-            .insert(456, Vec::new());
-
-        let _ = store.sweep_expired();
+        let key = test_key(KeyKind::Chain, "due");
+        store.index_timeout(&key, 123).await.unwrap();
+        store.index_timeout(&key, 124).await.unwrap();
+        store.index_chain_ready(&key, 456).await.unwrap();
+        store.index_chain_ready(&key, 457).await.unwrap();
+        store.remove_timeout_index(&key).await.unwrap();
+        store.remove_chain_ready_index(&key).await.unwrap();
 
         assert!(
             store.timeout_index.read().unwrap().is_empty(),
-            "empty timeout buckets should be GC'd"
+            "timeout removal must not retain empty index state"
         );
         assert!(
             store.chain_ready_index.read().unwrap().is_empty(),
-            "empty chain-ready buckets should be GC'd"
+            "chain-ready removal must not retain empty index state"
         );
     }
 
@@ -716,5 +1242,152 @@ mod tests {
         // care which); we only assert the key exists.
         let stored = store.get(&key).await.unwrap();
         assert!(stored.is_some(), "key must be present after race");
+    }
+
+    #[tokio::test]
+    async fn repair_tickets_survive_lost_write_and_acknowledgement_responses() {
+        use acteon_state::{
+            repair::{RepairQueue, RepairScope},
+            testing::faults::{FaultStore, FaultTiming, WriteOperation},
+        };
+        let store = std::sync::Arc::new(MemoryStateStore::new());
+        let faults = FaultStore::new(store.clone());
+        let queue = RepairQueue::new("faults").unwrap();
+        let scope = RepairScope {
+            namespace: "ns".into(),
+            tenant: "tenant".into(),
+        };
+        let record = StateKey::new("ns", "tenant", KeyKind::Chain, "chain");
+        let ticket_kind = KeyKind::Custom("repair_faults".into());
+        faults
+            .fail_next(
+                ticket_kind.clone(),
+                WriteOperation::CheckAndSet,
+                FaultTiming::After,
+            )
+            .unwrap();
+        assert!(queue.enqueue(&faults, record.clone(), 1, 1).await.is_err());
+        let page = queue.pending_page(&*store, &scope, None, 8).await.unwrap();
+        assert_eq!(
+            page.entries.len(),
+            1,
+            "ticket persisted despite lost response"
+        );
+        assert_eq!(
+            queue.scopes_page(&*store, None, 8).await.unwrap().entries,
+            [] as [(String, String); 0]
+        );
+        let audit = queue.audit_page(&*store, None, 8).await.unwrap();
+        assert_eq!(audit.entries.len(), 1);
+        assert!(
+            queue
+                .restore_ticket_scope(&*store, &audit.entries[0].0, &audit.entries[0].1)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            queue
+                .scopes_page(&*store, None, 8)
+                .await
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+        let pending = queue
+            .load(&*store, &scope, &page.entries[0].0)
+            .await
+            .unwrap()
+            .unwrap();
+        faults
+            .fail_next(
+                ticket_kind,
+                WriteOperation::CompareAndDelete,
+                FaultTiming::After,
+            )
+            .unwrap();
+        assert!(queue.acknowledge(&faults, &pending).await.is_err());
+        queue.enqueue(&*store, record, 2, 2).await.unwrap();
+        assert!(!queue.acknowledge(&*store, &pending).await.unwrap());
+        let page = queue.pending_page(&*store, &scope, None, 8).await.unwrap();
+        assert_eq!(
+            page.entries.len(),
+            1,
+            "old acknowledgement cannot remove new work"
+        );
+        let next = queue
+            .load(&*store, &scope, &page.entries[0].0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.ticket.record_version, 2);
+        assert_eq!(faults.consumed(), 2);
+    }
+
+    #[tokio::test]
+    async fn empty_scope_retirement_cannot_hide_a_concurrent_enqueue_even_after_aba() {
+        use acteon_state::{
+            repair::{RepairQueue, RepairScope},
+            testing::faults::{FaultStore, FaultTiming, WriteOperation},
+        };
+        for timing in [FaultTiming::Before, FaultTiming::After] {
+            let store = std::sync::Arc::new(MemoryStateStore::new());
+            let faults = std::sync::Arc::new(FaultStore::new(store.clone()));
+            let queue = RepairQueue::new("retirement").unwrap();
+            let scope = RepairScope {
+                namespace: "ns".into(),
+                tenant: "tenant".into(),
+            };
+            queue.register_scope(&*store, &scope).await.unwrap();
+            let resume = faults
+                .pause_next(
+                    KeyKind::Custom("repair_scopes_retirement".into()),
+                    WriteOperation::CompareAndDelete,
+                    timing,
+                )
+                .unwrap();
+            let retirement = {
+                let faults = faults.clone();
+                let queue = queue.clone();
+                let scope = scope.clone();
+                tokio::spawn(async move { queue.retire_empty_scope(&*faults, &scope).await })
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while faults.consumed() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            // Another sweeper can remove the first catalog generation before
+            // the writer recreates it at storage revision 1 (the ABA case).
+            assert!(queue.retire_empty_scope(&*store, &scope).await.unwrap());
+            let record = StateKey::new("ns", "tenant", KeyKind::Chain, "new-work");
+            queue.enqueue(&*store, record, 1, 0).await.unwrap();
+            resume.send(()).unwrap();
+            assert!(!retirement.await.unwrap().unwrap());
+            assert_eq!(
+                queue
+                    .scopes_page(&*store, None, 8)
+                    .await
+                    .unwrap()
+                    .entries
+                    .len(),
+                1
+            );
+            let page = queue.pending_page(&*store, &scope, None, 8).await.unwrap();
+            assert_eq!(page.entries.len(), 1);
+            let pending = queue
+                .load(&*store, &scope, &page.entries[0].0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(queue.acknowledge(&*store, &pending).await.unwrap());
+            assert!(queue.retire_empty_scope(&*store, &scope).await.unwrap());
+            assert_eq!(
+                queue.scopes_page(&*store, None, 8).await.unwrap().entries,
+                [] as [(String, String); 0]
+            );
+        }
     }
 }

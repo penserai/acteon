@@ -472,6 +472,7 @@ export interface BusApprovalView {
   produced_partition?: number | null
   produced_offset?: number | null
   produced_at?: string | null
+  delivery_error?: string | null
   envelope: unknown
 }
 
@@ -516,6 +517,11 @@ export interface BusApprovalDecision {
   decision_note?: string
 }
 
+export interface BusApprovalDecisionResponse {
+  approval: BusApprovalView
+  receipt: { call_id: string; partition: number; offset: number } | null
+}
+
 export function useApproveBusApproval() {
   const qc = useQueryClient()
   return useMutation({
@@ -526,11 +532,11 @@ export function useApproveBusApproval() {
       id: string
       decision: BusApprovalDecision
     }) =>
-      apiPost(
+      apiPost<BusApprovalDecisionResponse>(
         `/v1/bus/approvals/${encodeURIComponent(id)}/approve`,
         decision,
       ),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['bus', 'approvals'] }),
+    onSettled: () => void qc.invalidateQueries({ queryKey: ['bus', 'approvals'] }),
   })
 }
 

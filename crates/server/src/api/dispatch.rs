@@ -206,8 +206,7 @@ pub async fn dispatch(
     // (pass, reject, allow-unsigned) bumps a gateway metric so
     // operators can alert on a spike in invalid/unknown/scope-denied
     // signatures post-rotation. Metric bumps hit `state.metrics`
-    // directly (atomic counters) so the signing check never has to
-    // take the gateway RwLock.
+    // directly through shared atomic counters.
     if let Some(ref verifier) = state.signature_verifier {
         let outcome = verifier.verify_action(&action);
         outcome.record_metric(&state.metrics);
@@ -238,7 +237,7 @@ pub async fn dispatch(
     // Replay protection is independent of signing — this path increments
     // `replay_rejected`, not any `signing_*` counter.
     if let Some((true, ttl)) = state.replay_protection {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         let replay_key = acteon_state::StateKey::new(
             action.namespace.clone(),
             action.tenant.clone(),
@@ -295,7 +294,7 @@ pub async fn dispatch(
                     == Some(marker.as_str()))
         {
             // Already existed — replay detected.
-            drop(gw);
+
             state.metrics.increment_replay_rejected();
             return Ok((
                 StatusCode::CONFLICT,
@@ -308,7 +307,6 @@ pub async fn dispatch(
             ));
         }
         // Ok(true) = fresh ID claimed; Err(_) = state store unavailable, fail open.
-        drop(gw);
     }
 
     // Check per-tenant rate limit if enabled (skip for dry-run).
@@ -333,14 +331,17 @@ pub async fn dispatch(
     let mut action = action;
     action.trace_context = super::trace_context::capture_trace_context();
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     if query.durable {
         use acteon_gateway::{
             DispatchAdmissionConfig, DispatchAdmissionError, DispatchReceiptStatus,
         };
-        return match gw
-            .dispatch_durable(action, Some(&caller), DispatchAdmissionConfig::default())
-            .await
+        return match Box::pin(gw.dispatch_durable(
+            action,
+            Some(&caller),
+            DispatchAdmissionConfig::default(),
+        ))
+        .await
         {
             Ok(result) => {
                 let status = match &result.receipt.status {
@@ -383,7 +384,7 @@ pub async fn dispatch(
     } else if let Some(runtime) = &state.execution_authority {
         runtime
             .dispatch(
-                &gw,
+                gw,
                 action,
                 &caller,
                 &authentication.as_ref().unwrap().0,
@@ -605,14 +606,14 @@ pub async fn dispatch_batch(
     let dispatch_results = if passing_actions.is_empty() {
         Vec::new()
     } else {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         if query.dry_run {
             gw.dispatch_batch_dry_run(passing_actions, Some(&caller))
                 .await
         } else if let Some(runtime) = &state.execution_authority {
             futures::future::join_all(passing_actions.into_iter().map(|action| {
                 runtime.dispatch(
-                    &gw,
+                    gw,
                     action,
                     &caller,
                     &authentication.as_ref().unwrap().0,

@@ -154,6 +154,7 @@ jobs:
           python3 scripts/ci/agent_guide.py --server target/debug/acteon-server
           python3 scripts/sdk/platform_catalog.py --check
           python3 scripts/ci/route_permissions.py
+          python3 scripts/sdk/wire_contracts.py
       - name: Verify neural observability platform adapters
         run: |
           cargo test --locked -p acteon-simulation --features bus,redis --example neural_observability_simulation
@@ -236,9 +237,8 @@ jobs:
         if: github.head_ref != 'codex/consolidated-build-deps'
       - run: cd ui && npx playwright install chromium
         if: github.head_ref == 'codex/consolidated-build-deps'
-      - run: cd ui && npm run test:smoke
-      - name: Governed agent task browser contract
-        run: cd ui && ACTEON_UI_TEST_PORT=5184 npx playwright test agent-services.spec.ts --project=chromium --project=mobile-chrome --reporter=line
+      - name: Functional browser contracts (desktop and mobile)
+        run: cd ui && ACTEON_UI_TEST_PORT=5184 npm run test:functional -- --reporter=line
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

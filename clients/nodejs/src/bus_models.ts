@@ -375,6 +375,7 @@ export interface BusApprovalView {
   producedPartition: number | null;
   producedOffset: number | null;
   producedAt: string | null;
+  deliveryError?: string | null;
   envelope: unknown;
 }
 
@@ -889,6 +890,7 @@ export function parseBusApprovalView(d: Record<string, unknown>): BusApprovalVie
     producedPartition: (d.produced_partition as number | null | undefined) ?? null,
     producedOffset: (d.produced_offset as number | null | undefined) ?? null,
     producedAt: (d.produced_at as string | null | undefined) ?? null,
+    deliveryError: (d.delivery_error as string | null | undefined) ?? null,
     envelope: d.envelope,
   };
 }

@@ -82,7 +82,7 @@ pub struct VerifyChainResponse {
     )
 )]
 pub async fn get_compliance_status(State(state): State<AppState>) -> impl IntoResponse {
-    let gateway = state.gateway.read().await;
+    let gateway = state.gateway.as_ref();
     let response = match gateway.compliance_config() {
         Some(config) => ComplianceStatusResponse {
             mode: config.mode.to_string(),
@@ -116,7 +116,7 @@ pub async fn verify_audit_chain(
     State(state): State<AppState>,
     ScopedJson(req): ScopedJson<VerifyChainRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let gateway = state.gateway.read().await;
+    let gateway = state.gateway.as_ref();
     let result = gateway
         .verify_audit_chain(&req.namespace, &req.tenant, req.from, req.to)
         .await

@@ -4,7 +4,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{self, Request, StatusCode};
-use tokio::sync::RwLock;
 use tower::ServiceExt;
 
 use acteon_audit::analytics::{AnalyticsStore, InMemoryAnalytics};
@@ -22,7 +21,7 @@ use acteon_server::auth::api_key::hash_api_key;
 use acteon_server::auth::config::{ApiKeyConfig, AuthFileConfig, AuthSettings, Grant};
 use acteon_server::auth::crypto::SecretString;
 use acteon_server::config::ConfigSnapshot;
-use acteon_state::StateStore;
+use acteon_state::{KeyKind, StateKey, StateStore};
 use acteon_state_memory::{MemoryDistributedLock, MemoryStateStore};
 use base64::Engine as _;
 use chrono::Utc;
@@ -121,7 +120,7 @@ fn build_test_state_with_audit_and_analytics(
 
     AppState {
         timeline: None,
-        gateway: Arc::new(RwLock::new(gw)),
+        gateway: Arc::new(gw),
         metrics,
         audit,
         analytics,
@@ -261,6 +260,794 @@ fn build_app(state: AppState) -> axum::Router {
 }
 
 // -- Tests ----------------------------------------------------------------
+
+#[cfg(feature = "bus")]
+#[tokio::test]
+async fn schema_rejected_bus_approval_cannot_escape_through_recovery() {
+    use acteon_bus::BusBackend;
+    use acteon_core::{BusApproval, Conversation, Schema, ToolCall, Topic};
+    use acteon_state::{KeyKind, StateKey};
+
+    let mut state = build_test_state(vec![]);
+    let backend = acteon_bus::MemoryBackend::new();
+    state.bus_backend = Some(backend.clone());
+    let store = state.gateway.as_ref().state_store().clone();
+    let conversation = Conversation::new("approval-thread", "default", "default");
+    let mut topic = Topic::new("conversations-events", "default", "default");
+    topic.schema_subject = Some("approval-envelope".into());
+    topic.schema_version = Some(1);
+    backend.create_topic(&topic).await.unwrap();
+    let schema = Schema::new(
+        "approval-envelope",
+        1,
+        "default",
+        "default",
+        serde_json::json!(false),
+    );
+    let now = Utc::now();
+    let approval: BusApproval = serde_json::from_value(serde_json::json!({
+        "approval_id": "schema-gate",
+        "namespace": "default", "tenant": "default", "kind": "operator_approval",
+        "conversation_id": conversation.conversation_id,
+        "envelope": {"kind": "tool_call", "payload": ToolCall::new("call-1", "billing.refund", serde_json::json!({"amount": 42}))},
+        "status": "pending", "created_at": now, "expires_at": now + chrono::Duration::hours(1),
+    })).unwrap();
+    for (kind, id, value) in [
+        (
+            KeyKind::BusTopic,
+            topic.kafka_topic_name(),
+            serde_json::to_string(&topic).unwrap(),
+        ),
+        (
+            KeyKind::BusSchema,
+            schema.id(),
+            serde_json::to_string(&schema).unwrap(),
+        ),
+        (
+            KeyKind::BusConversation,
+            conversation.conversation_id.clone(),
+            serde_json::to_string(&conversation).unwrap(),
+        ),
+        (
+            KeyKind::BusApproval,
+            approval.approval_id.clone(),
+            serde_json::to_string(&approval).unwrap(),
+        ),
+    ] {
+        store
+            .set(&StateKey::new("default", "default", kind, id), &value, None)
+            .await
+            .unwrap();
+    }
+    let app = build_app(state);
+    let request = |decided_by| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/bus/approvals/schema-gate/approve")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"decided_by": decided_by}).to_string(),
+            ))
+            .unwrap()
+    };
+    let response = app
+        .clone()
+        .oneshot(request("first-operator"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["subject"], "approval-envelope");
+    assert_eq!(error["version"], 1);
+    assert!(!error["issues"].as_array().unwrap().is_empty());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/bus/approvals/schema-gate")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let blocked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(blocked["status"], "approving");
+    assert!(
+        blocked["delivery_error"]
+            .as_str()
+            .is_some_and(|message| message.contains("approval-envelope"))
+    );
+    let shared: acteon_bus::SharedBackend = backend.clone();
+    acteon_server::bus_reconciler::run_once(&*store, &shared, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(backend.log_len(&topic.kafka_topic_name()), 0);
+
+    // Fix the binding, then explicitly retry. The original decision is retained.
+    let replacement = Schema::new(
+        "approval-envelope",
+        2,
+        "default",
+        "default",
+        serde_json::json!(true),
+    );
+    store
+        .set(
+            &StateKey::new("default", "default", KeyKind::BusSchema, replacement.id()),
+            &serde_json::to_string(&replacement).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    topic.schema_version = Some(2);
+    store
+        .set(
+            &StateKey::new(
+                "default",
+                "default",
+                KeyKind::BusTopic,
+                topic.kafka_topic_name(),
+            ),
+            &serde_json::to_string(&topic).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    // A repaired binding alone must not silently resume a blocked delivery.
+    assert_eq!(
+        acteon_server::bus_reconciler::run_once(&*store, &shared, Duration::ZERO)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(backend.log_len(&topic.kafka_topic_name()), 0);
+    let response = app.oneshot(request("retry-operator")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(result["approval"]["decided_by"], "first-operator");
+    assert_eq!(result["approval"]["status"], "approved");
+    assert!(result["approval"]["delivery_error"].is_null());
+    assert_eq!(result["receipt"]["call_id"], "call-1");
+    assert_eq!(backend.log_len(&topic.kafka_topic_name()), 1);
+}
+
+#[cfg(feature = "bus")]
+#[tokio::test]
+async fn approval_http_reports_publication_without_inventing_finalization() {
+    use acteon_bus::BusBackend;
+    use acteon_core::{BusApproval, Conversation, Topic};
+    use acteon_state::testing::faults::{FaultStore, FaultTiming, WriteOperation};
+    use acteon_state::{KeyKind, StateKey};
+    for timing in [FaultTiming::Before, FaultTiming::After] {
+        let mut state = build_test_state(vec![]);
+        let store = Arc::new(MemoryStateStore::new());
+        let faults = Arc::new(FaultStore::new(store.clone()));
+        let gateway = GatewayBuilder::new()
+            .state(faults.clone())
+            .lock(Arc::new(MemoryDistributedLock::new()))
+            .build()
+            .unwrap();
+        state.metrics = gateway.metrics_arc();
+        state.gateway = Arc::new(gateway);
+        let backend = acteon_bus::MemoryBackend::new();
+        state.bus_backend = Some(backend.clone());
+        let topic = Topic::new("conversations-events", "default", "default");
+        backend.create_topic(&topic).await.unwrap();
+        let conversation = Conversation::new("thread-1", "default", "default");
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../clients/contract-fixtures/bus-approvals.json"
+        ))
+        .unwrap();
+        // Deserialize a legacy-compatible approval with absent optional storage
+        // fields; the shared fixture is also consumed by every client and UI.
+        let mut approval: BusApproval =
+            serde_json::from_value(fixture["uncertain"]["approval"].clone()).unwrap();
+        approval.namespace = "default".into();
+        approval.tenant = "default".into();
+        for (kind, id, raw) in [
+            (
+                KeyKind::BusApproval,
+                approval.approval_id.clone(),
+                serde_json::to_string(&approval).unwrap(),
+            ),
+            (
+                KeyKind::BusTopic,
+                topic.kafka_topic_name(),
+                serde_json::to_string(&topic).unwrap(),
+            ),
+            (
+                KeyKind::BusConversation,
+                conversation.conversation_id.clone(),
+                serde_json::to_string(&conversation).unwrap(),
+            ),
+        ] {
+            store
+                .set(&StateKey::new("default", "default", kind, id), &raw, None)
+                .await
+                .unwrap();
+        }
+        faults
+            .fail_after_matches(
+                KeyKind::BusApproval,
+                WriteOperation::CompareAndSwap,
+                timing,
+                1,
+            )
+            .unwrap();
+        let response = build_app(state).oneshot(Request::builder()
+            .method("POST").uri("/v1/bus/approvals/appr-1/approve")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({"decided_by":"retry-operator", "decision_note":"replacement note"}).to_string())).unwrap()
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["approval"]["status"], "approving");
+        assert_eq!(result["approval"]["decided_by"], "original-operator");
+        assert_eq!(
+            result["approval"]["decided_at"],
+            fixture["uncertain"]["approval"]["decided_at"]
+        );
+        assert!(result["approval"]["decision_note"].is_null());
+        assert!(result["approval"]["produced_offset"].is_null());
+        assert_eq!(result["receipt"]["offset"], 0);
+        assert_eq!(backend.log_len(&topic.kafka_topic_name()), 1);
+        assert_eq!(faults.consumed(), 1);
+    }
+}
+
+#[tokio::test]
+async fn quota_contract_honors_disabled_creation_and_complete_updates() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../clients/contract-fixtures/quotas.json"
+    ))
+    .unwrap();
+    let app = build_app(build_test_state(vec![]));
+    let request = |method, uri: &str, body: &serde_json::Value| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let response = app
+        .clone()
+        .oneshot(request("POST", "/v1/quotas", &fixture["create"]))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for (field, expected) in fixture["create"].as_object().unwrap() {
+        assert_eq!(&created[field], expected, "create field {field}");
+    }
+    let path = format!("/v1/quotas/{}", created["id"].as_str().unwrap());
+    let response = app
+        .clone()
+        .oneshot(request("GET", &path, &serde_json::Value::Null))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let fetched: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(fetched["enabled"], false);
+    let response = app
+        .clone()
+        .oneshot(request("PUT", &path, &fixture["update"]))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(request("GET", &path, &serde_json::Value::Null))
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let updated: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for (field, expected) in fixture["update"].as_object().unwrap() {
+        if field == "labels" {
+            assert!(
+                updated.get(field).is_none(),
+                "empty labels are omitted in responses"
+            );
+        } else {
+            assert_eq!(&updated[field], expected, "update field {field}");
+        }
+    }
+    let response = app
+        .clone()
+        .oneshot(request("PUT", &path, &fixture["immutable_update"]))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let response = app
+        .oneshot(request("POST", "/v1/quotas", &fixture["legacy_create"]))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(legacy["enabled"], true);
+}
+
+#[tokio::test]
+async fn quota_updates_reject_zero_limits_without_mutating_the_policy() {
+    let app = build_app(build_test_state(vec![]));
+    let create = Request::builder()
+        .method("POST")
+        .uri("/v1/quotas")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "max_actions": 10,
+                "window": "daily",
+                "overage_behavior": "block"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(create).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let path = format!("/v1/quotas/{}", created["id"].as_str().unwrap());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(&path)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"max_actions":0}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = app
+        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let fetched: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(fetched["max_actions"], 10);
+}
+
+#[tokio::test]
+async fn quota_scope_updates_cannot_create_a_duplicate_policy() {
+    let app = build_app(build_test_state(vec![]));
+    let mut ids = Vec::new();
+    for per_principal in [false, true] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/quotas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "max_actions": 10,
+                            "window": "daily",
+                            "overage_behavior": "block",
+                            "per_principal": per_principal
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        ids.push(created["id"].as_str().unwrap().to_owned());
+    }
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/quotas/{}", ids[0]))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"per_principal":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn quota_creation_rejects_unknown_fields() {
+    let app = build_app(build_test_state(vec![]));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/quotas")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"max_actions":10,"window":"daily","overage_behavior":"block","enabeld":false}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn concurrent_duplicate_quota_creation_commits_one_indexed_policy() {
+    let app = build_app(build_test_state(vec![]));
+    let responses = futures::future::join_all((0..16).map(|_| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/quotas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"max_actions":10,"window":"daily","overage_behavior":"block"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    }))
+    .await;
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|status| **status == StatusCode::CREATED)
+            .count(),
+        1
+    );
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|status| **status == StatusCode::CONFLICT)
+            .count(),
+        15
+    );
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/quotas")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["quotas"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_quota_updates_merge_against_the_latest_version() {
+    let app = build_app(build_test_state(vec![]));
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/quotas")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"max_actions":10,"window":"daily","overage_behavior":"block"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let path = format!("/v1/quotas/{}", created["id"].as_str().unwrap());
+
+    let updates = futures::future::join_all(
+        [
+            ("{\"max_actions\":20}", app.clone()),
+            ("{\"enabled\":false}", app.clone()),
+        ]
+        .into_iter()
+        .map(|(body, app)| {
+            let path = path.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        }),
+    )
+    .await;
+    assert_eq!(updates, [StatusCode::OK, StatusCode::OK]);
+
+    let response = app
+        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let policy: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(policy["max_actions"], 20);
+    assert_eq!(policy["enabled"], false);
+}
+
+#[tokio::test]
+async fn concurrent_quota_delete_cannot_erase_a_new_index_entry() {
+    let app = build_app(build_test_state(vec![]));
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/quotas")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"max_actions":10,"window":"daily","overage_behavior":"block"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let delete_path = format!("/v1/quotas/{}", created["id"].as_str().unwrap());
+
+    let delete = app.clone().oneshot(
+        Request::builder()
+            .method("DELETE")
+            .uri(delete_path)
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let create = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/v1/quotas")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"provider":"email","max_actions":20,"window":"hourly","overage_behavior":"warn"}"#,
+            ))
+            .unwrap(),
+    );
+    let (deleted, created) = tokio::join!(delete, create);
+    assert_eq!(deleted.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(created.unwrap().status(), StatusCode::CREATED);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/quotas")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["quotas"][0]["provider"], "email");
+}
+
+#[tokio::test]
+async fn static_reload_and_api_create_share_one_versioned_quota_index() {
+    let state = build_test_state(vec![]);
+    let gateway = Arc::clone(&state.gateway);
+    let store = gateway.state_store().clone();
+    let app = build_app(state);
+    let now = Utc::now();
+    let static_policy = acteon_core::QuotaPolicy {
+        id: "static-email-quota".to_owned(),
+        namespace: "default".to_owned(),
+        tenant: "default".to_owned(),
+        provider: Some("email".to_owned()),
+        principal: None,
+        per_principal: false,
+        max_actions: 20,
+        window: acteon_core::QuotaWindow::Hourly,
+        overage_behavior: acteon_core::OverageBehavior::Warn,
+        enabled: true,
+        created_at: now,
+        updated_at: now,
+        description: None,
+        labels: std::collections::HashMap::from([(
+            acteon_server::quotas_loader::SOURCE_LABEL_KEY.to_owned(),
+            acteon_server::quotas_loader::SOURCE_LABEL_TOML.to_owned(),
+        )]),
+    };
+
+    let reload = acteon_server::quotas_loader::reconcile(vec![static_policy], &gateway, &store);
+    let create = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/v1/quotas")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"max_actions":10,"window":"daily","overage_behavior":"block"}"#,
+            ))
+            .unwrap(),
+    );
+    let (report, response) = tokio::join!(reload, create);
+    assert_eq!(report.unwrap().upserted, 1);
+    assert_eq!(response.unwrap().status(), StatusCode::CREATED);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/quotas")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(listed["count"], 2);
+    let providers: Vec<_> = listed["quotas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|policy| policy.get("provider").and_then(serde_json::Value::as_str))
+        .collect();
+    assert!(providers.contains(&None));
+    assert!(providers.contains(&Some("email")));
+}
+
+#[tokio::test]
+async fn static_quota_reload_scope_conflict_leaves_no_orphan_policy() {
+    let state = build_test_state(vec![]);
+    let gateway = Arc::clone(&state.gateway);
+    let store = gateway.state_store().clone();
+    let app = build_app(state);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/quotas")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"max_actions":10,"window":"daily","overage_behavior":"block"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let now = Utc::now();
+    let static_id = "conflicting-static-quota";
+    let static_policy = acteon_core::QuotaPolicy {
+        id: static_id.to_owned(),
+        namespace: "default".to_owned(),
+        tenant: "default".to_owned(),
+        provider: None,
+        principal: None,
+        per_principal: false,
+        max_actions: 20,
+        window: acteon_core::QuotaWindow::Hourly,
+        overage_behavior: acteon_core::OverageBehavior::Warn,
+        enabled: true,
+        created_at: now,
+        updated_at: now,
+        description: None,
+        labels: std::collections::HashMap::from([(
+            acteon_server::quotas_loader::SOURCE_LABEL_KEY.to_owned(),
+            acteon_server::quotas_loader::SOURCE_LABEL_TOML.to_owned(),
+        )]),
+    };
+
+    let error = acteon_server::quotas_loader::reconcile(vec![static_policy], &gateway, &store)
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("scope conflicts"),
+        "unexpected error: {error}"
+    );
+    let orphan_key = StateKey::new("_system", "_quotas", KeyKind::Quota, static_id);
+    assert_eq!(store.get(&orphan_key).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn quota_structured_windows_and_behaviors_match_native_client_contracts() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../clients/contract-fixtures/quotas.json"
+    ))
+    .unwrap();
+    for case in fixture["structured"].as_array().unwrap() {
+        let app = build_app(build_test_state(vec![]));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/quotas")
+                    .header("content-type", "application/json")
+                    .body(Body::from(case["wire_create"].to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/quotas/{}", created["id"].as_str().unwrap()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let fetched: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for (field, expected) in case["wire_response"].as_object().unwrap() {
+            if ["id", "created_at", "updated_at"].contains(&field.as_str()) {
+                continue;
+            }
+            assert_eq!(&created[field], expected, "created field {field}");
+            assert_eq!(&fetched[field], expected, "fetched field {field}");
+        }
+    }
+}
 
 #[tokio::test]
 async fn health_returns_200() {
@@ -574,7 +1361,7 @@ async fn dispatch_batch_unsigned_rejected_when_required() {
 async fn dispatch_batch_all_rejected_skips_dispatch() {
     // When every action fails verification, the gateway dispatch
     // call should be skipped entirely — no rules are evaluated and
-    // the read lock on the gateway RwLock is never acquired. Permits
+    // no gateway dispatch starts. Permits
     // on the dispatch semaphore *are* still taken before signing
     // runs (to bound CPU on Ed25519 verification), but they're
     // released as soon as this handler returns. The response still
@@ -641,6 +1428,178 @@ async fn list_rules_returns_rule_list() {
     assert_eq!(arr[0]["name"], "rule-b");
     assert_eq!(arr[1]["name"], "rule-a");
     assert_eq!(arr[1]["description"], "First rule");
+}
+
+#[tokio::test]
+async fn failed_rule_reload_retains_dispatch_policy() {
+    let state = build_test_state(vec![Rule::new(
+        "retain-policy",
+        Expr::Bool(true),
+        RuleAction::Suppress,
+    )]);
+    let app = build_app(state);
+    let directory =
+        std::env::temp_dir().join(format!("acteon-reload-http-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("broken.yaml"), "rules: [").unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rules/reload")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"directory": directory}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/dispatch")
+                .header("content-type", "application/json")
+                .body(Body::from(http_input(test_action()).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let outcome: acteon_core::ActionOutcome = serde_json::from_slice(&body).unwrap();
+    assert!(
+        matches!(outcome, acteon_core::ActionOutcome::Suppressed { rule } if rule == "retain-policy")
+    );
+}
+
+#[tokio::test]
+async fn blocked_provider_does_not_block_rule_update_or_read() {
+    struct PausedProvider {
+        entered: Arc<tokio::sync::Notify>,
+        resume: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl DynProvider for PausedProvider {
+        fn name(&self) -> &str {
+            "email"
+        }
+        async fn execute(&self, _: &Action) -> Result<ProviderResponse, ProviderError> {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            Ok(ProviderResponse::success(serde_json::json!({})))
+        }
+        async fn health_check(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+    }
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let mut state = build_test_state(vec![]);
+    let gateway = GatewayBuilder::new()
+        .state(Arc::new(MemoryStateStore::new()))
+        .lock(Arc::new(MemoryDistributedLock::new()))
+        .rules(vec![Rule::new(
+            "policy",
+            Expr::Bool(true),
+            RuleAction::Allow,
+        )])
+        .provider(Arc::new(PausedProvider {
+            entered: entered.clone(),
+            resume: resume.clone(),
+        }))
+        .build()
+        .unwrap();
+    state.gateway = Arc::new(gateway);
+    let app = build_app(state);
+    let dispatch_app = app.clone();
+    let dispatch = tokio::spawn(async move {
+        dispatch_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/dispatch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(http_input(test_action()).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    let update = tokio::time::timeout(
+        Duration::from_millis(250),
+        app.clone().oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/v1/rules/policy/enabled")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap(),
+        ),
+    )
+    .await;
+    let directory =
+        std::env::temp_dir().join(format!("acteon-concurrent-reload-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("rules.yaml"), "rules: []").unwrap();
+    let reload = tokio::time::timeout(
+        Duration::from_millis(250),
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rules/reload")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"directory": directory}).to_string(),
+                ))
+                .unwrap(),
+        ),
+    )
+    .await;
+    std::fs::remove_dir_all(directory).unwrap();
+    let read = tokio::time::timeout(
+        Duration::from_millis(250),
+        app.oneshot(
+            Request::builder()
+                .uri("/v1/rules")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await;
+    resume.notify_one();
+    assert_eq!(dispatch.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        reload
+            .expect("reload must not wait for a provider")
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        update
+            .expect("rule updates must not wait for a provider")
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        read.expect("unrelated reads must not wait for a provider")
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -726,7 +1685,7 @@ async fn set_rule_enabled_toggles() {
 
     // Verify the rule is actually disabled.
     {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         assert!(!gw.rules()[0].enabled);
     }
 
@@ -753,7 +1712,7 @@ async fn set_rule_enabled_toggles() {
 
     // Verify the rule is enabled again.
     {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         assert!(gw.rules()[0].enabled);
     }
 }
@@ -1284,7 +2243,7 @@ fn build_approval_state_with_providers(
 
     AppState {
         timeline: None,
-        gateway: Arc::new(RwLock::new(gw)),
+        gateway: Arc::new(gw),
         metrics,
         audit: None,
         analytics: None,
@@ -3642,7 +4601,7 @@ async fn seed_a2a_agent(state: &AppState, admin: acteon_core::AgentAdminState) {
         None,
     );
     let key = StateKey::new("agents", "acme", KeyKind::BusAgent, "planner-1");
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     gw.state_store()
         .set(&key, &serde_json::to_string(&agent).unwrap(), None)
         .await
@@ -4186,6 +5145,34 @@ async fn durable_dispatch_requires_grants_explicit_key_and_execution_mode() {
 // The checked inventory is exercised through the production router, not just
 // the permission evaluator. Invalid JSON proves rejection precedes extraction.
 #[tokio::test]
+async fn canonical_public_get_routes_preserve_head_behavior() {
+    let app = build_app(build_test_state(vec![]));
+    for route in acteon_server::api::routes::ROUTES
+        .iter()
+        .filter(|route| route.public && route.method == "GET")
+    {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri(route.path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(response.status(), StatusCode::NOT_FOUND, "{}", route.name);
+        assert_ne!(
+            response.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{}",
+            route.name
+        );
+    }
+}
+
+#[tokio::test]
 async fn executor_and_viewer_cannot_reach_any_control_plane_mutation() {
     for role in ["executor", "viewer"] {
         let app = build_app(build_test_state_with_auth_role(
@@ -4290,8 +5277,7 @@ async fn executor_rpc_cannot_bypass_rest_push_configuration_permissions() {
         assert!(
             state
                 .gateway
-                .read()
-                .await
+                .as_ref()
                 .state_store()
                 .scan_keys_by_kind(acteon_state::KeyKind::A2aTask)
                 .await
@@ -4506,8 +5492,7 @@ async fn executor_can_heartbeat_self_and_message_peer_without_registry_authority
     );
     let raw = state
         .gateway
-        .read()
-        .await
+        .as_ref()
         .state_store()
         .get(&acteon_state::StateKey::new(
             "operations",
@@ -4558,7 +5543,7 @@ async fn executor_a2a_submission_creates_a_real_durable_task() {
         .unwrap();
     let task: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(task["status"]["state"], "submitted");
-    let engine = acteon_gateway::TaskEngine::new(state.gateway.read().await.state_store().clone());
+    let engine = acteon_gateway::TaskEngine::new(state.gateway.as_ref().state_store().clone());
     let task_id = task["id"].as_str().unwrap();
     assert!(
         engine
@@ -4965,7 +5950,7 @@ async fn timeline_api_tenant_scope_and_revision_contract() {
         TimelineService::new(
             Arc::new(MemoryTimelineStore::default()),
             Arc::new(DiskLedger::open(&directory, 10_000_000).unwrap()),
-            state.gateway.read().await.state_store().clone(),
+            state.gateway.as_ref().state_store().clone(),
             TimelineConfig::default(),
             None,
         )

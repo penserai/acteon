@@ -264,7 +264,7 @@ pub async fn enqueue_task(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let task = WorkerTask::new_at(
         req.namespace.as_str(),
         req.tenant.as_str(),
@@ -309,7 +309,7 @@ pub async fn poll_queue(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .poll_worker_tasks(
             &req.namespace,
@@ -355,7 +355,7 @@ pub async fn heartbeat_task(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .heartbeat_worker_task(
             &req.namespace,
@@ -396,7 +396,7 @@ pub async fn complete_task(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .complete_worker_task(
             &req.namespace,
@@ -438,7 +438,7 @@ pub async fn fail_task(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .fail_worker_task(
             &req.namespace,
@@ -479,7 +479,7 @@ pub async fn get_task(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .get_worker_task(&params.namespace, &params.tenant, &task_id)
         .await
@@ -521,7 +521,7 @@ pub async fn list_tasks(
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
     let status = params.status.as_deref().and_then(parse_status);
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .list_worker_tasks(&params.namespace, &params.tenant, Some(&queue), status)
         .await

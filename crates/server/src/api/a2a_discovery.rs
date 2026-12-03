@@ -211,7 +211,7 @@ pub async fn put_agent_card(
         return response;
     }
     let store: Arc<dyn StateStore> = {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         gw.state_store().clone()
     };
     let raw = match serde_json::to_string(&card) {
@@ -253,7 +253,7 @@ pub async fn get_agent_card(
         return resp;
     }
     let store: Arc<dyn StateStore> = {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         gw.state_store().clone()
     };
     match load_card(&store, &namespace, &tenant, &agent_id).await {
@@ -280,7 +280,7 @@ pub async fn delete_agent_card(
         return response;
     }
     let store: Arc<dyn StateStore> = {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         gw.state_store().clone()
     };
     if let Err(e) = store
@@ -517,7 +517,7 @@ pub(crate) async fn resolve_tenant_card(
         return Ok(Some((*cached).clone()));
     }
     let store: Arc<dyn StateStore> = {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         gw.state_store().clone()
     };
     let entries = store

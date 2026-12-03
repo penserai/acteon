@@ -22,7 +22,10 @@ pub type StatePair = (Arc<dyn StateStore>, Arc<dyn DistributedLock>);
 #[allow(clippy::unused_async)]
 pub async fn create_state(config: &StateConfig) -> Result<StatePair, ServerError> {
     match config.backend.as_str() {
-        "memory" => Ok(create_memory(config.memory_sweep_interval_secs)),
+        "memory" => Ok(create_memory(
+            config.memory_sweep_interval_secs,
+            config.memory_sweep_max_records,
+        )),
         #[cfg(feature = "redis")]
         "redis" => create_redis(config),
         #[cfg(feature = "postgres")]
@@ -35,7 +38,7 @@ pub async fn create_state(config: &StateConfig) -> Result<StatePair, ServerError
     }
 }
 
-fn create_memory(sweep_interval_secs: u64) -> StatePair {
+fn create_memory(sweep_interval_secs: u64, sweep_max_records: usize) -> StatePair {
     let store = Arc::new(MemoryStateStore::new());
     let lock = Arc::new(MemoryDistributedLock::new());
 
@@ -47,6 +50,7 @@ fn create_memory(sweep_interval_secs: u64) -> StatePair {
             Arc::clone(&store),
             Arc::clone(&lock),
             Duration::from_secs(sweep_interval_secs),
+            sweep_max_records.max(1),
         );
     }
 
@@ -59,20 +63,29 @@ fn spawn_memory_sweeper(
     store: Arc<MemoryStateStore>,
     lock: Arc<MemoryDistributedLock>,
     interval: Duration,
+    max_records: usize,
 ) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         // The first tick fires immediately; skip it so the first real sweep
         // happens one interval in, by which point entries may have expired.
         ticker.tick().await;
+        let mut state_cursor = acteon_state_memory::MemoryStateSweepCursor::default();
+        let mut lock_cursor = None;
         loop {
             ticker.tick().await;
-            let entries = store.sweep_expired();
-            let locks = lock.sweep_expired();
-            if entries > 0 || locks > 0 {
+            let state = store.sweep_expired_bounded(&mut state_cursor, max_records);
+            let (locks_examined, locks, next_lock_cursor) =
+                lock.sweep_expired_bounded(lock_cursor.as_deref(), max_records);
+            lock_cursor = next_lock_cursor;
+            if state.removed > 0 || locks > 0 {
                 tracing::debug!(
-                    entries,
+                    entries = state.removed,
                     locks,
+                    state_examined = state.examined,
+                    locks_examined,
+                    state_complete = state.complete,
+                    locks_complete = lock_cursor.is_none(),
                     "memory backend swept TTL-expired entries and locks"
                 );
             }

@@ -30,7 +30,7 @@ pub async fn list_circuit_breakers(
     State(state): State<AppState>,
     axum::Extension(_identity): axum::Extension<CallerIdentity>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let Some(registry) = gw.circuit_breakers() else {
         return (
             StatusCode::NOT_FOUND,
@@ -97,7 +97,7 @@ pub async fn trip_circuit_breaker(
         );
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let Some(registry) = gw.circuit_breakers() else {
         return (
             StatusCode::NOT_FOUND,
@@ -162,7 +162,7 @@ pub async fn reset_circuit_breaker(
         );
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let Some(registry) = gw.circuit_breakers() else {
         return (
             StatusCode::NOT_FOUND,

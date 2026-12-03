@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use acteon_state::KeyKind;
 
@@ -12,22 +12,51 @@ impl BackgroundProcessor {
     /// was unavailable. Task rows hold the authoritative terminal state; the
     /// task engine derives a stable audit receipt from that state.
     pub(crate) async fn reconcile_task_terminal_audits(
-        &self,
+        &mut self,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let Some(audit) = &self.audit else {
             return Ok(());
         };
-        TaskEngine::new(self.state.clone())
+        let engine = TaskEngine::new(self.state.clone())
             .with_clock(self.clock.clone())
-            .with_audit(Arc::clone(audit))
-            .reconcile_terminal_audits()
-            .await?;
+            .with_audit(Arc::clone(audit));
+        let state = &self.state;
+        let started = tokio::time::Instant::now();
+        let mut tick = self.task_audit_scan.tick(self.config.recovery_budget)?;
+        let mut first_error = None;
+        let mut repaired = 0;
+        loop {
+            let row = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => break,
+                result = tick.next(|after, limit| async move {
+                    state.scan_keys_by_kind_page_bounded(KeyKind::A2aTask, after.as_deref(), limit).await
+                }) => result?,
+            };
+            let Some((key, _)) = row else {
+                break;
+            };
+            match engine.reconcile_terminal_audit_key(&key).await {
+                Ok(done) => repaired += usize::from(done),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        let counts = tick.stats();
+        debug!(worker = "task_terminal_audit", repaired, elapsed_ms = started.elapsed().as_millis(), records = counts.records,
+            examined = counts.examined, pages = counts.pages, backend_requests = counts.backend_requests,
+            exhausted = ?counts.exhausted, complete = counts.traversal_complete,
+            cancelled = self.shutdown.is_cancelled(), "task audit repair turn");
+        if let Some(error) = first_error {
+            return Err(error.into());
+        }
         Ok(())
     }
 
     /// Run the stale-task reaper.
     ///
-    /// Scans every A2A task row and transitions each **stale** task —
+    /// Traverses bounded A2A task pages and transitions each **stale** task —
     /// one sitting in a non-terminal state past its `working_ttl_ms`
     /// without recorded progress — to `Failed`. A zombie task that no
     /// producer is advancing would otherwise stay non-terminal
@@ -39,9 +68,8 @@ impl BackgroundProcessor {
     /// a task that recorded progress between the scan and the write is
     /// left untouched.
     pub(crate) async fn run_stale_task_reaper(
-        &self,
+        &mut self,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let now = self.clock.now();
         let mut engine = TaskEngine::new(self.state.clone()).with_clock(self.clock.clone());
         if let Some(audit) = &self.audit {
             engine = engine.with_audit(Arc::clone(audit));
@@ -49,12 +77,24 @@ impl BackgroundProcessor {
         if let Some(tx) = &self.stream_tx {
             engine = engine.with_stream_tx(tx.clone());
         }
-        let entries = self.state.scan_keys_by_kind(KeyKind::A2aTask).await?;
+        let state = &self.state;
+        let started = tokio::time::Instant::now();
+        let mut tick = self.stale_task_scan.tick(self.config.recovery_budget)?;
 
         let mut reaped = 0u64;
         let mut errors = 0u64;
 
-        for (key, raw_value) in entries {
+        loop {
+            let row = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => break,
+                result = tick.next(|after, limit| async move {
+                    state.scan_keys_by_kind_page_bounded(KeyKind::A2aTask, after.as_deref(), limit).await
+                }) => result?,
+            };
+            let Some((key, raw_value)) = row else {
+                break;
+            };
             // Rows may be legacy raw Tasks or private durable envelopes.
             let task = match decode_persisted_task(&raw_value) {
                 Ok(t) => t,
@@ -65,10 +105,15 @@ impl BackgroundProcessor {
             };
             // Cheap pre-filter on the scanned snapshot; the engine
             // re-checks against the fresh row before it commits.
+            let now = self.clock.now();
             if !task.is_stale_at(now) {
                 continue;
             }
             let scope = TaskScope::new(&task.namespace, &task.tenant);
+            if scope.task_key(&task.id).canonical() != key {
+                warn!(%key, "stale-task reaper: invalid task identity retained for repair");
+                continue;
+            }
             match engine.fail_if_stale(&scope, &task.id, now).await {
                 Ok(Some(t)) => {
                     reaped += 1;
@@ -98,9 +143,11 @@ impl BackgroundProcessor {
             }
         }
 
-        if reaped > 0 || errors > 0 {
-            info!(reaped, errors, "stale-task reaper cycle complete");
-        }
+        let counts = tick.stats();
+        debug!(worker = "stale_task", reaped, errors, elapsed_ms = started.elapsed().as_millis(), records = counts.records,
+            examined = counts.examined, pages = counts.pages, backend_requests = counts.backend_requests,
+            exhausted = ?counts.exhausted, complete = counts.traversal_complete,
+            cancelled = self.shutdown.is_cancelled(), "stale-task reaper turn");
 
         Ok(())
     }

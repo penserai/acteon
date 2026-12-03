@@ -210,7 +210,7 @@ pub async fn replay_action(
 
     let new_action_id = action.id.to_string();
     let caller = identity.to_caller();
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     let result = match gw.dispatch(action, Some(&caller)).await {
         Ok(_) => ReplayResult {
@@ -339,9 +339,8 @@ pub async fn replay_audit(
 
     let caller = identity.to_caller();
 
-    // Process replays concurrently with bounded parallelism. The gateway read
-    // lock is acquired per-dispatch (and released after each one) so rule
-    // reloads are not blocked for the entire batch.
+    // Process replays concurrently with bounded parallelism. Each dispatch
+    // captures its own immutable rule snapshot.
     let results: Vec<Option<ReplayResult>> = stream::iter(page.records)
         .map(|record| {
             let state = &state;
@@ -362,7 +361,7 @@ pub async fn replay_audit(
                 };
 
                 let new_action_id = action.id.to_string();
-                let gw = state.gateway.read().await;
+                let gw = state.gateway.as_ref();
                 let result = match gw.dispatch(action, Some(caller)).await {
                     Ok(_) => ReplayResult {
                         original_action_id: record.action_id.clone(),

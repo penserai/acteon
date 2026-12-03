@@ -1,0 +1,16 @@
+export const configFixture = {
+  server: { host: '127.0.0.1', port: 8080, shutdown_timeout_seconds: 30, external_url: null, max_sse_connections_per_tenant: null },
+  state: { backend: 'memory', has_url: false, prefix: null, region: null, table_name: null },
+  executor: { max_retries: null, timeout_seconds: null, max_concurrent: null, dlq_enabled: false },
+  rules: { directory: null, default_timezone: null },
+  audit: { enabled: false, backend: 'memory', has_url: false, prefix: '', ttl_seconds: 2592000, cleanup_interval_seconds: 3600, store_payload: true, redact: { enabled: false, field_count: 0, placeholder: '[REDACTED]' } },
+  auth: { enabled: false, config_path: null, watch: null },
+  rate_limit: { enabled: false, config_path: null, on_error: 'allow' },
+  llm_guardrail: { enabled: false, endpoint: 'https://api.openai.com/v1/chat/completions', model: 'gpt-4o-mini', has_api_key: false, policy: '', policy_keys: [], fail_open: true, timeout_seconds: null, temperature: null, max_tokens: null },
+  embedding: { enabled: false, endpoint: 'https://api.openai.com/v1/embeddings', model: 'text-embedding-3-small', has_api_key: false, timeout_seconds: 10, fail_open: true, topic_cache_capacity: 10000, topic_cache_ttl_seconds: 3600, text_cache_capacity: 1000, text_cache_ttl_seconds: 60 },
+  circuit_breaker: { enabled: false, failure_threshold: 5, success_threshold: 2, recovery_timeout_seconds: 60, provider_overrides: [] },
+  background: { enabled: false, enable_group_flush: true, enable_timeout_processing: true, enable_approval_retry: true, enable_scheduled_actions: false, group_flush_interval_seconds: 5, timeout_check_interval_seconds: 10, cleanup_interval_seconds: 60, scheduled_check_interval_seconds: 5 },
+  telemetry: { enabled: false, endpoint: 'http://localhost:4317', service_name: 'acteon', sample_ratio: 1.0, protocol: 'grpc', timeout_seconds: 10, resource_attribute_keys: [] },
+  chains: { max_concurrent_advances: 16, completed_chain_ttl_seconds: 604800, definitions: [] },
+  providers: [],
+}

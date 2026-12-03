@@ -573,7 +573,7 @@ pub async fn create_recurring(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
 
@@ -676,7 +676,7 @@ pub async fn list_recurring(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
 
@@ -777,7 +777,7 @@ pub async fn get_recurring(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
 
@@ -837,7 +837,7 @@ pub async fn update_recurring(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
 
@@ -1020,7 +1020,7 @@ pub async fn delete_recurring(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
 
@@ -1110,7 +1110,7 @@ pub async fn pause_recurring(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
 
@@ -1201,7 +1201,7 @@ pub async fn resume_recurring(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
 
@@ -1378,7 +1378,7 @@ pub async fn backfill_recurring(
     }
     let limit = req.limit.unwrap_or(100).clamp(1, 500);
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
 

@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 import { readFileSync } from 'node:fs'
 
 const fixture = JSON.parse(readFileSync(new URL('../../clients/contract-fixtures/agent-services.json', import.meta.url), 'utf8'))

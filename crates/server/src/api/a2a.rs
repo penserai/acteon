@@ -503,8 +503,8 @@ async fn method_list_tasks_v1(
 /// Build a Task Engine for one request from the gateway's state store,
 /// attaching the gateway's compliance-decorated audit store so A2A
 /// task transitions land on the same hash chain as action records.
-async fn task_engine(state: &AppState) -> TaskEngine {
-    let gw = state.gateway.read().await;
+fn task_engine(state: &AppState) -> TaskEngine {
+    let gw = state.gateway.as_ref();
     let mut engine = TaskEngine::new(gw.state_store().clone())
         .with_clock(gw.clock())
         .with_legacy_task_access();
@@ -728,7 +728,7 @@ async fn method_tasks_cancel(
         return Err(A2aError::task_not_cancelable(&params.id));
     }
     if let (Some(chain_id), Some(app)) = (task.chain_id.clone(), state) {
-        let gw = app.gateway.read().await;
+        let gw = app.gateway.as_ref();
         if let Err(e) = gw
             .cancel_chain(
                 &scope.namespace,
@@ -746,7 +746,7 @@ async fn method_tasks_cancel(
             );
             return Err(A2aError::internal("internal error"));
         }
-        drop(gw);
+
         // The chain IS canceled. The bridge hook attempted to project
         // Cancelled onto the task, but it is best-effort and may have
         // failed (CAS contention etc.). Ensure idempotently: try the
@@ -1436,7 +1436,7 @@ async fn load_caller_agent(
         KeyKind::BusAgent,
         agent_id.to_string(),
     );
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw.state_store().get(&key).await {
         Ok(Some(raw)) => serde_json::from_str::<Agent>(&raw).map(Some).map_err(|e| {
             (
@@ -2114,9 +2114,8 @@ async fn handle_v1_streaming_rpc(
 
     // Register before the send/fetch operation. A transition racing with the
     // initial snapshot remains buffered in this receiver and cannot be lost.
-    let gateway = state.gateway.read().await;
+    let gateway = state.gateway.as_ref();
     let rx = gateway.stream_tx().subscribe();
-    drop(gateway);
 
     let (task, close_on_interrupt) = match method {
         "SendStreamingMessage" => {
@@ -2240,7 +2239,7 @@ pub async fn a2a_rpc(
         return (status, version_header(), body).into_response();
     }
     let scope = TaskScope::new(&namespace, &tenant);
-    let engine = task_engine(&state).await;
+    let engine = task_engine(&state);
     let actor = if identity.id.is_empty() {
         identity.auth_method.as_str()
     } else {
@@ -2357,7 +2356,7 @@ pub async fn a2a_rest_message_send(
         return (status, version_header(), body).into_response();
     }
     let scope = TaskScope::new(&namespace, &tenant);
-    let engine = task_engine(&state).await;
+    let engine = task_engine(&state);
     let actor = if identity.id.is_empty() {
         identity.auth_method.as_str()
     } else {
@@ -2402,7 +2401,7 @@ pub async fn a2a_rest_task_get(
         return (status, version_header(), body).into_response();
     }
     let scope = TaskScope::new(&namespace, &tenant);
-    let engine = task_engine(&state).await;
+    let engine = task_engine(&state);
     let Some((mut task, version)) = (match engine.get_task_versioned(&scope, &id).await {
         Ok(task) => task,
         Err(error) => return rest_result(Err(error.into())),
@@ -2460,7 +2459,7 @@ pub async fn a2a_rest_task_cancel(
         )));
     };
     let scope = TaskScope::new(&namespace, &tenant);
-    let engine = task_engine(&state).await;
+    let engine = task_engine(&state);
     rest_result(
         method_tasks_cancel(
             Some(&state),
@@ -2503,7 +2502,7 @@ pub async fn a2a_task_events(
     // so a probe-then-subscribe race can't trick the endpoint into
     // returning an empty SSE stream for a non-existent task.
     let scope = TaskScope::new(&namespace, &tenant);
-    let engine = task_engine(&state).await;
+    let engine = task_engine(&state);
     match engine.get_task(&scope, &task_id).await {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -2545,9 +2544,8 @@ pub async fn a2a_task_events(
     // emitted between the existence check and the subscribe call are
     // not lost. `stream_tx().subscribe()` opens a new receiver per
     // request — bounded by tokio's broadcast channel capacity.
-    let gateway = state.gateway.read().await;
+    let gateway = state.gateway.as_ref();
     let rx = gateway.stream_tx().subscribe();
-    drop(gateway);
 
     // Filter is the same one `/v1/stream` understands: namespace +
     // action_type + action_id pins the stream to events from *this*

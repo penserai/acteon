@@ -18,7 +18,6 @@ use acteon_core::{ActionOutcome, ActionRequest};
 use acteon_gateway::GatewayBuilder;
 use acteon_state_memory::{MemoryDistributedLock, MemoryStateStore};
 use rcgen::{CertificateParams, KeyPair};
-use tokio::sync::RwLock;
 use tracing::info;
 
 // ---------------------------------------------------------------------------
@@ -110,7 +109,7 @@ fn write_certs_to_temp(bundle: &CertBundle) -> (String, String, String, String, 
 
 async fn run_tls_server(
     addr: SocketAddr,
-    gateway: Arc<RwLock<acteon_gateway::Gateway>>,
+    gateway: Arc<acteon_gateway::Gateway>,
     server_cert_path: &str,
     server_key_path: &str,
     client_ca_path: &str,
@@ -126,10 +125,10 @@ async fn run_tls_server(
 
     // Dispatch handler
     async fn dispatch(
-        axum::extract::State(gw): axum::extract::State<Arc<RwLock<acteon_gateway::Gateway>>>,
+        axum::extract::State(gw): axum::extract::State<Arc<acteon_gateway::Gateway>>,
         axum::Json(action): axum::Json<ActionRequest>,
     ) -> axum::response::Result<axum::Json<ActionOutcome>, axum::http::StatusCode> {
-        let gateway = gw.read().await;
+        let gateway = gw.as_ref();
         // This single-context TLS demo assigns ownership at its trusted boundary.
         let action = action.into_action(&acteon_core::TenantContext::new("default", "default"));
         match gateway.dispatch(action, None).await {
@@ -286,7 +285,7 @@ rules:
         .build()
         .expect("failed to build gateway");
 
-    let gateway = Arc::new(RwLock::new(gateway));
+    let gateway = Arc::new(gateway);
 
     info!("  State backend:  memory");
     info!("  Audit backend:  memory");

@@ -1,0 +1,137 @@
+{
+  "create": {
+    "max_actions": 42,
+    "window": "daily",
+    "overage_behavior": "block",
+    "enabled": false,
+    "per_principal": true,
+    "description": "Disabled quota",
+    "labels": {
+      "team": "ops"
+    }
+  },
+  "legacy_create": {
+    "provider": "email",
+    "max_actions": 100,
+    "window": "hourly",
+    "overage_behavior": "warn"
+  },
+  "update": {
+    "max_actions": 84,
+    "window": "hourly",
+    "overage_behavior": "warn",
+    "enabled": true,
+    "per_principal": false,
+    "description": "",
+    "labels": {}
+  },
+  "immutable_update": {
+    "principal": "different-caller"
+  },
+  "structured": [
+    {
+      "native_create": {
+        "max_actions": 7,
+        "window": "120",
+        "overage_behavior": "degrade:log",
+        "enabled": false,
+        "per_principal": true,
+        "description": "Structured quota",
+        "labels": {
+          "team": "ops"
+        }
+      },
+      "wire_create": {
+        "max_actions": 7,
+        "window": "120",
+        "overage_behavior": {
+          "degrade": {
+            "fallback_provider": "log"
+          }
+        },
+        "enabled": false,
+        "per_principal": true,
+        "description": "Structured quota",
+        "labels": {
+          "team": "ops"
+        }
+      },
+      "wire_response": {
+        "max_actions": 7,
+        "window": {
+          "custom": {
+            "seconds": 120
+          }
+        },
+        "overage_behavior": {
+          "degrade": {
+            "fallback_provider": "log"
+          }
+        },
+        "enabled": false,
+        "per_principal": true,
+        "description": "Structured quota",
+        "labels": {
+          "team": "ops"
+        },
+        "id": "quota-degrade",
+        "namespace": "default",
+        "tenant": "default",
+        "created_at": "2026-12-02T00:00:00Z",
+        "updated_at": "2026-12-02T00:00:00Z"
+      }
+    },
+    {
+      "native_create": {
+        "max_actions": 7,
+        "window": "120",
+        "overage_behavior": "notify:ops@example.com",
+        "enabled": false,
+        "per_principal": true,
+        "description": "Structured quota",
+        "labels": {
+          "team": "ops"
+        }
+      },
+      "wire_create": {
+        "max_actions": 7,
+        "window": "120",
+        "overage_behavior": {
+          "notify": {
+            "target": "ops@example.com"
+          }
+        },
+        "enabled": false,
+        "per_principal": true,
+        "description": "Structured quota",
+        "labels": {
+          "team": "ops"
+        }
+      },
+      "wire_response": {
+        "max_actions": 7,
+        "window": {
+          "custom": {
+            "seconds": 120
+          }
+        },
+        "overage_behavior": {
+          "notify": {
+            "target": "ops@example.com"
+          }
+        },
+        "enabled": false,
+        "per_principal": true,
+        "description": "Structured quota",
+        "labels": {
+          "team": "ops"
+        },
+        "id": "quota-notify",
+        "namespace": "default",
+        "tenant": "default",
+        "created_at": "2026-12-02T00:00:00Z",
+        "updated_at": "2026-12-02T00:00:00Z"
+      }
+    }
+  ]
+}

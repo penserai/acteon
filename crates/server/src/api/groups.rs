@@ -117,7 +117,7 @@ pub async fn list_groups(
         ));
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let group_manager = gw.group_manager();
 
     let pending = group_manager.list_pending_groups();
@@ -176,7 +176,7 @@ pub async fn get_group(
         ));
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let group_manager = gw.group_manager();
 
     match group_manager.get_group(&group_key) {
@@ -247,7 +247,7 @@ pub async fn flush_group(
         ));
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let group_manager = gw.group_manager();
 
     // Authorize against the group's own scope *before* mutating it. A group

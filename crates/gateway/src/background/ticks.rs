@@ -8,6 +8,7 @@ pub enum BackgroundJob {
     GroupFlush,
     Timeout,
     ChainAdvance,
+    PendingRepairs,
     ScheduledActions,
     RecurringActions,
     Retention,
@@ -21,10 +22,11 @@ pub enum BackgroundJob {
 
 impl BackgroundJob {
     /// Stable ordering for simultaneous ticks in the production polling loop.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::GroupFlush,
         Self::Timeout,
         Self::ChainAdvance,
+        Self::PendingRepairs,
         Self::ScheduledActions,
         Self::RecurringActions,
         Self::Retention,
@@ -44,6 +46,7 @@ impl BackgroundJob {
                 config.timeout_check_interval,
             ),
             Self::ChainAdvance => (config.enable_chain_advancement, config.chain_check_interval),
+            Self::PendingRepairs => (true, config.repair_interval),
             Self::ScheduledActions => (
                 config.enable_scheduled_actions,
                 config.scheduled_check_interval,
@@ -86,21 +89,29 @@ impl BackgroundProcessor {
         &mut self,
         job: BackgroundJob,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if job.period(&self.config).is_none() {
+        if self.shutdown.is_cancelled() || job.period(&self.config).is_none() {
             return Ok(());
         }
         match job {
+            BackgroundJob::PendingRepairs => {
+                let chains = self.process_chain_repair_tickets().await;
+                let history = if let Some(gateway) = &self.gateway {
+                    self.history_cleanup
+                        .tick(gateway, self.config.recovery_budget, &self.shutdown)
+                        .await
+                } else {
+                    Ok(())
+                };
+                chains?;
+                history?;
+            }
             BackgroundJob::GroupFlush => self.flush_ready_groups().await?,
             BackgroundJob::Timeout => self.process_timeouts().await?,
             BackgroundJob::ChainAdvance => {
                 // Try both independent duties even if the first fails.
                 let chains = self.advance_pending_chains().await;
                 let timers = if let Some(gw) = &self.gateway {
-                    gw.read()
-                        .await
-                        .process_due_workflow_timers()
-                        .await
-                        .map(|_| ())
+                    gw.as_ref().process_due_workflow_timers().await.map(|_| ())
                 } else {
                     Ok(())
                 };
@@ -111,8 +122,18 @@ impl BackgroundProcessor {
             BackgroundJob::RecurringActions => self.process_recurring_actions().await?,
             BackgroundJob::Retention => {
                 let retention = self.run_retention_reaper().await;
-                let pins = if let Some(gw) = &self.gateway {
-                    gw.read().await.gc_pinned_definitions().await.map(|_| ())
+                let gateway = self.gateway.clone();
+                let pins = if !self.shutdown.is_cancelled()
+                    && let Some(gateway) = gateway
+                {
+                    gateway
+                        .gc_pinned_definitions_bounded(
+                            &mut self.pinned_definition_gc,
+                            self.config.recovery_budget,
+                            &self.shutdown,
+                        )
+                        .await
+                        .map(|_| ())
                 } else {
                     Ok(())
                 };
@@ -121,24 +142,16 @@ impl BackgroundProcessor {
             }
             BackgroundJob::StaleTasks => self.run_stale_task_reaper().await?,
             BackgroundJob::TemplateSync => {
-                if let Some(gw) = &self.gateway {
-                    gw.read().await.sync_templates_from_store().await?;
-                }
+                self.sync_templates_from_store_bounded().await?;
             }
             BackgroundJob::SilenceSync => {
-                if let Some(gw) = &self.gateway {
-                    gw.read().await.sync_silences_from_store().await?;
-                }
+                self.sync_silences_from_store_bounded().await?;
             }
             BackgroundJob::TimeIntervalSync => {
-                if let Some(gw) = &self.gateway {
-                    gw.read().await.sync_time_intervals_from_store().await?;
-                }
+                self.sync_time_intervals_from_store_bounded().await?;
             }
             BackgroundJob::GroupSync => {
-                self.group_manager
-                    .sync_groups_from_store(self.state.as_ref(), self.payload_encryptor.as_deref())
-                    .await?;
+                self.sync_groups_from_store_bounded().await?;
             }
             BackgroundJob::Cleanup => Box::pin(self.run_cleanup()).await?,
         }

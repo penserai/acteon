@@ -33,6 +33,36 @@ impl Default for GroupManager {
 }
 
 impl GroupManager {
+    pub(crate) fn decode_sync_record(
+        &self,
+        key: &str,
+        raw_value: String,
+        encryptor: Option<&PayloadEncryptor>,
+    ) -> Option<EventGroup> {
+        let value = if let Some(encryptor) = encryptor {
+            encryptor.decrypt_str(&raw_value).unwrap_or(raw_value)
+        } else {
+            raw_value
+        };
+        let mut group = serde_json::from_str::<EventGroup>(&value)
+            .ok()
+            .or_else(|| parse_legacy_group(&value, self.clock.now()))?;
+        let parts: Vec<&str> = key.splitn(4, ':').collect();
+        if parts.len() == 4 {
+            if group.namespace.is_empty() {
+                parts[0].clone_into(&mut group.namespace);
+            }
+            if group.tenant.is_empty() {
+                parts[1].clone_into(&mut group.tenant);
+            }
+        }
+        Some(group)
+    }
+
+    pub(crate) fn replace_sync_snapshot(&self, snapshot: HashMap<String, EventGroup>) {
+        *self.groups.write() = snapshot;
+    }
+
     /// Create a new group manager.
     #[must_use]
     pub fn new() -> Self {

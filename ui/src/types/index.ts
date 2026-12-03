@@ -318,6 +318,7 @@ export interface ExecutionHistoryEvent {
 export interface ExecutionHistoryResponse {
   execution_id: string
   events: ExecutionHistoryEvent[]
+  next_cursor?: string
 }
 
 // ---- Chain Definitions ----
@@ -848,8 +849,8 @@ export interface ConfigResponse {
 
 // ---- Quotas ----
 
-export type QuotaWindow = 'hourly' | 'daily' | 'weekly' | 'monthly'
-export type OverageBehavior = 'block' | 'warn' | 'degrade' | 'notify'
+export type QuotaWindow = 'hourly' | 'daily' | 'weekly' | 'monthly' | { custom: { seconds: number } }
+export type OverageBehavior = 'block' | 'warn' | { degrade: { fallback_provider: string } } | { notify: { target: string } }
 
 export interface QuotaPolicy {
   id: string
@@ -889,7 +890,7 @@ export interface CreateQuotaRequest {
   principal?: string | null
   per_principal?: boolean
   max_actions: number
-  window: QuotaWindow
+  window: string
   overage_behavior: OverageBehavior
   enabled?: boolean
   description?: string | null
@@ -897,8 +898,9 @@ export interface CreateQuotaRequest {
 }
 
 export interface UpdateQuotaRequest {
+  per_principal?: boolean
   max_actions?: number
-  window?: QuotaWindow
+  window?: string
   overage_behavior?: OverageBehavior
   enabled?: boolean
   description?: string | null
@@ -1137,6 +1139,7 @@ export interface ExecutionSummary {
 
 export interface ListExecutionsResponse {
   executions: ExecutionSummary[]
+  next_cursor?: string
 }
 
 // ---- Workflows ----
@@ -1167,6 +1170,7 @@ export interface WorkflowExecutionSummary {
 
 export interface ListWorkflowExecutionsResponse {
   executions: WorkflowExecutionSummary[]
+  next_cursor?: string
 }
 
 export interface PrincipalIdentity {

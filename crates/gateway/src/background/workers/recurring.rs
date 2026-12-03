@@ -1,12 +1,10 @@
-use std::sync::atomic::Ordering;
-
 use tracing::{debug, info, warn};
 
-use acteon_state::{KeyKind, StateKey, recurring_active_counter_key};
+use acteon_state::{DueIndex, KeyKind, StateKey, recurring_active_counter_key};
 
 use super::super::{BackgroundProcessor, RecurringActionDueEvent};
 
-/// Number of recurring ticks between full reconciliation scans of the
+/// Number of recurring ticks between reconciliation traversals of the
 /// pending-recurring index. On every other tick the `recurring_active` gauge is
 /// refreshed from an O(1) read of the durable counter
 /// (`recurring_active_counter_key`), which is maintained incrementally on each
@@ -14,10 +12,10 @@ use super::super::{BackgroundProcessor, RecurringActionDueEvent};
 /// `DynamoDB`, was an unbounded full-table `Scan` whose RCU cost scaled with the
 /// entire keyspace rather than the recurring workload (issue #118).
 ///
-/// Tick 0 always reconciles, so the counter is seeded from ground truth at
-/// startup; the periodic re-scan thereafter self-heals any drift left by a
-/// crash between an index write and its counter bump. At the default 60s tick
-/// this reconciles roughly hourly — ~1.6% of the previous scan volume.
+/// Tick 0 starts a reconciliation, so small populations seed the counter at
+/// startup. Large populations continue from an opaque backend cursor on each
+/// subsequent tick until complete. Only then is the counter replaced with the
+/// accumulated truth. The next traversal starts after the configured cadence.
 const RECURRING_RECONCILE_EVERY_N_TICKS: u64 = 60;
 
 impl BackgroundProcessor {
@@ -27,38 +25,69 @@ impl BackgroundProcessor {
     ///
     /// Most ticks read the maintained durable counter (O(1) on every backend).
     /// Every [`RECURRING_RECONCILE_EVERY_N_TICKS`] ticks (and at startup) it
-    /// falls back to an authoritative full scan, which also resets the counter
-    /// to ground truth.
-    pub(crate) async fn refresh_recurring_active_gauge(&self) {
-        let tick = self.recurring_tick_count.fetch_add(1, Ordering::Relaxed);
-        // `is_multiple_of` is true for tick 0, so the very first tick reconciles
-        // (seeds the counter from a full scan) and then every Nth tick after.
-        let reconcile = tick.is_multiple_of(RECURRING_RECONCILE_EVERY_N_TICKS);
-
-        if reconcile {
+    /// starts an authoritative traversal. Each scheduling turn is constrained
+    /// by the shared recovery record/page/time budget.
+    pub(crate) async fn refresh_recurring_active_gauge(&mut self) {
+        let tick = self.recurring_tick_count;
+        self.recurring_tick_count = self.recurring_tick_count.wrapping_add(1);
+        if self.recurring_reconcile_active || tick.is_multiple_of(RECURRING_RECONCILE_EVERY_N_TICKS)
+        {
+            self.recurring_reconcile_active = true;
+            let state = &self.state;
             match self
-                .state
-                .scan_keys_by_kind(KeyKind::PendingRecurring)
-                .await
+                .recurring_reconcile_scan
+                .tick(self.config.recovery_budget)
             {
-                Ok(entries) => {
-                    let count = entries.len();
-                    // Reset the durable counter to the scanned truth so future
-                    // O(1) reads stay accurate.
-                    let _ = self
-                        .state
-                        .set(&recurring_active_counter_key(), &count.to_string(), None)
-                        .await;
-                    self.metrics
-                        .set_recurring_active(u64::try_from(count).unwrap_or(u64::MAX));
+                Ok(mut scan) => {
+                    loop {
+                        match scan
+                            .next(|after, limit| async move {
+                                state
+                                    .scan_keys_by_kind_page_bounded(
+                                        KeyKind::PendingRecurring,
+                                        after.as_deref(),
+                                        limit,
+                                    )
+                                    .await
+                            })
+                            .await
+                        {
+                            Ok(Some(_)) => {
+                                self.recurring_reconcile_count =
+                                    self.recurring_reconcile_count.saturating_add(1);
+                            }
+                            Ok(None) => break,
+                            Err(error) => {
+                                debug!(%error, "failed to reconcile recurring_active gauge");
+                                break;
+                            }
+                        }
+                    }
+                    let counts = scan.stats();
+                    if counts.traversal_complete {
+                        let count = self.recurring_reconcile_count;
+                        if let Err(error) = self
+                            .state
+                            .set(&recurring_active_counter_key(), &count.to_string(), None)
+                            .await
+                        {
+                            debug!(%error, "failed to persist reconciled recurring_active counter");
+                        }
+                        self.metrics
+                            .set_recurring_active(u64::try_from(count).unwrap_or(u64::MAX));
+                        self.recurring_reconcile_count = 0;
+                        self.recurring_reconcile_active = false;
+                        return;
+                    }
                 }
-                Err(e) => {
-                    debug!(error = %e, "failed to reconcile recurring_active gauge");
+                Err(error) => {
+                    debug!(%error, "invalid recurring reconciliation budget");
                 }
             }
-            return;
         }
 
+        // Until the traversal completes, publish the incrementally maintained
+        // value rather than a partial population count.
         match self.state.get(&recurring_active_counter_key()).await {
             Ok(Some(v)) => {
                 if let Ok(n) = v.parse::<i64>() {
@@ -91,9 +120,9 @@ impl BackgroundProcessor {
     /// removed from the pending index without dispatching.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn process_recurring_actions(
-        &self,
+        &mut self,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let Some(ref tx) = self.recurring_action_tx else {
+        let Some(tx) = self.recurring_action_tx.clone() else {
             return Ok(());
         };
 
@@ -102,14 +131,33 @@ impl BackgroundProcessor {
         self.refresh_recurring_active_gauge().await;
 
         let now = self.clock.now();
-        let now_ms = now.timestamp_millis();
-
-        let expired_keys = self.state.get_expired_timeouts(now_ms).await?;
-
-        let due_keys: Vec<String> = expired_keys
-            .into_iter()
-            .filter(|k| k.contains(":pending_recurring:"))
-            .collect();
+        let horizon = *self
+            .recurring_due_horizon
+            .get_or_insert_with(|| now.timestamp_millis());
+        let state = &self.state;
+        let mut tick = self.recurring_due_scan.tick(self.config.recovery_budget)?;
+        let mut due_keys = Vec::new();
+        loop {
+            let row = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => break,
+                result = tick.next(|after, limit| async move {
+                    state.scan_due_page_bounded(DueIndex::Timeout, horizon, after.as_deref(), limit).await
+                }) => result?,
+            };
+            let Some((key, _)) = row else { break };
+            if key.contains(":pending_recurring:") {
+                due_keys.push(key);
+            }
+        }
+        let counts = tick.stats();
+        if counts.traversal_complete {
+            self.recurring_due_horizon = None;
+        }
+        debug!(worker = "recurring_due", horizon, records = counts.records,
+            examined = counts.examined, pages = counts.pages,
+            backend_requests = counts.backend_requests, complete = counts.traversal_complete,
+            exhausted = ?counts.exhausted, "recurring due-index turn");
 
         if due_keys.is_empty() {
             return Ok(());

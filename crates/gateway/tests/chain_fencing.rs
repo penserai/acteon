@@ -340,7 +340,7 @@ async fn retention_cannot_delete_an_execution_reset_after_its_snapshot() {
         .fault
         .pause_next(
             KeyKind::Chain,
-            WriteOperation::CompareAndDelete,
+            WriteOperation::DeleteWithReceipt,
             FaultTiming::Before,
         )
         .unwrap();
@@ -354,6 +354,22 @@ async fn retention_cannot_delete_an_execution_reset_after_its_snapshot() {
     resume.send(()).unwrap();
     reap.await.unwrap();
     assert_eq!(f.chain(&id).await.status, ChainStatus::Running);
+    let receipts = f
+        .state
+        .scan_keys(
+            "ns",
+            "tenant",
+            KeyKind::Custom("exec_history_retention".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(receipts.iter().all(|(_, raw)| {
+        serde_json::from_str::<serde_json::Value>(raw)
+            .unwrap()
+            .get("policy")
+            .is_none()
+    }));
     f.gateway.advance_chain("ns", "tenant", &id).await.unwrap();
     f.clock.advance_to(Duration::from_secs(65)).unwrap();
     f.gateway.advance_chain("ns", "tenant", &id).await.unwrap();

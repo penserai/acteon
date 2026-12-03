@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 test.describe('Error States', () => {
   test('pages handle API errors gracefully - dashboard', async ({ page }) => {

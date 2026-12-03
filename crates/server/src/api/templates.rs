@@ -415,7 +415,7 @@ pub async fn create_template(
         return error_response(StatusCode::BAD_REQUEST, &e);
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     // Check for duplicate.
@@ -470,9 +470,8 @@ pub async fn create_template(
     let _ =
         acteon_state::bump_sync_version(state_store.as_ref(), acteon_state::SyncDomain::Templates)
             .await;
-    drop(gw);
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     gw.set_template(template.clone());
 
     let resp = template_to_response(&template);
@@ -497,7 +496,7 @@ pub async fn list_templates(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     ScopedQuery(params): ScopedQuery<ListTemplatesParams>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     let results = match state_store.scan_keys_by_kind(KeyKind::Template).await {
@@ -572,7 +571,7 @@ pub async fn get_template(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     match load_template(state_store.as_ref(), &id).await {
@@ -617,7 +616,7 @@ pub async fn update_template(
         return manage_forbidden();
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     let mut tpl = match load_template(state_store.as_ref(), &id).await {
@@ -665,9 +664,8 @@ pub async fn update_template(
     let _ =
         acteon_state::bump_sync_version(state_store.as_ref(), acteon_state::SyncDomain::Templates)
             .await;
-    drop(gw);
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     gw.set_template(tpl.clone());
 
     let resp = template_to_response(&tpl);
@@ -698,7 +696,7 @@ pub async fn delete_template(
         return manage_forbidden();
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     let tpl = match load_template(state_store.as_ref(), &id).await {
@@ -745,9 +743,8 @@ pub async fn delete_template(
     let _ =
         acteon_state::bump_sync_version(state_store.as_ref(), acteon_state::SyncDomain::Templates)
             .await;
-    drop(gw);
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     gw.remove_template(&tpl.namespace, &tpl.tenant, &tpl.name);
 
     StatusCode::NO_CONTENT.into_response()
@@ -788,7 +785,7 @@ pub async fn create_profile(
     }
 
     // Validate that all $ref templates exist.
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     for (field_name, field) in &req.fields {
         if let TemplateProfileField::Ref { template_ref } = field
             && !gw.template_exists(&req.namespace, &req.tenant, template_ref)
@@ -852,9 +849,8 @@ pub async fn create_profile(
     let _ =
         acteon_state::bump_sync_version(state_store.as_ref(), acteon_state::SyncDomain::Templates)
             .await;
-    drop(gw);
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     gw.set_template_profile(profile.clone());
 
     let resp = profile_to_response(&profile);
@@ -879,7 +875,7 @@ pub async fn list_profiles(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     ScopedQuery(params): ScopedQuery<ListTemplatesParams>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     let results = match state_store
@@ -952,7 +948,7 @@ pub async fn get_profile(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     match load_profile(state_store.as_ref(), &id).await {
@@ -997,7 +993,7 @@ pub async fn update_profile(
         return manage_forbidden();
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     let mut prof = match load_profile(state_store.as_ref(), &id).await {
@@ -1050,9 +1046,8 @@ pub async fn update_profile(
     let _ =
         acteon_state::bump_sync_version(state_store.as_ref(), acteon_state::SyncDomain::Templates)
             .await;
-    drop(gw);
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     gw.set_template_profile(prof.clone());
 
     let resp = profile_to_response(&prof);
@@ -1082,7 +1077,7 @@ pub async fn delete_profile(
         return manage_forbidden();
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
     let prof = match load_profile(state_store.as_ref(), &id).await {
@@ -1106,9 +1101,8 @@ pub async fn delete_profile(
     let _ =
         acteon_state::bump_sync_version(state_store.as_ref(), acteon_state::SyncDomain::Templates)
             .await;
-    drop(gw);
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     gw.remove_template_profile(&prof.namespace, &prof.tenant, &prof.name);
 
     StatusCode::NO_CONTENT.into_response()
@@ -1142,7 +1136,7 @@ pub async fn render_preview(
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     let Some(profile) = gw.template_profile_by_scope(&req.namespace, &req.tenant, &req.profile)
     else {
@@ -1200,9 +1194,9 @@ pub async fn reload_static_templates(
             "no static templates manifest configured ([server.templates].manifest_file is unset)",
         );
     };
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let state_store = gw.state_store().clone();
-    drop(gw);
+
     match crate::templates_loader::reload_from_file(&handle.path, &state.gateway, &state_store)
         .await
     {

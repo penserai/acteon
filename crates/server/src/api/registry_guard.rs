@@ -13,7 +13,7 @@ pub(super) async fn refuse_unjournaled_write(
     namespace: &str,
     tenant: &str,
 ) -> Option<Response> {
-    let store = state.gateway.read().await.state_store().clone();
+    let store = state.gateway.as_ref().state_store().clone();
     let key = StateKey::new(
         namespace,
         tenant,

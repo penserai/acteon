@@ -327,7 +327,6 @@ async fn explicit_api_key_header_supplies_context() {
 async fn real_app(auth: Arc<AuthProvider>, directory: &std::path::Path) -> Router {
     use acteon_audit::store::AuditStore;
     use acteon_server::api::AppState;
-    use tokio::sync::RwLock;
     let store = Arc::new(MemoryStateStore::new());
     let audit = Arc::new(acteon_audit_memory::MemoryAuditStore::new());
     let dlq = Arc::new(acteon_executor::DeadLetterQueue::new());
@@ -369,7 +368,7 @@ async fn real_app(auth: Arc<AuthProvider>, directory: &std::path::Path) -> Route
     );
     let state = AppState {
         timeline: Some(timeline),
-        gateway: Arc::new(RwLock::new(gw)),
+        gateway: Arc::new(gw),
         metrics,
         audit: Some(audit),
         analytics: None,

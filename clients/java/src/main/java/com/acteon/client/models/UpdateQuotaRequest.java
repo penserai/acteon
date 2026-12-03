@@ -2,6 +2,9 @@ package com.acteon.client.models;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.annotation.JsonSerialize;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
+import java.util.Map;
 
 /**
  * Request to update a quota policy.
@@ -16,6 +19,8 @@ public class UpdateQuotaRequest {
     private String window;
 
     @JsonProperty("overage_behavior")
+    @JsonSerialize(using = QuotaWire.BehaviorSerializer.class)
+    @JsonDeserialize(using = QuotaWire.BehaviorDeserializer.class)
     private String overageBehavior;
 
     @JsonProperty("description")
@@ -23,6 +28,17 @@ public class UpdateQuotaRequest {
 
     @JsonProperty("enabled")
     private Boolean enabled;
+
+    @JsonProperty("per_principal")
+    private Boolean perPrincipal;
+
+    @JsonProperty("labels")
+    private Map<String, String> labels;
+
+    public Boolean getPerPrincipal() { return perPrincipal; }
+    public void setPerPrincipal(Boolean perPrincipal) { this.perPrincipal = perPrincipal; }
+    public Map<String, String> getLabels() { return labels; }
+    public void setLabels(Map<String, String> labels) { this.labels = labels; }
 
     public UpdateQuotaRequest() {}
 

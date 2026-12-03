@@ -6,6 +6,9 @@ use crate::{ActeonClient, Error};
 /// Request to create a quota policy.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct CreateQuotaRequest {
+    /// Whether this quota is active. Omission defaults to true on the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     /// Optional provider scope. When omitted, the policy is
     /// generic and counts every dispatch for the tenant. When set,
     /// only dispatches to the named provider count against this
@@ -25,9 +28,14 @@ pub struct CreateQuotaRequest {
     pub per_principal: bool,
     /// Maximum number of actions allowed in the window.
     pub max_actions: u64,
-    /// Time window (e.g., "1h", "24h", "7d").
+    /// Time window: hourly, daily, weekly, monthly, or seconds as a string.
     pub window: String,
-    /// Behavior when quota is exceeded: "reject" or "warn".
+    /// Behavior: `block`, `warn`, `degrade:PROVIDER`, or `notify:TARGET`.
+    /// Parameterized behaviors serialize to the server's structured enum.
+    #[serde(
+        serialize_with = "serialize_behavior",
+        deserialize_with = "deserialize_behavior"
+    )]
     pub overage_behavior: String,
     /// Optional description.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,6 +56,11 @@ pub struct UpdateQuotaRequest {
     pub window: Option<String>,
     /// Updated overage behavior.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        serialize_with = "serialize_optional_behavior",
+        deserialize_with = "deserialize_optional_behavior"
+    )]
     pub overage_behavior: Option<String>,
     /// Updated description.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,9 +95,17 @@ pub struct QuotaPolicy {
     pub per_principal: bool,
     /// Maximum number of actions allowed in the window.
     pub max_actions: u64,
-    /// Time window (e.g., "1h", "24h", "7d").
+    /// Time window: hourly, daily, weekly, monthly, or seconds as a string.
+    #[serde(
+        serialize_with = "serialize_window",
+        deserialize_with = "deserialize_window"
+    )]
     pub window: String,
     /// Behavior when quota is exceeded.
+    #[serde(
+        serialize_with = "serialize_behavior",
+        deserialize_with = "deserialize_behavior"
+    )]
     pub overage_behavior: String,
     /// Whether the quota is currently enabled.
     pub enabled: bool,
@@ -123,11 +144,95 @@ pub struct QuotaUsage {
     /// Remaining actions in the current window.
     pub remaining: u64,
     /// Time window.
+    #[serde(
+        serialize_with = "serialize_window",
+        deserialize_with = "deserialize_window"
+    )]
     pub window: String,
     /// When the current window resets (ISO 8601).
     pub resets_at: String,
     /// Overage behavior.
+    #[serde(
+        serialize_with = "serialize_behavior",
+        deserialize_with = "deserialize_behavior"
+    )]
     pub overage_behavior: String,
+}
+
+// Preserve the native client's existing string fields while representing all
+// server enum variants on the wire. The same shorthand is used by CLI flags.
+fn behavior_wire(value: &str) -> serde_json::Value {
+    match value.split_once(':') {
+        Some(("degrade", provider)) => {
+            serde_json::json!({"degrade": {"fallback_provider": provider}})
+        }
+        Some(("notify", target)) => serde_json::json!({"notify": {"target": target}}),
+        _ => serde_json::Value::String(value.into()),
+    }
+}
+
+fn behavior_native(value: serde_json::Value) -> Result<String, serde_json::Error> {
+    if let serde_json::Value::String(value) = value {
+        return Ok(value);
+    }
+    let behavior: acteon_core::OverageBehavior = serde_json::from_value(value)?;
+    Ok(match behavior {
+        acteon_core::OverageBehavior::Block => "block".into(),
+        acteon_core::OverageBehavior::Warn => "warn".into(),
+        acteon_core::OverageBehavior::Degrade { fallback_provider } => {
+            format!("degrade:{fallback_provider}")
+        }
+        acteon_core::OverageBehavior::Notify { target } => format!("notify:{target}"),
+    })
+}
+
+fn serialize_behavior<S: serde::Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    behavior_wire(value).serialize(serializer)
+}
+
+fn deserialize_behavior<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    behavior_native(serde_json::Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+}
+
+#[allow(clippy::ref_option)]
+fn serialize_optional_behavior<S: serde::Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value.as_deref().map(behavior_wire).serialize(serializer)
+}
+
+fn deserialize_optional_behavior<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::<serde_json::Value>::deserialize(deserializer)?
+        .map(behavior_native)
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
+
+fn serialize_window<S: serde::Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    match value.parse::<u64>() {
+        Ok(seconds) => acteon_core::QuotaWindow::Custom { seconds }.serialize(serializer),
+        Err(_) => value.serialize(serializer),
+    }
+}
+
+fn deserialize_window<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if let serde_json::Value::String(value) = value {
+        return Ok(value);
+    }
+    let window: acteon_core::QuotaWindow =
+        serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+    Ok(match window {
+        acteon_core::QuotaWindow::Custom { seconds } => seconds.to_string(),
+        other => other.to_string(),
+    })
 }
 
 impl ActeonClient {
@@ -323,5 +428,58 @@ impl ActeonClient {
                 message: "Failed to get quota usage".to_string(),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn quota_requests_preserve_false_flags_and_empty_replacements() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../clients/contract-fixtures/quotas.json"
+        ))
+        .unwrap();
+        let create: CreateQuotaRequest = serde_json::from_value(fixture["create"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(create).unwrap(), fixture["create"]);
+        let update: UpdateQuotaRequest = serde_json::from_value(fixture["update"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(update).unwrap(), fixture["update"]);
+        for case in fixture["structured"].as_array().unwrap() {
+            let create: CreateQuotaRequest =
+                serde_json::from_value(case["native_create"].clone()).unwrap();
+            assert_eq!(serde_json::to_value(create).unwrap(), case["wire_create"]);
+            let decoded: CreateQuotaRequest =
+                serde_json::from_value(case["wire_create"].clone()).unwrap();
+            assert_eq!(
+                decoded.overage_behavior,
+                case["native_create"]["overage_behavior"].as_str().unwrap()
+            );
+            let policy: QuotaPolicy =
+                serde_json::from_value(case["wire_response"].clone()).unwrap();
+            assert_eq!(policy.window, "120");
+            assert_eq!(policy.overage_behavior, decoded.overage_behavior);
+            let encoded = serde_json::to_value(policy).unwrap();
+            for (field, expected) in case["wire_response"].as_object().unwrap() {
+                assert_eq!(&encoded[field], expected, "response field {field}");
+            }
+            let update = UpdateQuotaRequest {
+                overage_behavior: Some(decoded.overage_behavior),
+                ..Default::default()
+            };
+            assert_eq!(
+                serde_json::to_value(update).unwrap()["overage_behavior"],
+                case["wire_create"]["overage_behavior"]
+            );
+        }
+        let legacy: CreateQuotaRequest =
+            serde_json::from_value(fixture["legacy_create"].clone()).unwrap();
+        assert!(legacy.enabled.is_none());
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("enabled")
+                .is_none()
+        );
     }
 }

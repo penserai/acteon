@@ -40,6 +40,9 @@ pub struct ExecutionSummary {
 pub struct ListExecutionsResponse {
     /// Matching executions, most recently started first.
     pub executions: Vec<ExecutionSummary>,
+    /// Opaque continuation when more index rows remain.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 /// One event in an execution's history log.
@@ -64,6 +67,9 @@ pub struct ExecutionHistoryResponse {
     pub execution_id: String,
     /// Ordered history events.
     pub events: Vec<ExecutionHistoryEvent>,
+    /// Opaque continuation when more history rows remain.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 /// Filters for listing executions.
@@ -81,6 +87,8 @@ pub struct ExecutionListOptions {
     pub attr: Option<String>,
     /// Maximum number of executions to return.
     pub limit: Option<usize>,
+    /// Opaque continuation from the preceding response.
+    pub cursor: Option<String>,
 }
 
 impl ActeonClient {
@@ -108,6 +116,9 @@ impl ActeonClient {
         }
         if let Some(limit) = options.limit {
             query.push(("limit", limit.to_string()));
+        }
+        if let Some(ref cursor) = options.cursor {
+            query.push(("cursor", cursor.clone()));
         }
 
         let response = self

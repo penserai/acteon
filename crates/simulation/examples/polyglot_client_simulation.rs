@@ -27,7 +27,6 @@ use acteon_provider::DynProvider;
 use acteon_simulation::prelude::*;
 use acteon_state_memory::{MemoryDistributedLock, MemoryStateStore};
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
 use tracing::info;
 
 /// Server handle that can be stopped
@@ -54,8 +53,8 @@ impl TestServer {
             .executor_config(ExecutorConfig::default())
             .build()?;
 
-        let gateway = Arc::new(RwLock::new(gateway));
-        let metrics = gateway.read().await.metrics_arc();
+        let gateway = Arc::new(gateway);
+        let metrics = gateway.as_ref().metrics_arc();
 
         // Create app state
         let app_state = acteon_server::api::AppState {

@@ -1154,6 +1154,24 @@ export function updateRecurringActionToRequest(action: UpdateRecurringAction): R
 // Quota Types
 // =============================================================================
 
+function quotaBehaviorToApi(value: string): unknown {
+  if (value.startsWith("degrade:")) return { degrade: { fallback_provider: value.slice(8) } };
+  if (value.startsWith("notify:")) return { notify: { target: value.slice(7) } };
+  return value;
+}
+
+function parseQuotaBehavior(value: unknown): string {
+  if (typeof value === "string") return value;
+  const behavior = value as { degrade?: { fallback_provider: string }; notify?: { target: string } };
+  if (behavior.degrade) return `degrade:${behavior.degrade.fallback_provider}`;
+  if (behavior.notify) return `notify:${behavior.notify.target}`;
+  throw new TypeError("Unsupported quota behavior");
+}
+
+function parseQuotaWindow(value: unknown): string {
+  return typeof value === "string" ? value : String((value as { custom: { seconds: number } }).custom.seconds);
+}
+
 /** Request to create a quota policy.
  *
  * Omit ``provider`` (or pass ``undefined``) for a generic tenant-wide
@@ -1162,6 +1180,8 @@ export function updateRecurringActionToRequest(action: UpdateRecurringAction): R
  * policies may coexist for the same ``(namespace, tenant)``.
  */
 export interface CreateQuotaRequest {
+  /** Omission defaults to enabled on the server. */
+  enabled?: boolean;
   provider?: string;
   /** Caller-id scope. When set, only dispatches by that principal count against the policy. */
   principal?: string;
@@ -1176,8 +1196,9 @@ export interface CreateQuotaRequest {
 
 /** Convert a CreateQuotaRequest to the API request format. */
 export function createQuotaRequestToApi(req: CreateQuotaRequest): Record<string, unknown> {
-  const result: Record<string, unknown> = {max_actions: req.maxActions, window: req.window, overage_behavior: req.overageBehavior
+  const result: Record<string, unknown> = {max_actions: req.maxActions, window: req.window, overage_behavior: quotaBehaviorToApi(req.overageBehavior)
   };
+  if (req.enabled !== undefined) result.enabled = req.enabled;
   if (req.provider !== undefined) result.provider = req.provider;
   if (req.principal !== undefined) result.principal = req.principal;
   if (req.perPrincipal !== undefined) result.per_principal = req.perPrincipal;
@@ -1188,6 +1209,8 @@ export function createQuotaRequestToApi(req: CreateQuotaRequest): Record<string,
 
 /** Request to update a quota policy. */
 export interface UpdateQuotaRequest {
+  perPrincipal?: boolean;
+  labels?: Record<string, string>;
   maxActions?: number;
   window?: string;
   overageBehavior?: string;
@@ -1201,9 +1224,11 @@ export function updateQuotaRequestToApi(req: UpdateQuotaRequest): Record<string,
   };
   if (req.maxActions !== undefined) result.max_actions = req.maxActions;
   if (req.window !== undefined) result.window = req.window;
-  if (req.overageBehavior !== undefined) result.overage_behavior = req.overageBehavior;
+  if (req.overageBehavior !== undefined) result.overage_behavior = quotaBehaviorToApi(req.overageBehavior);
   if (req.description !== undefined) result.description = req.description;
   if (req.enabled !== undefined) result.enabled = req.enabled;
+  if (req.perPrincipal !== undefined) result.per_principal = req.perPrincipal;
+  if (req.labels !== undefined) result.labels = req.labels;
   return result;
 }
 
@@ -1238,8 +1263,8 @@ export function parseQuotaPolicy(data: Record<string, unknown>): QuotaPolicy {
     principal: data.principal as string | undefined,
     perPrincipal: (data.per_principal as boolean | undefined) ?? false,
     maxActions: data.max_actions as number,
-    window: data.window as string,
-    overageBehavior: data.overage_behavior as string,
+    window: parseQuotaWindow(data.window),
+    overageBehavior: parseQuotaBehavior(data.overage_behavior),
     enabled: data.enabled as boolean,
     createdAt: data.created_at as string,
     updatedAt: data.updated_at as string,
@@ -1283,9 +1308,9 @@ export function parseQuotaUsage(data: Record<string, unknown>): QuotaUsage {
     used: data.used as number,
     limit: data.limit as number,
     remaining: data.remaining as number,
-    window: data.window as string,
+    window: parseQuotaWindow(data.window),
     resetsAt: data.resets_at as string,
-    overageBehavior: data.overage_behavior as string,
+    overageBehavior: parseQuotaBehavior(data.overage_behavior),
   };
 }
 

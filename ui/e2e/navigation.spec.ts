@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test'
+import { test, expect, type Page } from './fixtures'
 
 /** On mobile viewports the sidebar is behind a hamburger menu. Open it first. */
 async function ensureSidebarVisible(page: Page) {

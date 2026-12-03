@@ -1,9 +1,8 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
+
+test.use({ apiKey: 'tenant-a-key' })
 
 test('dashboard stream sends credentials and reconnects after a credential change', async ({ page }) => {
-  await page.addInitScript(() => {
-    if (!localStorage.getItem('acteon-token')) localStorage.setItem('acteon-token', 'tenant-a-key')
-  })
   await page.route('**/v1/auth/identity', route => route.fulfill({ json: {
     credential_id: 'viewer', auth_method: 'api_key', role: 'viewer', principal: null,
     scope: { namespace: 'payments', tenant: route.request().headers().authorization?.endsWith('tenant-b-key') ? 'b' : 'a' },

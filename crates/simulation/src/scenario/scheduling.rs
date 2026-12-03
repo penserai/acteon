@@ -187,12 +187,12 @@ async fn deployment(
         )
         .await
         .map_err(error)?;
-    let gateway = Arc::new(tokio::sync::RwLock::new(recovered));
+    let gateway = Arc::new(recovered);
     let (mut worker, _shutdown) = BackgroundProcessorBuilder::new()
         .clock(clock.clone())
         .state(store)
-        .group_manager(gateway.read().await.group_manager())
-        .metrics(gateway.read().await.metrics_arc())
+        .group_manager(gateway.as_ref().group_manager())
+        .metrics(gateway.as_ref().metrics_arc())
         .gateway(gateway.clone())
         .config(BackgroundConfig {
             enable_template_sync: false,
@@ -206,8 +206,7 @@ async fn deployment(
         .await
         .map_err(error)?;
     let before = gateway
-        .read()
-        .await
+        .as_ref()
         .get_workflow_execution("durable", "alice", &execution.execution_id)
         .await
         .map_err(error)?
@@ -217,7 +216,7 @@ async fn deployment(
         .tick(BackgroundJob::ChainAdvance)
         .await
         .map_err(error)?;
-    let gateway = gateway.read().await;
+    let gateway = gateway.as_ref();
     let resumed = gateway
         .get_workflow_execution("durable", "alice", &execution.execution_id)
         .await

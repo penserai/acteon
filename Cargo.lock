@@ -675,6 +675,7 @@ dependencies = [
  "opentelemetry_sdk",
  "proptest",
  "rcgen",
+ "redis",
  "reqwest 0.12.28",
  "rustls",
  "serde",
@@ -786,6 +787,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -844,6 +846,7 @@ dependencies = [
  "async-trait",
  "deadpool-redis",
  "redis",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

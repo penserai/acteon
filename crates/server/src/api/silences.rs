@@ -266,7 +266,7 @@ pub async fn create_silence(
         return error_response(StatusCode::BAD_REQUEST, &e);
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     if let Err(e) = gw.persist_silence(&silence).await {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
@@ -325,7 +325,7 @@ pub async fn list_silences(
         .allowed_tenants()
         .map(|t| t.iter().map(|s| (*s).to_owned()).collect());
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let now = Utc::now();
     let all = gw.list_silences(params.namespace.as_deref(), tenant.as_deref());
 
@@ -373,7 +373,7 @@ pub async fn get_silence(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let silence = match gw.get_silence(&id).await {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -427,7 +427,7 @@ pub async fn update_silence(
         );
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let mut silence = match gw.get_silence(&id).await {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -498,7 +498,7 @@ pub async fn delete_silence(
         );
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let mut silence = match gw.get_silence(&id).await {
         Ok(Some(s)) => s,
         Ok(None) => {

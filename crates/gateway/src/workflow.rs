@@ -29,7 +29,8 @@ use crate::error::GatewayError;
 use crate::gateway::Gateway;
 
 /// State-store kind for workflow execution records.
-const WORKFLOW_EXEC_KIND: &str = "workflow_exec";
+pub(crate) const WORKFLOW_EXEC_KIND: &str = "workflow_exec";
+pub(crate) const WORKFLOW_LISTING_KIND: &str = "workflow_listing";
 /// State-store kind for due workflow timers (value = fire time in ms).
 const WORKFLOW_TIMER_KIND: &str = "workflow_timer";
 
@@ -47,7 +48,19 @@ pub struct WorkflowFilter {
     pub status: Option<WorkflowStatus>,
     /// Maximum number of executions to return (default 200).
     pub limit: Option<usize>,
+    /// Opaque continuation returned by the preceding page.
+    pub cursor: Option<String>,
 }
+
+#[derive(Debug, Clone)]
+pub struct WorkflowPage {
+    pub executions: Vec<WorkflowExecution>,
+    pub next_cursor: Option<String>,
+    pub examined: usize,
+}
+
+const MAX_WORKFLOW_QUERY_LIMIT: usize = 200;
+const MAX_WORKFLOW_QUERY_EXAMINED: usize = 1_000;
 
 /// Cross-execution effects applied after releasing the local lock.
 enum FollowUp {
@@ -80,6 +93,37 @@ fn timer_key(namespace: &str, tenant: &str, execution_id: &str) -> StateKey {
 }
 
 impl Gateway {
+    fn workflow_listing_key(exec: &WorkflowExecution) -> StateKey {
+        let rank =
+            u64::try_from(i128::from(i64::MAX) - i128::from(exec.created_at.timestamp_millis()))
+                .expect("the full signed timestamp range maps into u64");
+        StateKey::new(
+            exec.namespace.as_str(),
+            exec.tenant.as_str(),
+            KeyKind::Custom(WORKFLOW_LISTING_KIND.into()),
+            format!("{rank:020}:{}", exec.execution_id),
+        )
+    }
+
+    pub(crate) async fn repair_workflow_listing_index(
+        &self,
+        exec: &WorkflowExecution,
+    ) -> Result<(), GatewayError> {
+        let ttl = exec
+            .history_retention
+            .as_ref()
+            .filter(|marker| marker.applied)
+            .map(|marker| crate::execution::retention::remaining(marker, self.clock.now()));
+        self.state
+            .set(
+                &Self::workflow_listing_key(exec),
+                exec.execution_id.as_str(),
+                ttl,
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Start a new workflow execution and enqueue its first continuation
     /// task on the worker queue.
     pub async fn start_workflow(
@@ -167,7 +211,9 @@ impl Gateway {
         // from resetting an existing workflow or creating duplicate history.
         let task = self.build_continuation_task(&exec);
         exec.current_task_id = Some(task.task_id.clone());
-        self.persist_workflow(&mut exec, None).await?;
+        self.persist_workflow(&mut exec).await?;
+        self.initialize_execution_history(&exec.namespace, &exec.tenant, &exec.execution_id)
+            .await?;
 
         self.append_execution_history(
             namespace,
@@ -257,7 +303,7 @@ impl Gateway {
                 execution_id: child_id.clone(),
                 parent_close_policy,
             });
-            self.persist_workflow(&mut parent, None).await?;
+            self.persist_workflow(&mut parent).await?;
             self.append_execution_history(
                 namespace,
                 tenant,
@@ -272,6 +318,13 @@ impl Gateway {
 
             // Persist + enqueue the child while still under the parent lock:
             // the child is brand new, so no other actor can contend on it.
+            // Persist before enqueue, mirroring start_workflow: the parent
+            // lock does not cover the child's settle path.
+            let task = self.build_continuation_task(&child);
+            child.current_task_id = Some(task.task_id.clone());
+            self.persist_workflow(&mut child).await?;
+            self.initialize_execution_history(&child.namespace, &child.tenant, &child_id)
+                .await?;
             self.append_execution_history(
                 namespace,
                 tenant,
@@ -284,11 +337,6 @@ impl Gateway {
                 None,
             )
             .await;
-            // Persist before enqueue, mirroring start_workflow: the parent
-            // lock does not cover the child's settle path.
-            let task = self.build_continuation_task(&child);
-            child.current_task_id = Some(task.task_id.clone());
-            self.persist_workflow(&mut child, None).await?;
             self.enqueue_worker_task(task).await?;
             Ok((child_id, true))
         }
@@ -323,38 +371,68 @@ impl Gateway {
         tenant: &str,
         filter: &WorkflowFilter,
     ) -> Result<Vec<WorkflowExecution>, GatewayError> {
-        let entries = self
-            .state
-            .scan_keys(
-                namespace,
-                tenant,
-                KeyKind::Custom(WORKFLOW_EXEC_KIND.into()),
-                None,
-            )
-            .await?;
+        Ok(self
+            .list_workflow_executions_page(namespace, tenant, filter)
+            .await?
+            .executions)
+    }
+
+    pub async fn list_workflow_executions_page(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        filter: &WorkflowFilter,
+    ) -> Result<WorkflowPage, GatewayError> {
+        let limit = filter
+            .limit
+            .unwrap_or(MAX_WORKFLOW_QUERY_LIMIT)
+            .clamp(1, MAX_WORKFLOW_QUERY_LIMIT);
         let mut executions = Vec::new();
-        for (_, raw) in entries {
-            let Ok(json) = self.decrypt_state_value(&raw) else {
-                continue;
-            };
-            let Ok(exec) = serde_json::from_str::<WorkflowExecution>(&json) else {
-                continue;
-            };
-            if filter
-                .workflow
-                .as_deref()
-                .is_some_and(|w| exec.workflow != w)
-            {
-                continue;
+        let mut cursor = filter.cursor.clone();
+        let mut examined = 0usize;
+        loop {
+            if executions.len() >= limit || examined >= MAX_WORKFLOW_QUERY_EXAMINED {
+                break;
             }
-            if filter.status.is_some_and(|s| exec.status != s) {
-                continue;
+            let storage_limit = (limit - executions.len())
+                .min(100)
+                .min(MAX_WORKFLOW_QUERY_EXAMINED - examined);
+            let page = self
+                .state
+                .scan_keys_page_bounded(
+                    namespace,
+                    tenant,
+                    KeyKind::Custom(WORKFLOW_LISTING_KIND.into()),
+                    None,
+                    cursor.as_deref(),
+                    storage_limit,
+                )
+                .await?;
+            examined = examined.saturating_add(page.examined);
+            cursor = page.next_cursor;
+            for (_, execution_id) in page.entries {
+                let Some(exec) = self.load_workflow(namespace, tenant, &execution_id).await? else {
+                    continue;
+                };
+                if filter
+                    .workflow
+                    .as_deref()
+                    .is_some_and(|workflow| exec.workflow != workflow)
+                    || filter.status.is_some_and(|status| exec.status != status)
+                {
+                    continue;
+                }
+                executions.push(exec);
             }
-            executions.push(exec);
+            if cursor.is_none() {
+                break;
+            }
         }
-        executions.sort_by_key(|e| std::cmp::Reverse(e.created_at));
-        executions.truncate(filter.limit.unwrap_or(200));
-        Ok(executions)
+        Ok(WorkflowPage {
+            executions,
+            next_cursor: cursor,
+            examined,
+        })
     }
 
     /// Record a checkpoint on a running execution (called by the worker SDK
@@ -389,7 +467,7 @@ impl Gateway {
             let already = exec.checkpoint(name).is_some();
             let checkpoint = exec.record_checkpoint_at(name, data, self.clock.now());
             if !already {
-                self.persist_workflow(&mut exec, None).await?;
+                self.persist_workflow(&mut exec).await?;
                 self.append_execution_history(
                     namespace,
                     tenant,
@@ -506,7 +584,7 @@ impl Gateway {
                     received_at: self.clock.now(),
                 });
                 exec.updated_at = self.clock.now();
-                self.persist_workflow(&mut exec, None).await?;
+                self.persist_workflow(&mut exec).await?;
                 debug!(execution_id, signal_name, "workflow signal buffered");
             }
             Ok(())
@@ -552,13 +630,13 @@ impl Gateway {
                 .state
                 .remove_timeout_index(&timer_key(namespace, tenant, execution_id))
                 .await;
-            self.persist_workflow(&mut exec, None).await?;
+            self.persist_workflow(&mut exec).await?;
             self.append_execution_history(
                 namespace,
                 tenant,
                 execution_id,
                 ExecutionEventType::ExecutionCancelled { reason },
-                Some(COMPLETED_WORKFLOW_TTL),
+                None,
             )
             .await;
 
@@ -666,14 +744,14 @@ impl Gateway {
                     exec.result = Some(result.clone());
                     exec.awaiting = None;
                     exec.updated_at = self.clock.now();
-                    self.persist_workflow(&mut exec, None).await?;
+                    self.persist_workflow(&mut exec).await?;
                     close_version = exec.state_version;
                     self.append_execution_history(
                         namespace,
                         tenant,
                         execution_id,
                         ExecutionEventType::ExecutionCompleted,
-                        Some(COMPLETED_WORKFLOW_TTL),
+                        None,
                     )
                     .await;
                     debug!(execution_id, "workflow completed");
@@ -688,7 +766,7 @@ impl Gateway {
                     exec.error = Some(error.clone());
                     exec.awaiting = None;
                     exec.updated_at = self.clock.now();
-                    self.persist_workflow(&mut exec, None).await?;
+                    self.persist_workflow(&mut exec).await?;
                     close_version = exec.state_version;
                     self.append_execution_history(
                         namespace,
@@ -697,7 +775,7 @@ impl Gateway {
                         ExecutionEventType::ExecutionFailed {
                             error: error.clone(),
                         },
-                        Some(COMPLETED_WORKFLOW_TTL),
+                        None,
                     )
                     .await;
                     warn!(execution_id, error = %error, "workflow failed");
@@ -724,7 +802,7 @@ impl Gateway {
                     });
                     exec.status = WorkflowStatus::WaitingTimer;
                     exec.updated_at = self.clock.now();
-                    self.persist_workflow(&mut exec, None).await?;
+                    self.persist_workflow(&mut exec).await?;
                     self.state
                         .index_timeout(
                             &timer_key(namespace, tenant, execution_id),
@@ -782,7 +860,7 @@ impl Gateway {
                     });
                     exec.status = WorkflowStatus::WaitingSignal;
                     exec.updated_at = self.clock.now();
-                    self.persist_workflow(&mut exec, None).await?;
+                    self.persist_workflow(&mut exec).await?;
                     if let Some(t) = timeout_at {
                         self.state
                             .index_timeout(
@@ -1068,7 +1146,7 @@ impl Gateway {
     ) -> Result<(), GatewayError> {
         let task = self.build_continuation_task(exec);
         exec.current_task_id = Some(task.task_id.clone());
-        self.persist_workflow(exec, None).await?;
+        self.persist_workflow(exec).await?;
         self.ensure_worker_task(task).await
     }
 
@@ -1119,11 +1197,7 @@ impl Gateway {
         }
     }
 
-    async fn persist_workflow(
-        &self,
-        exec: &mut WorkflowExecution,
-        ttl: Option<Duration>,
-    ) -> Result<(), GatewayError> {
+    async fn persist_workflow(&self, exec: &mut WorkflowExecution) -> Result<(), GatewayError> {
         let json = serde_json::to_string(exec).map_err(|e| {
             GatewayError::TaskQueue(format!("failed to serialize workflow execution: {e}"))
         })?;
@@ -1132,7 +1206,7 @@ impl Gateway {
         let version = if let Some(version) = exec.state_version {
             if self
                 .state
-                .compare_and_swap(&key, version, &stored, ttl)
+                .compare_and_swap(&key, version, &stored, None)
                 .await?
                 != CasResult::Ok
             {
@@ -1142,7 +1216,7 @@ impl Gateway {
             }
             version + 1
         } else {
-            if !self.state.check_and_set(&key, &stored, ttl).await? {
+            if !self.state.check_and_set(&key, &stored, None).await? {
                 return Err(GatewayError::TaskQueue(
                     "workflow execution already exists".into(),
                 ));
@@ -1150,6 +1224,10 @@ impl Gateway {
             1
         };
         exec.state_version = Some(version);
+        if let Err(error) = Box::pin(self.repair_workflow_listing_index(exec)).await {
+            warn!(%error, execution_id = %exec.execution_id,
+                "workflow listing projection deferred to canonical sweep");
+        }
         Ok(())
     }
 }

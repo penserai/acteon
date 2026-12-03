@@ -110,7 +110,7 @@ async fn ensure_task_exists(
         task_id,
     );
     let store: Arc<dyn StateStore> = {
-        let gw = state.gateway.read().await;
+        let gw = state.gateway.as_ref();
         gw.state_store().clone()
     };
     match acteon_gateway::agent_runtime::is_governed_agent_task(
@@ -158,8 +158,8 @@ fn map_engine_error(error: TaskEngineError, task_id: &str) -> PushConfigError {
     }
 }
 
-async fn envelope_engine(state: &AppState) -> (TaskEngine, Arc<dyn StateStore>) {
-    let gateway = state.gateway.read().await;
+fn envelope_engine(state: &AppState) -> (TaskEngine, Arc<dyn StateStore>) {
+    let gateway = state.gateway.as_ref();
     let store = gateway.state_store().clone();
     let mut engine = TaskEngine::new(store.clone()).with_clock(gateway.clock());
     if let Some(audit) = gateway.audit_store() {
@@ -177,7 +177,7 @@ async fn migrate_legacy_configs(
     scope: &TaskScope,
     task_id: &str,
 ) -> Result<TaskEngine, PushConfigError> {
-    let (engine, store) = envelope_engine(state).await;
+    let (engine, store) = envelope_engine(state);
     let cutover_complete = crate::a2a_push_cutover::a2a_push_cutover_complete(store.as_ref())
         .await
         .map_err(|error| {
@@ -603,7 +603,7 @@ async fn collect_dlq(
     state: &AppState,
     scope: &TaskScope,
 ) -> Result<Vec<acteon_core::PushDeliveryDlqEntry>, PushConfigError> {
-    let (engine, store) = envelope_engine(state).await;
+    let (engine, store) = envelope_engine(state);
     let task_entries = store
         .scan_keys(&scope.namespace, &scope.tenant, KeyKind::A2aTask, None)
         .await
@@ -740,7 +740,7 @@ pub(crate) async fn delete_dlq_entry(
     entry_id: &str,
 ) -> Result<(), PushConfigError> {
     let row = load_dlq_entry(state, scope, entry_id).await?;
-    let (engine, store) = envelope_engine(state).await;
+    let (engine, store) = envelope_engine(state);
     match engine
         .resolve_push_dead_letter(
             scope,

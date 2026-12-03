@@ -71,12 +71,12 @@ impl Fixture {
         serde_json::from_str(&self.store.get(&row(id)).await.unwrap().unwrap()).unwrap()
     }
     async fn cleanup(&self, gateway: Gateway) {
-        let gateway = Arc::new(tokio::sync::RwLock::new(gateway));
+        let gateway = Arc::new(gateway);
         let (mut worker, _shutdown) = BackgroundProcessorBuilder::new()
             .clock(self.clock.clone())
             .state(self.fault.clone())
-            .group_manager(gateway.read().await.group_manager())
-            .metrics(gateway.read().await.metrics_arc())
+            .group_manager(gateway.as_ref().group_manager())
+            .metrics(gateway.as_ref().metrics_arc())
             .gateway(gateway.clone())
             .build()
             .unwrap();
@@ -124,6 +124,158 @@ async fn cleanup_repairs_interrupted_initial_discovery() {
     let recovered = lease(&f.gateway()).await;
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].task_id, task.task_id);
+}
+
+#[tokio::test]
+async fn cleanup_bounds_worker_index_repair_and_resumes_after_one_failed_record() {
+    let f = Fixture::new();
+    let gateway = Arc::new(f.gateway());
+    for _ in 0..9 {
+        let task = f.task();
+        gateway.enqueue_worker_task(task.clone()).await.unwrap();
+        f.store
+            .delete(&index(&task.queue, &task.task_id))
+            .await
+            .unwrap();
+    }
+    f.fault
+        .fail_next(
+            kind("queue_pending"),
+            WriteOperation::Set,
+            FaultTiming::Before,
+        )
+        .unwrap();
+    let (mut worker, _shutdown) = BackgroundProcessorBuilder::new()
+        .clock(f.clock.clone())
+        .state(f.fault.clone())
+        .group_manager(gateway.group_manager())
+        .metrics(gateway.metrics_arc())
+        .gateway(gateway)
+        .config(acteon_gateway::BackgroundConfig {
+            recovery_budget: acteon_state::scan::ScanBudget {
+                max_records: 3,
+                max_pages: 1,
+                page_size: 3,
+                max_duration: Duration::from_secs(1),
+            },
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    assert!(worker.tick(BackgroundJob::Cleanup).await.is_err());
+    assert_eq!(
+        f.store
+            .scan_keys_by_kind(kind("queue_pending"))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    for expected in [5, 8, 9] {
+        worker.tick(BackgroundJob::Cleanup).await.unwrap();
+        assert_eq!(
+            f.store
+                .scan_keys_by_kind(kind("queue_pending"))
+                .await
+                .unwrap()
+                .len(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn cleanup_prunes_both_worker_index_families_in_bounded_pages() {
+    let f = Fixture::new();
+    let gateway = Arc::new(f.gateway());
+    for family in ["queue_pending", "queue_leased"] {
+        for n in 0..9 {
+            let key = StateKey::new("ns", "tenant", kind(family), format!("q:orphan-{n}"));
+            f.store.set(&key, "orphan", None).await.unwrap();
+        }
+    }
+    let (mut worker, _shutdown) = BackgroundProcessorBuilder::new()
+        .clock(f.clock.clone())
+        .state(f.fault.clone())
+        .group_manager(gateway.group_manager())
+        .metrics(gateway.metrics_arc())
+        .gateway(gateway)
+        .config(acteon_gateway::BackgroundConfig {
+            recovery_budget: acteon_state::scan::ScanBudget {
+                max_records: 3,
+                max_pages: 1,
+                page_size: 3,
+                max_duration: Duration::from_secs(1),
+            },
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    for expected in [6, 3, 0] {
+        worker.tick(BackgroundJob::Cleanup).await.unwrap();
+        for family in ["queue_pending", "queue_leased"] {
+            assert_eq!(
+                f.store.scan_keys_by_kind(kind(family)).await.unwrap().len(),
+                expected
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_finishes_the_admitted_worker_repair_and_stops_new_records() {
+    let f = Fixture::new();
+    let gateway = Arc::new(f.gateway());
+    for _ in 0..3 {
+        let task = f.task();
+        gateway.enqueue_worker_task(task.clone()).await.unwrap();
+        f.store
+            .delete(&index(&task.queue, &task.task_id))
+            .await
+            .unwrap();
+    }
+    let resume = f
+        .fault
+        .pause_next(
+            kind("queue_pending"),
+            WriteOperation::Set,
+            FaultTiming::Before,
+        )
+        .unwrap();
+    let (mut worker, shutdown) = BackgroundProcessorBuilder::new()
+        .clock(f.clock.clone())
+        .state(f.fault.clone())
+        .group_manager(gateway.group_manager())
+        .metrics(gateway.metrics_arc())
+        .gateway(gateway)
+        .build()
+        .unwrap();
+    let mut running = Box::pin(worker.run());
+    assert!(poll!(&mut running).is_pending());
+    assert_eq!(f.fault.consumed(), 1);
+    shutdown.send(()).await.unwrap();
+    assert!(
+        poll!(&mut running).is_pending(),
+        "admitted repair must finish"
+    );
+    resume.send(()).unwrap();
+    running.await;
+    assert_eq!(
+        f.store
+            .scan_keys_by_kind(kind("queue_pending"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        f.store
+            .scan_keys_by_kind(kind("worker_task"))
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
 }
 
 #[tokio::test]

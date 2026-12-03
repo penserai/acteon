@@ -42,10 +42,13 @@ pub enum QuotasCommand {
         /// JSON data (string or @file path). When set, all other
         /// --field flags are ignored.
         #[arg(long, conflicts_with_all = [
-            "provider", "principal", "per_principal",
+            "provider", "principal", "per_principal", "enabled",
             "max_actions", "window", "overage_behavior", "description", "label",
         ])]
         data: Option<String>,
+        /// Create active or disabled (omission defaults to active).
+        #[arg(long)]
+        enabled: Option<bool>,
         /// Provider scope. Omit for tenant-wide.
         #[arg(long)]
         provider: Option<String>,
@@ -158,6 +161,7 @@ pub async fn run(ops: &OpsClient, args: &QuotasArgs, format: &OutputFormat) -> a
         QuotasCommand::Get { id } => run_get(ops, id, format).await,
         QuotasCommand::Create {
             data,
+            enabled,
 
             provider,
             principal,
@@ -173,6 +177,7 @@ pub async fn run(ops: &OpsClient, args: &QuotasArgs, format: &OutputFormat) -> a
                 serde_json::from_value::<CreateQuotaRequest>(value)?
             } else {
                 CreateQuotaRequest {
+                    enabled: *enabled,
                     provider: provider.clone(),
                     principal: principal.clone(),
                     per_principal: *per_principal,

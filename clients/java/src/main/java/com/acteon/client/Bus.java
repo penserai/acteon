@@ -439,8 +439,20 @@ public final class Bus {
         @JsonProperty("produced_partition") Integer producedPartition,
         @JsonProperty("produced_offset") Long producedOffset,
         @JsonProperty("produced_at") String producedAt,
-        Object envelope
-    ) {}
+        Object envelope,
+        @JsonProperty("delivery_error") String deliveryError
+    ) {
+        /** Compatibility constructor for clients predating delivery refusal details. */
+        public BusApprovalView(String approvalId, String namespace, String tenant, String kind,
+                String conversationId, String taskId, String correlationToken, String envelopeKind,
+                String status, String reason, String createdAt, String expiresAt,
+                String decidedBy, String decidedAt, String decisionNote,
+                Integer producedPartition, Long producedOffset, String producedAt, Object envelope) {
+            this(approvalId, namespace, tenant, kind, conversationId, taskId, correlationToken,
+                envelopeKind, status, reason, createdAt, expiresAt, decidedBy, decidedAt,
+                decisionNote, producedPartition, producedOffset, producedAt, envelope, null);
+        }
+    }
 
     public record ListBusApprovalsResponse(
         List<BusApprovalView> approvals,

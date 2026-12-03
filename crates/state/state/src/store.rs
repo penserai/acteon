@@ -25,11 +25,96 @@ pub struct StateScanPage {
     pub next_cursor: Option<String>,
 }
 
+/// A page whose backend work is bounded independently of the number of live
+/// results. Empty pages can have a continuation (expiry, filtering, or index
+/// migration). Consumers must follow the cursor, not the entry count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedStateScanPage {
+    pub entries: Vec<(String, String)>,
+    pub next_cursor: Option<String>,
+    /// Candidate/index records examined, including expired or absent records
+    /// and an optional one-record lookahead. Used to charge repair budgets.
+    pub examined: usize,
+    /// Backend API operations initiated by this page (zero for memory).
+    /// SDK transport retries are excluded.
+    pub backend_requests: usize,
+    /// True when advancing index discovery instead of returning rows. Such a
+    /// page is empty and resumable. Some backends (Redis `SCAN`) accept only a work
+    /// hint during migration; examined candidates may exceed `limit`. Schedulers
+    /// must also bound page count and elapsed time, and charge the actual count.
+    pub index_migration: bool,
+}
+
+impl From<BoundedStateScanPage> for StateScanPage {
+    fn from(page: BoundedStateScanPage) -> Self {
+        Self {
+            entries: page.entries,
+            next_cursor: page.next_cursor,
+        }
+    }
+}
+
 /// Trait for persisting action state.
 ///
 /// Implementations must be `Send + Sync` and safe for concurrent access.
 #[async_trait]
 pub trait StateStore: Send + Sync {
+    /// Read currently indexed **derived hints** with bounded work. This may omit
+    /// durable rows when a secondary index is missing or partially rebuilt. Use
+    /// only for hint queues backed by an independent canonical repair/audit path;
+    /// never use it to list authoritative domain records or infer their absence.
+    ///
+    /// The default retains the stronger bounded-scan contract. Redis can serve
+    /// maintained hints immediately without first scanning unrelated keyspace.
+    async fn scan_hint_keys_page(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        kind: crate::key::KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        self.scan_keys_page_bounded(namespace, tenant, kind, None, after, limit)
+            .await
+    }
+
+    /// Read one page with bounded backend work. Unlike `scan_keys_page`, this
+    /// method must never fall back to materializing a full scan. Custom stores
+    /// opt in by implementing it; unsupported stores fail explicitly.
+    ///
+    /// `limit` is a candidate budget in 1..=1000, not a required number of live
+    /// results. Native indexes may examine one extra key to determine completion.
+    /// Index migration pages explicitly report their different budget semantics.
+    /// Cursor order and concurrent-change behavior are backend-specific. A scan
+    /// is not a transaction snapshot: inserts before its cursor may require the
+    /// next traversal. Cursors must remain usable after their key is deleted.
+    async fn scan_keys_page_bounded(
+        &self,
+        _namespace: &str,
+        _tenant: &str,
+        _kind: crate::key::KeyKind,
+        _prefix: Option<&str>,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        Err(StateError::Backend(
+            "bounded state scans are not supported by this backend".into(),
+        ))
+    }
+
+    /// Cross-scope equivalent of `scan_keys_page_bounded`. Continuation tokens
+    /// are opaque and may describe index migration as well as row traversal.
+    async fn scan_keys_by_kind_page_bounded(
+        &self,
+        _kind: crate::key::KeyKind,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        Err(StateError::Backend(
+            "bounded state scans are not supported by this backend".into(),
+        ))
+    }
+
     /// Check if a key exists; if not, set it atomically with an optional TTL.
     /// Returns `true` if the key was newly set, `false` if it already existed.
     async fn check_and_set(
@@ -68,6 +153,44 @@ pub trait StateStore: Send + Sync {
         key: &StateKey,
         expected_version: u64,
     ) -> Result<bool, StateError>;
+
+    /// Atomically delete a live entry only if both its version and raw value
+    /// match a previously observed row. Unlike a version-only check, this also
+    /// protects a different value recreated after deletion resets the version.
+    /// Pass the value returned by `get_versioned`, before decoding/decryption.
+    /// Missing, expired, or mismatched entries return `false` without mutation.
+    /// Custom stores must implement the final predicate atomically; a separate
+    /// read followed by a version-only delete is not a safe fallback.
+    async fn compare_and_delete_value(
+        &self,
+        _key: &StateKey,
+        _expected_version: u64,
+        _expected_value: &str,
+    ) -> Result<bool, StateError> {
+        Err(StateError::Backend(
+            "atomic value-fenced deletion is unsupported".into(),
+        ))
+    }
+
+    /// Atomically delete a live target and create a durable receipt only when
+    /// target, guard, and any additional fence still match their observed
+    /// versions and raw values.
+    /// The receipt must be absent or expired; a live receipt conflicts even if
+    /// its value matches. This prevents replay from deleting a recreated target.
+    /// Success creates receipt version 1 without TTL and removes the target;
+    /// guards are unchanged. Conflict returns `false` with no mutations.
+    /// A lost acknowledgement is resolved by reading the unique receipt key.
+    /// Implementations must commit all effects atomically and validate the
+    /// distinct canonical identities. No scan or unbounded retry is needed.
+    /// Derived discovery indexes are maintained, but due hints are separate.
+    async fn delete_with_receipt(
+        &self,
+        _request: crate::DeleteWithReceipt<'_>,
+    ) -> Result<bool, StateError> {
+        Err(StateError::Backend(
+            "atomic receipted deletion is unsupported".into(),
+        ))
+    }
 
     /// Atomically increment a counter by `delta`. Returns the new value.
     /// Creates the counter at 0 if it doesn't exist before incrementing.
@@ -203,6 +326,30 @@ pub trait StateStore: Send + Sync {
     /// Returns a list of canonical key strings. This is O(log N + M) where M is
     /// the number of expired keys, compared to O(N) for scanning all timeouts.
     async fn get_expired_timeouts(&self, now_ms: i64) -> Result<Vec<String>, StateError>;
+
+    /// Read a bounded page of maintained due-work hints at a fixed horizon.
+    /// Entries contain a canonical key and its indexed deadline in milliseconds.
+    /// At most `limit + 1` candidates are examined; implementations may return
+    /// an empty resumable page. The opaque cursor is scoped to the backend,
+    /// index, and horizon; keep `now_ms` fixed until that traversal completes.
+    /// Inserts/reschedules behind a cursor are discovered on the next traversal.
+    /// Deleting/rescheduling a Redis continuation boundary may revisit its
+    /// deadline bucket. Callers must tolerate duplicates and reload canonical
+    /// state before admitting work. This never falls back to a whole-index read.
+    /// Request accounting includes bounded pointer validation and stale-row
+    /// cleanup: `DynamoDB` uses at most `1 + ceil(limit / 100) + limit` logical
+    /// requests, excluding SDK retries; Redis and `PostgreSQL` use one, Memory zero.
+    async fn scan_due_page_bounded(
+        &self,
+        _index: crate::DueIndex,
+        _now_ms: i64,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        Err(StateError::Backend(
+            "bounded due-index paging is unsupported".into(),
+        ))
+    }
 
     /// Add a chain to the ready index with a `ready_at` timestamp (ms).
     ///

@@ -84,7 +84,7 @@ fn build_metrics_response(
     )
 )]
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let snap = gw.metrics().snapshot();
 
     let body = HealthResponse {
@@ -107,7 +107,7 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     )
 )]
 pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let snap = gw.metrics().snapshot();
     let body = build_metrics_response(&state, &snap);
     (StatusCode::OK, Json(body))

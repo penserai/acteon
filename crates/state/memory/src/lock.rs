@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use acteon_time::{Clock, SystemClock};
@@ -32,6 +33,7 @@ impl LockEntry {
 pub struct MemoryDistributedLock {
     clock: Arc<dyn Clock>,
     locks: Arc<DashMap<String, LockEntry>>,
+    ordered: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl Default for MemoryDistributedLock {
@@ -51,6 +53,7 @@ impl MemoryDistributedLock {
         Self {
             clock,
             locks: Arc::new(DashMap::new()),
+            ordered: Arc::new(RwLock::new(BTreeSet::new())),
         }
     }
 
@@ -72,7 +75,53 @@ impl MemoryDistributedLock {
             }
             keep
         });
+        if let Ok(mut keys) = self.ordered.write() {
+            keys.retain(|key| self.locks.contains_key(key));
+        }
         removed
+    }
+
+    /// Examine at most `limit` lock names in lexical order. The returned
+    /// continuation is exclusive and process-local; `None` means the
+    /// traversal completed.
+    pub fn sweep_expired_bounded(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> (usize, usize, Option<String>) {
+        if limit == 0 {
+            return (0, 0, after.map(str::to_owned));
+        }
+        let candidates: Vec<String> = if let Ok(keys) = self.ordered.read() {
+            use std::ops::Bound::{Excluded, Unbounded};
+            match after {
+                Some(after) => keys
+                    .range::<str, _>((Excluded(after), Unbounded))
+                    .take(limit)
+                    .cloned()
+                    .collect(),
+                None => keys.iter().take(limit).cloned().collect(),
+            }
+        } else {
+            Vec::new()
+        };
+        let mut removed = 0;
+        for key in &candidates {
+            removed += usize::from(
+                self.locks
+                    .remove_if(key, |_, entry| entry.is_expired(self.clock.monotonic()))
+                    .is_some(),
+            );
+            if !self.locks.contains_key(key)
+                && let Ok(mut keys) = self.ordered.write()
+            {
+                keys.remove(key);
+            }
+        }
+        let next = (candidates.len() == limit)
+            .then(|| candidates.last().cloned())
+            .flatten();
+        (candidates.len(), removed, next)
     }
 }
 
@@ -98,9 +147,13 @@ impl DistributedLock for MemoryDistributedLock {
                     owner: owner.clone(),
                     expires_at: self.clock.monotonic().saturating_add(ttl),
                 });
+                if let Ok(mut keys) = self.ordered.write() {
+                    keys.insert(key.clone());
+                }
                 Ok(Some(Box::new(MemoryLockGuard {
                     clock: Arc::clone(&self.clock),
                     locks: Arc::clone(&self.locks),
+                    ordered: Arc::clone(&self.ordered),
                     name: key,
                     owner,
                 })))
@@ -146,6 +199,7 @@ impl DistributedLock for MemoryDistributedLock {
 pub struct MemoryLockGuard {
     clock: Arc<dyn Clock>,
     locks: Arc<DashMap<String, LockEntry>>,
+    ordered: Arc<RwLock<BTreeSet<String>>>,
     name: String,
     owner: String,
 }
@@ -174,6 +228,11 @@ impl LockGuard for MemoryLockGuard {
         // Only remove if we are still the owner.
         self.locks
             .remove_if(&self.name, |_, entry| entry.owner == self.owner);
+        if !self.locks.contains_key(&self.name)
+            && let Ok(mut keys) = self.ordered.write()
+        {
+            keys.remove(&self.name);
+        }
         Ok(())
     }
 
@@ -252,6 +311,37 @@ mod tests {
         // The sweep reclaims the expired lock; a second pass is a no-op.
         assert_eq!(lock.sweep_expired(), 1);
         assert_eq!(lock.sweep_expired(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_sweep_resumes_without_exceeding_lock_budget() {
+        let lock = MemoryDistributedLock::new();
+        let mut guards = Vec::new();
+        for index in 0..5 {
+            guards.push(
+                lock.try_acquire(&format!("bounded-{index}"), Duration::from_secs(1))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let mut cursor = None;
+        let mut removed = 0;
+        let mut turns = 0;
+        loop {
+            let (examined, turn_removed, next) = lock.sweep_expired_bounded(cursor.as_deref(), 2);
+            assert!(examined <= 2);
+            removed += turn_removed;
+            turns += 1;
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(removed, 5);
+        assert!(turns >= 3);
+        drop(guards);
     }
 
     #[tokio::test(start_paused = true)]

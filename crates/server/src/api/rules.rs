@@ -190,7 +190,7 @@ pub async fn list_rules(
     State(state): State<AppState>,
     axum::Extension(_identity): axum::Extension<CallerIdentity>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let rules = gw.rules();
 
     let body: Vec<RuleSummary> = rules
@@ -250,7 +250,10 @@ pub async fn reload_rules(
     };
 
     let path = Path::new(&dir);
-    if !path.is_dir() {
+    if !tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!(ErrorResponse {
@@ -259,11 +262,14 @@ pub async fn reload_rules(
         );
     }
 
-    let yaml_frontend = YamlFrontend;
-    let frontends: Vec<&dyn acteon_rules::RuleFrontend> = vec![&yaml_frontend];
-
-    let mut gw = state.gateway.write().await;
-    match gw.load_rules_from_directory(path, &frontends) {
+    match state
+        .gateway
+        .load_rules_from_directory_async(
+            path.to_path_buf(),
+            vec![std::sync::Arc::new(YamlFrontend)],
+        )
+        .await
+    {
         Ok(count) => {
             info!(count, directory = %dir, "rules reloaded");
             (
@@ -316,7 +322,7 @@ pub async fn set_rule_enabled(
         );
     }
 
-    let mut gw = state.gateway.write().await;
+    let gw = state.gateway.as_ref();
 
     let found = if body.enabled {
         gw.enable_rule(&name)
@@ -403,7 +409,7 @@ pub async fn evaluate_rules(
         labels: req.metadata,
     });
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     match gw
         .evaluate_rules(
             &action,
@@ -522,13 +528,12 @@ pub async fn rule_coverage(
     let scanned_to = query.to.unwrap_or(now);
 
     // Build the report using the currently-loaded rules.
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
     let rules: Vec<(String, bool)> = gw
         .rules()
         .iter()
         .map(|r| (r.name.clone(), r.enabled))
         .collect();
-    drop(gw);
 
     let report: CoverageReport = build_report(&aggregates, &rules, scanned_from, scanned_to);
 

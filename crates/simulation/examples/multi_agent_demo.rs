@@ -299,6 +299,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         produced_partition: None,
         produced_offset: None,
         produced_at: None,
+        delivery_error: None,
         labels: Default::default(),
     };
     approval.validate()?;

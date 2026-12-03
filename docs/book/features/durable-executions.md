@@ -118,6 +118,15 @@ curl "$ACTEON/v1/executions?status=waiting_signal&attr=team=payments" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
+Results are newest-first and capped at 200. When `next_cursor` is present,
+pass it back as `cursor`; the token is opaque and must not be parsed. A filtered
+page can contain fewer than `limit` results while still returning a cursor,
+because at most 1,000 projection rows are examined per request. History uses
+the same `cursor`/`next_cursor` convention and accepts `limit` up to 5,001.
+The index is a recoverable projection: canonical execution state is reloaded
+before every result is returned, and the bounded recovery sweep repairs a
+missing projection after an interrupted write.
+
 Search attributes are seeded from the origin action's metadata labels and
 can be updated mid-execution:
 

@@ -8,7 +8,9 @@ the SDK round-trips every wire field the server expects, and
 encodes path segments correctly.
 """
 
+import json
 import unittest
+from pathlib import Path
 
 from acteon_client import (
     AppendBusConversationMessage,
@@ -690,3 +692,19 @@ class TestReconnectBackoff(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_approval_fixture_preserves_blocking_and_uncertainty():
+    fixture = json.loads(
+        (Path(__file__).parent / "../../contract-fixtures/bus-approvals.json").read_text()
+    )
+    assert BusApprovalView.from_dict(fixture["legacy"]).delivery_error is None
+    assert (
+        BusApprovalView.from_dict(fixture["blocked"]).delivery_error
+        == fixture["blocked"]["delivery_error"]
+    )
+    uncertain = BusApprovalDecisionResponse.from_dict(fixture["uncertain"])
+    assert uncertain.approval.status == "approving"
+    assert uncertain.approval.decided_by == "original-operator"
+    assert uncertain.approval.produced_offset is None
+    assert uncertain.receipt.offset == 42

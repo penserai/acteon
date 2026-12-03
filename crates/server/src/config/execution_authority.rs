@@ -138,7 +138,15 @@ pub struct AgentServiceDriverConfig {
     pub enabled: bool,
     pub poll_interval_ms: u64,
     pub max_parallel: usize,
+    /// Total candidate/admission budget across scopes per tick.
     pub scan_batch_size: usize,
+    /// Maximum scopes visited and backend pages requested per tick.
+    pub scan_max_pages: usize,
+    /// Stops new admissions; an admitted effect retains its own timeout protocol.
+    pub scan_time_budget_ms: u64,
+    /// Cadence for a bounded canonical audit that repairs lost discovery indexes.
+    /// Normal turns use maintained hints and do not await legacy index bootstrap.
+    pub scan_audit_interval_ms: u64,
 }
 impl Default for AgentServiceDriverConfig {
     fn default() -> Self {
@@ -147,6 +155,9 @@ impl Default for AgentServiceDriverConfig {
             poll_interval_ms: 500,
             max_parallel: 4,
             scan_batch_size: 64,
+            scan_max_pages: 4,
+            scan_time_budget_ms: 500,
+            scan_audit_interval_ms: 5_000,
         }
     }
 }
@@ -155,6 +166,9 @@ impl AgentServiceDriverConfig {
         if !(50..=60_000).contains(&self.poll_interval_ms)
             || !(1..=32).contains(&self.max_parallel)
             || !(1..=256).contains(&self.scan_batch_size)
+            || !(1..=64).contains(&self.scan_max_pages)
+            || !(1..=60_000).contains(&self.scan_time_budget_ms)
+            || !(50..=60_000).contains(&self.scan_audit_interval_ms)
         {
             return Err("invalid bounded agent driver configuration".into());
         }

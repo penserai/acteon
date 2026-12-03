@@ -24,7 +24,6 @@ use acteon_provider::{DynProvider, ProviderError};
 use acteon_state::StateStore;
 use acteon_state_memory::{MemoryDistributedLock, MemoryStateStore};
 use async_trait::async_trait;
-use tokio::sync::RwLock;
 use tracing::info;
 
 // =============================================================================
@@ -71,7 +70,7 @@ fn make_action(idx: usize) -> Action {
     )
 }
 
-async fn build_gateway() -> (Arc<RwLock<Gateway>>, Arc<dyn StateStore>) {
+async fn build_gateway() -> (Arc<Gateway>, Arc<dyn StateStore>) {
     let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
     let gw = GatewayBuilder::new()
         .state(Arc::clone(&store))
@@ -79,19 +78,14 @@ async fn build_gateway() -> (Arc<RwLock<Gateway>>, Arc<dyn StateStore>) {
         .provider(Arc::new(MockProvider::new("email")))
         .build()
         .expect("gateway should build");
-    (Arc::new(RwLock::new(gw)), store)
+    (Arc::new(gw), store)
 }
 
-async fn count_executed(gw: &Arc<RwLock<Gateway>>, dispatches: usize) -> (usize, usize) {
+async fn count_executed(gw: &Arc<Gateway>, dispatches: usize) -> (usize, usize) {
     let mut executed = 0usize;
     let mut blocked = 0usize;
     for i in 0..dispatches {
-        let outcome = gw
-            .read()
-            .await
-            .dispatch(make_action(i), None)
-            .await
-            .unwrap();
+        let outcome = gw.as_ref().dispatch(make_action(i), None).await.unwrap();
         match outcome {
             ActionOutcome::Executed(_) => executed += 1,
             ActionOutcome::QuotaExceeded { .. } => blocked += 1,
@@ -180,7 +174,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Template ended up in the gateway's in-memory map.
     {
-        let gw = gateway.read().await;
+        let gw = gateway.as_ref();
         assert!(
             gw.template_exists("notifications", "acme", "greeting"),
             "greeting template should be loaded"
@@ -338,7 +332,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "send_email",
             serde_json::json!({ "to": format!("user{i}@example.com") }),
         );
-        let outcome = gateway.read().await.dispatch(action, None).await?;
+        let outcome = gateway.as_ref().dispatch(action, None).await?;
         match outcome {
             ActionOutcome::Executed(_) => watch_ok += 1,
             ActionOutcome::QuotaExceeded { .. } => watch_blocked += 1,

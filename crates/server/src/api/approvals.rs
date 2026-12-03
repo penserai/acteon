@@ -106,9 +106,9 @@ pub async fn approve(
     crate::auth::context::ScopedPath(path): crate::auth::context::ScopedPath<ApprovalPath>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
-    let record = authorized_record(&gw, &identity, &path).await?;
+    let record = authorized_record(gw, &identity, &path).await?;
     super::trace_context::restore_trace_context(&record.action.trace_context);
 
     match gw
@@ -166,8 +166,8 @@ pub async fn reject(
     crate::auth::context::ScopedPath(path): crate::auth::context::ScopedPath<ApprovalPath>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let gw = state.gateway.read().await;
-    authorized_record(&gw, &identity, &path).await?;
+    let gw = state.gateway.as_ref();
+    authorized_record(gw, &identity, &path).await?;
 
     match gw
         .reject_approval_authenticated(&path.namespace, &path.tenant, &path.id)
@@ -222,9 +222,9 @@ pub async fn get_approval(
     crate::auth::context::ScopedPath(path): crate::auth::context::ScopedPath<ApprovalPath>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
-    let status = authorized_record(&gw, &identity, &path).await?;
+    let status = authorized_record(gw, &identity, &path).await?;
     Ok((
         StatusCode::OK,
         Json(ApprovalStatusResponse {
@@ -270,7 +270,7 @@ pub async fn list_approvals(
         ));
     }
 
-    let gw = state.gateway.read().await;
+    let gw = state.gateway.as_ref();
 
     match gw
         .list_pending_approvals(&params.namespace, &params.tenant)

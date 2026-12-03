@@ -2,29 +2,35 @@
 //! handlers remain responsible for resource/grant authorization.
 use std::sync::LazyLock;
 
+use super::identity::CallerIdentity;
+use super::role::Permission;
+
+#[derive(Debug)]
+pub struct RoutePermission {
+    pub name: String,
+    pub method: String,
+    pub path: String,
+    pub permission: Option<Permission>,
+}
+
+/// Compatibility view for existing embedders. The canonical declarations and
+/// router registration are generated together in `api::routes`.
+pub static ROUTES: LazyLock<Vec<RoutePermission>> = LazyLock::new(|| {
+    crate::api::routes::ROUTES
+        .iter()
+        .map(|route| RoutePermission {
+            name: route.name.to_owned(),
+            method: route.method.to_owned(),
+            path: route.path.to_owned(),
+            permission: route.permission,
+        })
+        .collect()
+});
 use axum::Json;
 use axum::extract::{MatchedPath, Request};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
-
-use super::identity::CallerIdentity;
-use super::role::Permission;
-
-#[derive(Debug, Deserialize)]
-pub struct RoutePermission {
-    pub name: String,
-    pub method: String,
-    pub path: String,
-    /// Public endpoints have their own authentication contract.
-    pub permission: Option<Permission>,
-}
-
-pub static ROUTES: LazyLock<Vec<RoutePermission>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("route_permissions.json"))
-        .expect("checked route permission inventory must be valid")
-});
 
 /// Runs after authentication and before body extraction or handler effects.
 /// Missing entries fail closed, including newly registered routes.

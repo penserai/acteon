@@ -173,12 +173,12 @@ impl Fixture {
             .unwrap()
     }
     async fn cleanup(&self) {
-        let gateway = Arc::new(tokio::sync::RwLock::new(self.gateway()));
+        let gateway = Arc::new(self.gateway());
         let (mut worker, _) = BackgroundProcessorBuilder::new()
             .clock(self.clock.clone())
             .state(self.fault.clone())
-            .group_manager(gateway.read().await.group_manager())
-            .metrics(gateway.read().await.metrics_arc())
+            .group_manager(gateway.as_ref().group_manager())
+            .metrics(gateway.as_ref().metrics_arc())
             .gateway(gateway.clone())
             .build()
             .unwrap();
@@ -473,6 +473,62 @@ async fn continuation_creation_failure_preserves_one_published_identity() {
         .unwrap();
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].task_id, next);
+}
+
+#[tokio::test]
+async fn workflow_discovery_repairs_a_bounded_population_across_ticks() {
+    let f = Fixture::new();
+    let gateway = Arc::new(f.gateway());
+    for _ in 0..9 {
+        f.fault
+            .fail_next(
+                kind("worker_task"),
+                WriteOperation::CheckAndSet,
+                FaultTiming::Before,
+            )
+            .unwrap();
+        assert!(
+            gateway
+                .start_workflow("ns", "tenant", "flow", "work", json!({}), HashMap::new())
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        f.store
+            .scan_keys_by_kind(kind("worker_task"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (mut worker, _shutdown) = BackgroundProcessorBuilder::new()
+        .clock(f.clock.clone())
+        .state(f.fault.clone())
+        .group_manager(gateway.group_manager())
+        .metrics(gateway.metrics_arc())
+        .gateway(gateway)
+        .config(acteon_gateway::BackgroundConfig {
+            recovery_budget: acteon_state::scan::ScanBudget {
+                max_records: 3,
+                max_pages: 1,
+                page_size: 3,
+                max_duration: Duration::from_secs(1),
+            },
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    for expected in [3, 6, 9, 9] {
+        worker.tick(BackgroundJob::Cleanup).await.unwrap();
+        assert_eq!(
+            f.store
+                .scan_keys_by_kind(kind("worker_task"))
+                .await
+                .unwrap()
+                .len(),
+            expected
+        );
+    }
 }
 
 #[tokio::test]

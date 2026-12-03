@@ -6,6 +6,7 @@ use acteon_http::{GuardedClient, OutboundPolicy};
 
 use crate::error::ProviderError;
 use crate::provider::Provider;
+use crate::webhook_transport::{WebhookResponseContract, interpret_webhook_response};
 
 /// Default request timeout for the webhook provider (30 seconds).
 ///
@@ -90,29 +91,21 @@ impl Provider for WebhookProvider {
             }
         })?;
 
-        let status = response.status();
-        let mut response = response;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| ProviderError::ExecutionFailed(e.without_url().to_string()))?
-        {
-            if bytes.len().saturating_add(chunk.len()) > 1_048_576 {
-                return Err(ProviderError::ExecutionFailed(
-                    "webhook response exceeds 1 MiB".into(),
-                ));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let response_body: serde_json::Value = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| serde_json::json!({"status_code": status.as_u16()}));
-
-        if status.is_success() {
-            Ok(ProviderResponse::success(response_body))
-        } else {
-            Ok(ProviderResponse::failure(response_body))
-        }
+        interpret_webhook_response(
+            response,
+            WebhookResponseContract {
+                success_status_codes: &[],
+                success_body_limit: 1_048_576,
+                error_body_limit: 1_048_576,
+                overflow_is_error: true,
+                body_read_error_is_error: true,
+                include_raw_non_json_body: false,
+                capture_headers: false,
+                rate_limit_is_error: false,
+                truncate_failure_body: false,
+            },
+        )
+        .await
     }
 
     async fn health_check(&self) -> Result<(), ProviderError> {

@@ -11,6 +11,40 @@ use crate::error::GatewayError;
 use crate::gateway::Gateway;
 
 impl Gateway {
+    pub(crate) fn install_template_sync_snapshot(
+        &self,
+        template_rows: Vec<(String, String)>,
+        profile_rows: Vec<(String, String)>,
+        version: i64,
+    ) -> usize {
+        let mut templates = HashMap::new();
+        let mut profiles = HashMap::new();
+        let mut count = 0;
+        for (_, raw) in template_rows {
+            if let Ok(template) = serde_json::from_str::<acteon_core::Template>(&raw) {
+                templates
+                    .entry((template.namespace.clone(), template.tenant.clone()))
+                    .or_insert_with(HashMap::new)
+                    .insert(template.name.clone(), template);
+                count += 1;
+            }
+        }
+        for (_, raw) in profile_rows {
+            if let Ok(profile) = serde_json::from_str::<acteon_core::TemplateProfile>(&raw) {
+                profiles
+                    .entry((profile.namespace.clone(), profile.tenant.clone()))
+                    .or_insert_with(HashMap::new)
+                    .insert(profile.name.clone(), profile);
+                count += 1;
+            }
+        }
+        *self.templates.write() = templates;
+        *self.template_profiles.write() = profiles;
+        self.sync_versions
+            .record(acteon_state::SyncDomain::Templates, version);
+        count
+    }
+
     /// Return a flat snapshot of the current in-memory templates.
     ///
     /// Keyed by `"namespace:tenant:name"` for backward compatibility with

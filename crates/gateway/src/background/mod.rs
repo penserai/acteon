@@ -10,7 +10,7 @@ mod workers;
 
 pub use ticks::BackgroundJob;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +21,9 @@ use tracing::{error, info};
 use acteon_audit::store::AuditStore;
 use acteon_core::{EventGroup, StateMachineConfig, StreamEvent};
 use acteon_state::StateStore;
+use acteon_state::repair::RepairScope;
+use acteon_state::scan::{ScanBudget, ScanProgress};
+use tokio_util::sync::CancellationToken;
 
 use acteon_crypto::PayloadEncryptor;
 
@@ -31,6 +34,11 @@ use crate::metrics::GatewayMetrics;
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct BackgroundConfig {
+    /// Per-traversal recovery admission budget. Already admitted effects finish
+    /// under their own protocols; this is not an external-effect timeout.
+    pub recovery_budget: ScanBudget,
+    /// How often to process durable repair tickets (default: 5 seconds).
+    pub repair_interval: Duration,
     /// How often to check for ready groups (default: 5 seconds).
     pub group_flush_interval: Duration,
     /// How often to check for state machine timeouts (default: 10 seconds).
@@ -102,6 +110,13 @@ pub struct BackgroundConfig {
 impl Default for BackgroundConfig {
     fn default() -> Self {
         Self {
+            recovery_budget: ScanBudget {
+                max_records: 64,
+                max_pages: 2,
+                page_size: 64,
+                max_duration: Duration::from_secs(2),
+            },
+            repair_interval: Duration::from_secs(5),
             group_flush_interval: Duration::from_secs(5),
             timeout_check_interval: Duration::from_secs(10),
             cleanup_interval: Duration::from_secs(60),
@@ -233,6 +248,19 @@ pub struct ApprovalRetryEvent {
     pub record: crate::gateway::ApprovalRecord,
 }
 
+/// Owns all process-local progress for coordinated chain recovery. Durable
+/// records remain authoritative; restart intentionally begins a new bounded
+/// audit, while one running processor cannot let the independent cursors drift
+/// into unrelated owners.
+#[derive(Default)]
+pub(crate) struct ChainRecoveryProgress {
+    canonical: ScanProgress,
+    legacy_hints: ScanProgress,
+    work_scopes: ScanProgress,
+    work_by_scope: BTreeMap<RepairScope, ScanProgress>,
+    ticket_audit: ScanProgress,
+}
+
 /// Background processor for periodic gateway tasks.
 pub struct BackgroundProcessor {
     pub(crate) config: BackgroundConfig,
@@ -243,6 +271,26 @@ pub struct BackgroundProcessor {
     #[allow(dead_code)] // Used for timeout configuration reference
     pub(crate) state_machines: Vec<StateMachineConfig>,
     shutdown_rx: mpsc::Receiver<()>,
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) chain_recovery: ChainRecoveryProgress,
+    pub(crate) approval_retry_scan: ScanProgress,
+    pub(crate) stale_task_scan: ScanProgress,
+    pub(crate) task_audit_scan: ScanProgress,
+    pub(crate) scheduled_repair_scan: ScanProgress,
+    pub(crate) scheduled_due_scan: ScanProgress,
+    pub(crate) scheduled_due_horizon: Option<i64>,
+    pub(crate) timeout_due_scan: ScanProgress,
+    pub(crate) timeout_due_horizon: Option<i64>,
+    pub(crate) chain_ready_scan: ScanProgress,
+    pub(crate) chain_ready_horizon: Option<i64>,
+    pub(crate) recurring_due_scan: ScanProgress,
+    pub(crate) recurring_due_horizon: Option<i64>,
+    pub(crate) worker_repair_scan: ScanProgress,
+    pub(crate) worker_pending_scan: ScanProgress,
+    pub(crate) worker_leased_scan: ScanProgress,
+    pub(crate) workflow_repair_scan: ScanProgress,
+    pub(crate) history_cleanup: crate::execution::retention::HistoryCleanupProgress,
+    pub(crate) pinned_definition_gc: crate::execution::PinnedDefinitionGcProgress,
     /// Channel to send group flush events.
     pub(crate) group_flush_tx: Option<mpsc::Sender<GroupFlushEvent>>,
     /// Channel to send timeout events.
@@ -259,14 +307,23 @@ pub struct BackgroundProcessor {
     pub(crate) payload_encryptor: Option<Arc<PayloadEncryptor>>,
     /// Gateway metrics for tracking background tasks.
     pub(crate) metrics: Arc<GatewayMetrics>,
-    /// Monotonic counter of recurring ticks, used to decide when to
-    /// reconcile the `recurring_active` gauge against a full scan rather
-    /// than reading the maintained durable counter (issue #118).
-    pub(crate) recurring_tick_count: std::sync::atomic::AtomicU64,
+    /// Recurring-index reconciliation is spread across scheduling turns. The
+    /// durable counter serves the gauge while a bounded traversal is in
+    /// progress; only a completed traversal replaces its value.
+    pub(crate) recurring_tick_count: u64,
+    pub(crate) recurring_reconcile_scan: ScanProgress,
+    pub(crate) recurring_reconcile_count: usize,
+    pub(crate) recurring_reconcile_active: bool,
+    pub(crate) group_sync_scan: ScanProgress,
+    pub(crate) group_sync_snapshot: HashMap<String, EventGroup>,
+    pub(crate) template_sync: workers::config_sync::TemplateSyncProgress,
+    pub(crate) silence_sync: workers::config_sync::CacheSyncProgress,
+    pub(crate) time_interval_sync: workers::config_sync::CacheSyncProgress,
     /// In-memory copy of retention policies for the reaper.
     pub(crate) retention_policies: HashMap<String, acteon_core::RetentionPolicy>,
+    pub(crate) retention_progress: workers::retention::RetentionProgress,
     /// Optional gateway reference for template sync.
-    pub(crate) gateway: Option<Arc<tokio::sync::RwLock<crate::gateway::Gateway>>>,
+    pub(crate) gateway: Option<Arc<crate::gateway::Gateway>>,
     /// Optional audit sink. When set, the stale-task reaper records an
     /// A2A task-transition audit entry for every task it reaps.
     pub(crate) audit: Option<Arc<dyn AuditStore>>,
@@ -294,9 +351,37 @@ impl BackgroundProcessor {
             group_manager,
             state,
             metrics,
-            recurring_tick_count: std::sync::atomic::AtomicU64::new(0),
+            recurring_tick_count: 0,
+            recurring_reconcile_scan: ScanProgress::default(),
+            recurring_reconcile_count: 0,
+            recurring_reconcile_active: false,
+            group_sync_scan: ScanProgress::default(),
+            group_sync_snapshot: HashMap::new(),
+            template_sync: workers::config_sync::TemplateSyncProgress::default(),
+            silence_sync: workers::config_sync::CacheSyncProgress::default(),
+            time_interval_sync: workers::config_sync::CacheSyncProgress::default(),
             state_machines,
             shutdown_rx,
+            shutdown: CancellationToken::new(),
+            chain_recovery: ChainRecoveryProgress::default(),
+            approval_retry_scan: ScanProgress::default(),
+            stale_task_scan: ScanProgress::default(),
+            task_audit_scan: ScanProgress::default(),
+            scheduled_repair_scan: ScanProgress::default(),
+            scheduled_due_scan: ScanProgress::default(),
+            scheduled_due_horizon: None,
+            timeout_due_scan: ScanProgress::default(),
+            timeout_due_horizon: None,
+            chain_ready_scan: ScanProgress::default(),
+            chain_ready_horizon: None,
+            recurring_due_scan: ScanProgress::default(),
+            recurring_due_horizon: None,
+            worker_repair_scan: ScanProgress::default(),
+            worker_pending_scan: ScanProgress::default(),
+            worker_leased_scan: ScanProgress::default(),
+            workflow_repair_scan: ScanProgress::default(),
+            history_cleanup: crate::execution::retention::HistoryCleanupProgress::default(),
+            pinned_definition_gc: crate::execution::PinnedDefinitionGcProgress::default(),
             group_flush_tx: None,
             timeout_tx: None,
             approval_retry_tx: None,
@@ -305,6 +390,7 @@ impl BackgroundProcessor {
             recurring_action_tx: None,
             payload_encryptor: None,
             retention_policies: HashMap::new(),
+            retention_progress: workers::retention::RetentionProgress::default(),
             gateway: None,
             audit: None,
             stream_tx: None,
@@ -354,10 +440,7 @@ impl BackgroundProcessor {
 
     /// Set the gateway reference for periodic template sync.
     #[must_use]
-    pub fn with_gateway(
-        mut self,
-        gateway: Arc<tokio::sync::RwLock<crate::gateway::Gateway>>,
-    ) -> Self {
+    pub fn with_gateway(mut self, gateway: Arc<crate::gateway::Gateway>) -> Self {
         self.gateway = Some(gateway);
         self
     }
@@ -433,7 +516,8 @@ impl BackgroundProcessor {
     /// Each worker runs immediately once. Subsequent ticks wait one full
     /// period after that worker completes, skipping missed polls instead of
     /// replaying a burst. Simultaneous deadlines follow [`BackgroundJob::ALL`]
-    /// order. Shutdown wins over a ready timer; in-flight ticks finish first.
+    /// order. Shutdown wins over a ready timer. Cooperative discovery stops;
+    /// already admitted repairs finish under their existing effect protocols.
     /// Invalid zero periods are logged and stop the processor.
     pub async fn run(&mut self) {
         if let Err(error) = self.validate_periods() {
@@ -441,6 +525,10 @@ impl BackgroundProcessor {
             return;
         }
         info!("background processor starting");
+        // Split the receiver from the tick borrow so shutdown can notify a
+        // cooperative tick without dropping an admitted external effect.
+        let mut receiver = std::mem::replace(&mut self.shutdown_rx, mpsc::channel(1).1);
+        let shutdown = self.shutdown.clone();
         let now = self.clock.monotonic();
         let mut schedule: Vec<_> = BackgroundJob::ALL
             .into_iter()
@@ -456,17 +544,32 @@ impl BackgroundProcessor {
                 .filter_map(|(index, (_, _, deadline))| deadline.map(|at| (index, at)))
                 .min_by_key(|&(index, at)| (at, index));
             let Some((index, deadline)) = next else {
-                self.shutdown_rx.recv().await;
+                receiver.recv().await;
                 break;
             };
             tokio::select! {
                 biased;
-                _ = self.shutdown_rx.recv() => break,
+                _ = receiver.recv() => break,
                 () = self.clock.sleep_until(deadline) => {}
             }
             let (job, period, _) = schedule[index];
-            if let Err(error) = Box::pin(self.tick(job)).await {
+            let result = {
+                let tick = Box::pin(self.tick(job));
+                tokio::pin!(tick);
+                tokio::select! {
+                    biased;
+                    _ = receiver.recv() => {
+                        shutdown.cancel();
+                        tick.await
+                    },
+                    result = &mut tick => result,
+                }
+            };
+            if let Err(error) = result {
                 error!(?job, %error, "background tick failed");
+            }
+            if shutdown.is_cancelled() {
+                break;
             }
             schedule[index].2 = self.clock.monotonic().checked_add(period);
         }
@@ -479,6 +582,10 @@ impl BackgroundProcessor {
 }
 
 fn validate_periods(config: &BackgroundConfig) -> Result<(), &'static str> {
+    config
+        .recovery_budget
+        .validate()
+        .map_err(|_| "invalid recovery scan budget")?;
     if BackgroundJob::ALL
         .into_iter()
         .any(|job| job.period(config).is_some_and(|p| p.is_zero()))
@@ -503,7 +610,7 @@ pub struct BackgroundProcessorBuilder {
     recurring_action_tx: Option<mpsc::Sender<RecurringActionDueEvent>>,
     payload_encryptor: Option<Arc<PayloadEncryptor>>,
     metrics: Option<Arc<GatewayMetrics>>,
-    gateway: Option<Arc<tokio::sync::RwLock<crate::gateway::Gateway>>>,
+    gateway: Option<Arc<crate::gateway::Gateway>>,
     audit: Option<Arc<dyn AuditStore>>,
     stream_tx: Option<broadcast::Sender<StreamEvent>>,
 }
@@ -643,7 +750,7 @@ impl BackgroundProcessorBuilder {
 
     /// Set the gateway reference for periodic template sync.
     #[must_use]
-    pub fn gateway(mut self, gateway: Arc<tokio::sync::RwLock<crate::gateway::Gateway>>) -> Self {
+    pub fn gateway(mut self, gateway: Arc<crate::gateway::Gateway>) -> Self {
         self.gateway = Some(gateway);
         self
     }
@@ -735,6 +842,8 @@ mod tests {
         let (mut processor, shutdown_tx) = BackgroundProcessorBuilder::new()
             .metrics(Arc::new(GatewayMetrics::default()))
             .config(BackgroundConfig {
+                recovery_budget: BackgroundConfig::default().recovery_budget,
+                repair_interval: BackgroundConfig::default().repair_interval,
                 group_flush_interval: Duration::from_millis(100),
                 timeout_check_interval: Duration::from_millis(100),
                 cleanup_interval: Duration::from_millis(100),
@@ -863,6 +972,8 @@ mod tests {
         let (mut processor, shutdown_tx) = BackgroundProcessorBuilder::new()
             .metrics(Arc::new(GatewayMetrics::default()))
             .config(BackgroundConfig {
+                recovery_budget: BackgroundConfig::default().recovery_budget,
+                repair_interval: BackgroundConfig::default().repair_interval,
                 group_flush_interval: Duration::from_secs(100),
                 timeout_check_interval: Duration::from_secs(100),
                 cleanup_interval: Duration::from_secs(100),
@@ -981,6 +1092,8 @@ mod tests {
         let (mut processor, shutdown_tx) = BackgroundProcessorBuilder::new()
             .metrics(Arc::new(GatewayMetrics::default()))
             .config(BackgroundConfig {
+                recovery_budget: BackgroundConfig::default().recovery_budget,
+                repair_interval: BackgroundConfig::default().repair_interval,
                 group_flush_interval: Duration::from_secs(100),
                 timeout_check_interval: Duration::from_secs(100),
                 cleanup_interval: Duration::from_secs(100),
@@ -1091,6 +1204,8 @@ mod tests {
         let (mut processor, shutdown_tx) = BackgroundProcessorBuilder::new()
             .metrics(Arc::new(GatewayMetrics::default()))
             .config(BackgroundConfig {
+                recovery_budget: BackgroundConfig::default().recovery_budget,
+                repair_interval: BackgroundConfig::default().repair_interval,
                 group_flush_interval: Duration::from_millis(50),
                 timeout_check_interval: Duration::from_secs(100),
                 cleanup_interval: Duration::from_secs(100),
@@ -1339,7 +1454,7 @@ mod tests {
         }
 
         let (rec_tx, _rec_rx) = mpsc::channel(10);
-        let (processor, _shutdown_tx) = BackgroundProcessorBuilder::new()
+        let (mut processor, _shutdown_tx) = BackgroundProcessorBuilder::new()
             .metrics(Arc::clone(&metrics))
             .config(BackgroundConfig {
                 enable_recurring_actions: true,
@@ -1352,7 +1467,7 @@ mod tests {
             .build()
             .unwrap();
 
-        // Tick 0 → reconcile path: full scan, seeds counter + gauge to truth.
+        // Tick 0 completes a bounded traversal for this small population.
         processor.refresh_recurring_active_gauge().await;
         assert_eq!(metrics.snapshot().recurring_active, 3);
         assert_eq!(read_recurring_counter(state.as_ref()).await, 3);
@@ -1372,6 +1487,101 @@ mod tests {
         // Tick 1 → steady-state path: reads the counter (no scan) → gauge = 4.
         processor.refresh_recurring_active_gauge().await;
         assert_eq!(metrics.snapshot().recurring_active, 4);
+    }
+
+    #[tokio::test]
+    async fn recurring_reconciliation_spans_bounded_turns() {
+        let group_manager = Arc::new(GroupManager::new());
+        let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let metrics = Arc::new(GatewayMetrics::default());
+        let future = (Utc::now() + chrono::Duration::hours(1)).timestamp_millis();
+        for id in ["a", "b", "c", "d", "e"] {
+            acteon_state::set_pending_recurring(
+                state.as_ref(),
+                &StateKey::new("ns", "t", KeyKind::PendingRecurring, id),
+                future,
+            )
+            .await
+            .unwrap();
+        }
+        state
+            .set(&acteon_state::recurring_active_counter_key(), "99", None)
+            .await
+            .unwrap();
+
+        let (rec_tx, _rec_rx) = mpsc::channel(10);
+        let (mut processor, _shutdown_tx) = BackgroundProcessorBuilder::new()
+            .metrics(Arc::clone(&metrics))
+            .config(BackgroundConfig {
+                recovery_budget: ScanBudget {
+                    max_records: 2,
+                    max_pages: 1,
+                    page_size: 2,
+                    max_duration: Duration::from_secs(1),
+                },
+                enable_recurring_actions: true,
+                ..BackgroundConfig::default()
+            })
+            .group_manager(group_manager)
+            .state(Arc::clone(&state))
+            .recurring_action_channel(rec_tx)
+            .build()
+            .unwrap();
+
+        processor.refresh_recurring_active_gauge().await;
+        assert_eq!(read_recurring_counter(state.as_ref()).await, 99);
+        assert_eq!(metrics.snapshot().recurring_active, 99);
+        processor.refresh_recurring_active_gauge().await;
+        assert_eq!(read_recurring_counter(state.as_ref()).await, 99);
+        processor.refresh_recurring_active_gauge().await;
+        assert_eq!(read_recurring_counter(state.as_ref()).await, 5);
+        assert_eq!(metrics.snapshot().recurring_active, 5);
+    }
+
+    #[tokio::test]
+    async fn group_sync_publishes_only_a_complete_bounded_snapshot() {
+        let manager = Arc::new(GroupManager::new());
+        let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        for index in 0..5 {
+            let key = format!("group-{index}");
+            let group = EventGroup::new(
+                key.clone(),
+                key.clone(),
+                Utc::now() + chrono::Duration::minutes(1),
+            )
+            .with_scope("ns", "tenant");
+            state
+                .set(
+                    &StateKey::new("ns", "tenant", KeyKind::Group, &key),
+                    &serde_json::to_string(&group).unwrap(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let (mut processor, _shutdown_tx) = BackgroundProcessorBuilder::new()
+            .metrics(Arc::new(GatewayMetrics::default()))
+            .config(BackgroundConfig {
+                recovery_budget: ScanBudget {
+                    max_records: 2,
+                    max_pages: 1,
+                    page_size: 2,
+                    max_duration: Duration::from_secs(1),
+                },
+                ..BackgroundConfig::default()
+            })
+            .group_manager(Arc::clone(&manager))
+            .state(state)
+            .build()
+            .unwrap();
+
+        processor.sync_groups_from_store_bounded().await.unwrap();
+        assert!(manager.get_group("group-0").is_none());
+        processor.sync_groups_from_store_bounded().await.unwrap();
+        assert!(manager.get_group("group-0").is_none());
+        processor.sync_groups_from_store_bounded().await.unwrap();
+        assert!(manager.get_group("group-0").is_some());
+        assert!(manager.get_group("group-4").is_some());
     }
 
     #[tokio::test]
@@ -1946,7 +2156,7 @@ mod tests {
             .await
             .unwrap();
 
-        let processor = BackgroundProcessor::new(
+        let mut processor = BackgroundProcessor::new(
             BackgroundConfig {
                 enable_stale_task_reaper: true,
                 stale_task_check_interval: Duration::from_secs(60),

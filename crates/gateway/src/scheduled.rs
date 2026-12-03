@@ -76,6 +76,51 @@ pub(crate) async fn cleanup_pending(
     Ok(())
 }
 
+/// Rebuild derived scheduling hints from the current canonical record. Discovery
+/// never claims a delivery; the due worker rechecks scope, completion and leases.
+pub(crate) async fn repair_discovery(
+    state: &dyn StateStore,
+    encryptor: Option<&acteon_crypto::PayloadEncryptor>,
+    canonical: &str,
+) -> Result<bool, GatewayError> {
+    let parts: Vec<_> = canonical.splitn(4, ':').collect();
+    if parts.len() != 4
+        || parts[2] != KeyKind::ScheduledAction.as_str()
+        || parts[3].ends_with(":claim")
+    {
+        return Ok(false);
+    }
+    let Some(raw) = state.get(&record_key(parts[0], parts[1], parts[3])).await? else {
+        return Ok(false);
+    };
+    let clear = match encryptor {
+        Some(enc) => match enc.decrypt_str(&raw) {
+            Ok(clear) => clear,
+            Err(error) => {
+                tracing::warn!(%error, key = canonical, "unreadable scheduled record retained for repair");
+                return Ok(false);
+            }
+        },
+        None => raw,
+    };
+    let Ok(record) = serde_json::from_str::<ScheduledRecord>(&clear) else {
+        return Ok(false);
+    };
+    if let Err(error) = record.validate_scope(parts[0], parts[1], parts[3]) {
+        tracing::warn!(%error, key = canonical, "invalid scheduled scope retained for repair");
+        return Ok(false);
+    }
+    if record.completed_at.is_some() {
+        cleanup_pending(state, parts[0], parts[1], parts[3]).await?;
+    } else {
+        let key = pending_key(parts[0], parts[1], parts[3]);
+        let due = record.scheduled_for.timestamp_millis();
+        state.set(&key, &due.to_string(), None).await?;
+        state.index_timeout(&key, due).await?;
+    }
+    Ok(true)
+}
+
 enum DeliveryMutation<'a> {
     Start,
     Renew,

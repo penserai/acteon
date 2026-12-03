@@ -198,9 +198,8 @@ pub async fn stream(
         })?;
 
     // 4. Subscribe to the broadcast channel BEFORE querying audit (avoids gap).
-    let gateway = state.gateway.read().await;
+    let gateway = state.gateway.as_ref();
     let rx = gateway.stream_tx().subscribe();
-    drop(gateway); // Release the read lock immediately.
 
     // 5. Attempt catch-up replay from audit store if Last-Event-ID is present.
     let last_event_id = headers

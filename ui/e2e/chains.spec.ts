@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 test.describe('Chains', () => {
   test.beforeEach(async ({ page }) => {
@@ -26,22 +26,21 @@ test.describe('Chains', () => {
     await expect(table.or(emptyState)).toBeVisible()
   })
 
-  test('table has correct columns when data exists', async ({ page }) => {
+  test('table has correct columns', async ({ page }) => {
     const table = page.locator('table')
-    if (await table.isVisible()) {
-      await expect(table.getByText('Chain ID')).toBeVisible()
-      await expect(table.getByText('Name')).toBeVisible()
-      await expect(table.getByText('Status')).toBeVisible()
-      await expect(table.getByText('Progress')).toBeVisible()
-      await expect(table.getByText('Started')).toBeVisible()
-    }
+    await expect(table.getByText('Chain ID')).toBeVisible()
+    await expect(table.getByText('Name')).toBeVisible()
+    await expect(table.getByText('Status')).toBeVisible()
+    await expect(table.getByText('Progress')).toBeVisible()
+    await expect(table.getByText('Started')).toBeVisible()
   })
 
   test('empty state shows helpful message', async ({ page }) => {
+    await page.route('**/v1/chains**', route => route.fulfill({ json: {"chains": []} }))
+    await page.reload()
     const emptyState = page.getByText('No chain executions')
-    if (await emptyState.isVisible()) {
-      await expect(page.getByText('Chain executions are created when a rule triggers a Chain action')).toBeVisible()
-    }
+    await expect(emptyState).toBeVisible()
+    await expect(page.getByText('Chain executions are created when a rule triggers a Chain action')).toBeVisible()
   })
 
   test('status filter works', async ({ page }) => {
@@ -50,11 +49,10 @@ test.describe('Chains', () => {
     await expect(page).toHaveURL(/status=completed/)
   })
 
-  test('click on chain row navigates to detail page when data exists', async ({ page }) => {
+  test('click on chain row navigates to detail page', async ({ page }) => {
     const tableRows = page.locator('table tbody tr')
-    if ((await tableRows.count()) > 0) {
-      await tableRows.first().click()
-      await expect(page).toHaveURL(/\/chains\//)
-    }
+    await expect(tableRows.first()).toBeVisible()
+    await tableRows.first().click()
+    await expect(page).toHaveURL(/\/chains\//)
   })
 })

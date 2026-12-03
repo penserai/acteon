@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+import { test, expect } from './fixtures'
 
 test.describe('Accessibility', () => {
   test('ARIA landmarks are present on dashboard', async ({ page }) => {
@@ -81,27 +81,24 @@ test.describe('Accessibility', () => {
   test('drawer close button has accessible name', async ({ page }) => {
     await page.goto('/rules')
 
-    // If there are rules, click a row to open drawer
+    // Seeded rules make this exercise the actual drawer.
     const tableRows = page.locator('table tbody tr')
-    if ((await tableRows.count()) > 0) {
-      await tableRows.first().click()
-      const closeBtn = page.getByRole('button', { name: /Close panel/i })
-      await expect(closeBtn).toBeVisible()
-    }
+    await expect(tableRows.first()).toBeVisible()
+    await tableRows.first().click()
+    const closeBtn = page.getByRole('button', { name: /Close panel/i })
+    await expect(closeBtn).toBeVisible()
   })
 
   test('modal can be closed with Escape key', async ({ page }) => {
     await page.goto('/circuit-breakers')
-    await page.waitForTimeout(1000)
 
-    // Open a drawer if providers exist
-    const cards = page.locator('button').filter({ has: page.locator('[class*="font-semibold"]') })
-    if ((await cards.count()) > 0) {
-      await cards.first().click()
-      await expect(page.getByRole('dialog')).toBeVisible()
-      await page.keyboard.press('Escape')
-      await expect(page.getByRole('dialog')).not.toBeVisible()
-    }
+    // Open the seeded provider drawer.
+    const cards = page.getByRole('button', { name: /slack/ })
+    await expect(cards.first()).toBeVisible()
+    await cards.first().click()
+    await expect(page.getByRole('dialog')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('dialog')).not.toBeVisible()
   })
 
   test('breadcrumb shows current page', async ({ page }) => {
@@ -114,10 +111,13 @@ test.describe('Accessibility', () => {
   test('table headers have sort indicators', async ({ page }) => {
     await page.goto('/rules')
     const table = page.locator('table')
-    if (await table.isVisible()) {
-      // Check that th elements have aria-sort attribute
-      const headers = table.locator('th')
-      expect(await headers.count()).toBeGreaterThan(0)
-    }
+    // Check that th elements have aria-sort attribute
+    await expect(table).toBeVisible()
+    const headers = table.locator('th')
+    await expect(headers).not.toHaveCount(0)
+    const priority = table.getByRole('columnheader', { name: 'Pri', exact: true })
+    await expect(priority).toHaveAttribute('aria-sort', 'none')
+    await priority.click()
+    await expect(priority).toHaveAttribute('aria-sort', /^(ascending|descending)$/)
   })
 })

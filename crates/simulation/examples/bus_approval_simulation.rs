@@ -201,6 +201,7 @@ async fn park_tool_call(
         produced_partition: None,
         produced_offset: None,
         produced_at: None,
+        delivery_error: None,
         labels: Default::default(),
     };
     approval.validate()?;

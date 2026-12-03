@@ -1,8 +1,13 @@
 mod approval_retry;
 mod chain_advance;
+mod chain_repair;
+pub(super) mod config_sync;
 mod group_flush;
+mod group_sync;
 mod recurring;
-mod retention;
+mod repair_tickets;
+pub(super) mod retention;
 mod scheduled;
 mod stale_task;
 mod timeout;
+mod worker_repair;

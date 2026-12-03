@@ -728,11 +728,13 @@ Start a durable workflow execution from code (Python / TypeScript SDK).
 
 ### `GET /v1/workflows/executions`
 
-List durable workflow executions.
+List durable workflow executions. Supports `workflow`, `status`, `limit`, and
+opaque `cursor`; responses include `next_cursor` when traversal can continue.
 
 ### `GET /v1/executions/{execution_id}/history`
 
-Retrieve append-only execution event history log.
+Retrieve an append-only execution event-history page. Supports `limit` and an
+opaque `cursor`; responses include `next_cursor` when traversal can continue.
 
 ### `POST /v1/executions/{execution_id}/signal/{signal_name}`
 
@@ -861,13 +863,33 @@ List and create multi-agent conversation threads.
 
 List and configure per-tenant quota policies.
 
+Creation accepts optional `enabled` (defaults to `true`). Explicit `false` creates
+a disabled policy. `window` is a named window or a decimal seconds string; custom
+windows are returned as `{"custom":{"seconds":120}}`. Parameterized overage
+behaviors use `{"degrade":{"fallback_provider":"log"}}` or
+`{"notify":{"target":"ops@example.com"}}`; `block` and `warn` are strings.
+
+`PUT /v1/quotas/{id}` updates `max_actions`, `window`, `overage_behavior`, `enabled`,
+`per_principal`, `description`, and `labels`. Omitted fields stay unchanged;
+`labels: {}` clears labels and `description: ""` clears the displayed description.
+The action limit must remain greater than zero, and changing `per_principal` may
+not duplicate another policy's enforcement scope. Provider, principal, ownership,
+and ID are immutable. Unknown create fields and unknown or immutable update fields
+are rejected with HTTP 422 instead of being silently ignored.
+Quota mutations use bounded optimistic-concurrency retries; unresolved contention
+returns HTTP 409 rather than overwriting another accepted change.
+Static reload uses the same canonical row and tenant-index operations as REST
+mutations. A manifest scope that conflicts with an API-managed policy fails the
+reload without replacing that policy or leaving an orphan row.
+
 ### `GET /v1/quotas/{id}/usage`
 
 Inspect real-time quota consumption and remaining allowance.
 
 ### `POST /v1/quotas/reload`
 
-Trigger manual reload of static quota manifests.
+Trigger manual reload of static quota manifests. Conflicting API-managed scopes
+fail closed; remove or change one of the overlapping policies and retry.
 
 ### `GET /v1/silences` & `POST /v1/silences`
 

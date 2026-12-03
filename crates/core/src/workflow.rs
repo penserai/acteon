@@ -180,6 +180,9 @@ pub struct WorkflowExecution {
     /// Durable cross-execution close effects still awaiting acknowledgement.
     #[serde(default)]
     pub close_pending: bool,
+    /// Durable history-cleanup handoff, prepared after close effects finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_retention: Option<crate::execution_history::HistoryRetention>,
     /// Store revision used by the gateway to fence writes after lock expiry.
     /// Runtime-only; never serialized or exposed in workflow HTTP responses.
     #[serde(skip)]
@@ -233,6 +236,7 @@ impl WorkflowExecution {
             search_attributes: HashMap::new(),
             current_task_id: None,
             close_pending: false,
+            history_retention: None,
             state_version: None,
             created_at: now,
             updated_at: now,

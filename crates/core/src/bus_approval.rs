@@ -311,6 +311,11 @@ pub struct BusApproval {
     pub produced_offset: Option<i64>,
     #[serde(default)]
     pub produced_at: Option<DateTime<Utc>>,
+    /// Permanent delivery refusal. Automatic retries stop until an operator
+    /// explicitly retries after repairing the binding or conversation. The row
+    /// stays `Approving`: earlier attempts may already have published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_error: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub labels: HashMap<String, String>,
 }
@@ -398,6 +403,7 @@ impl BusApproval {
             produced_partition: None,
             produced_offset: None,
             produced_at: None,
+            delivery_error: None,
             labels: HashMap::new(),
         }
     }
@@ -618,6 +624,7 @@ mod tests {
             produced_partition: None,
             produced_offset: None,
             produced_at: None,
+            delivery_error: None,
             labels: HashMap::new(),
         }
     }

@@ -399,6 +399,198 @@ async fn recurring_tick_honors_due_time_end_time_and_advances_the_index() {
     assert!(rx.try_recv().is_err());
 }
 
+async fn seed_pending_approvals(clock: &ManualClock, store: &MemoryStateStore, count: usize) {
+    for index in 0..count {
+        let id = format!("approval-{index:03}");
+        let action = acteon_core::Action::new("ns", "tenant", "effect", "alert", json!({}));
+        let row = json!({"action": action, "token": id, "rule":"human", "status":"pending",
+            "created_at":clock.now(), "expires_at":clock.now()+chrono::Duration::hours(1),
+            "notification_sent":false});
+        store
+            .set(
+                &StateKey::new("ns", "tenant", KeyKind::Approval, id),
+                &row.to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn approval_retry_scan_retains_progress_across_bounded_turns() {
+    let clock = clock();
+    let store = Arc::new(MemoryStateStore::with_clock(clock.clone()));
+    seed_pending_approvals(&clock, &store, 12).await;
+    let (tx, mut rx) = mpsc::channel(20);
+    let (mut worker, _shutdown) = builder(&clock, &store)
+        .approval_retry_channel(tx)
+        .config(BackgroundConfig {
+            recovery_budget: acteon_state::scan::ScanBudget {
+                max_records: 3,
+                max_pages: 1,
+                page_size: 3,
+                max_duration: Duration::from_secs(1),
+            },
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..4 {
+        worker.tick(BackgroundJob::Cleanup).await.unwrap();
+        let mut turn = 0;
+        while let Ok(event) = rx.try_recv() {
+            assert!(seen.insert(event.approval_id));
+            turn += 1;
+        }
+        assert_eq!(turn, 3);
+    }
+    assert_eq!(seen.len(), 12);
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_approval_channel_does_not_hold_cleanup_past_the_admission_deadline() {
+    let clock = clock();
+    let store = Arc::new(MemoryStateStore::with_clock(clock.clone()));
+    seed_pending_approvals(&clock, &store, 3).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    let (mut worker, _shutdown) = builder(&clock, &store)
+        .approval_retry_channel(tx)
+        .config(BackgroundConfig {
+            recovery_budget: acteon_state::scan::ScanBudget {
+                max_records: 3,
+                max_pages: 1,
+                page_size: 3,
+                max_duration: Duration::from_millis(10),
+            },
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..5 {
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            worker.tick(BackgroundJob::Cleanup),
+        )
+        .await
+        .expect("full channel must not stall cleanup")
+        .unwrap();
+        while let Ok(event) = rx.try_recv() {
+            seen.insert(event.approval_id);
+        }
+    }
+    assert_eq!(seen.len(), 3, "a timed-out handoff remains discoverable");
+}
+
+#[tokio::test(start_paused = true)]
+async fn approval_retry_reloads_buffered_rows_after_a_decision_or_notification() {
+    let clock = clock();
+    let store = Arc::new(MemoryStateStore::with_clock(clock.clone()));
+    seed_pending_approvals(&clock, &store, 3).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    let (mut worker, _shutdown) = builder(&clock, &store)
+        .approval_retry_channel(tx)
+        .config(BackgroundConfig {
+            recovery_budget: acteon_state::scan::ScanBudget {
+                max_records: 3,
+                max_pages: 1,
+                page_size: 3,
+                max_duration: Duration::from_millis(10),
+            },
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    worker.tick(BackgroundJob::Cleanup).await.unwrap();
+    assert_eq!(rx.try_recv().unwrap().approval_id, "approval-000");
+    for (id, field, value) in [
+        ("approval-001", "status", json!("approved")),
+        ("approval-002", "notification_sent", json!(true)),
+    ] {
+        let key = StateKey::new("ns", "tenant", KeyKind::Approval, id);
+        let mut row: serde_json::Value =
+            serde_json::from_str(&store.get(&key).await.unwrap().unwrap()).unwrap();
+        row[field] = value;
+        store.set(&key, &row.to_string(), None).await.unwrap();
+    }
+    worker.tick(BackgroundJob::Cleanup).await.unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "buffered discovery cannot replay stale notification state"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_interrupts_approval_channel_backpressure_without_dropping_discovery() {
+    let clock = clock();
+    let store = Arc::new(MemoryStateStore::with_clock(clock.clone()));
+    seed_pending_approvals(&clock, &store, 3).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    let (mut worker, shutdown) = builder(&clock, &store)
+        .approval_retry_channel(tx)
+        .build()
+        .unwrap();
+    let mut running = Box::pin(worker.run());
+    assert!(poll!(&mut running).is_pending());
+    shutdown.send(()).await.unwrap();
+    assert!(poll!(&mut running).is_ready());
+    assert_eq!(rx.try_recv().unwrap().approval_id, "approval-000");
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        store
+            .scan_keys_by_kind(KeyKind::Approval)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn stale_task_recovery_retains_progress_across_bounded_turns() {
+    let clock = clock();
+    let store = Arc::new(MemoryStateStore::with_clock(clock.clone()));
+    let engine = TaskEngine::new(store.clone()).with_clock(clock.clone());
+    for index in 0..12 {
+        let mut task = Task::new_at(
+            format!("task-{index:03}"),
+            "ns",
+            "tenant",
+            clock.now() - chrono::Duration::seconds(60),
+        );
+        task.working_ttl_ms = 1_000;
+        engine.create_task(task).await.unwrap();
+    }
+    let (mut worker, _shutdown) = builder(&clock, &store)
+        .config(BackgroundConfig {
+            enable_stale_task_reaper: true,
+            recovery_budget: acteon_state::scan::ScanBudget {
+                max_records: 3,
+                max_pages: 1,
+                page_size: 3,
+                max_duration: Duration::from_secs(1),
+            },
+            ..Default::default()
+        })
+        .build()
+        .unwrap();
+    for turn in 1..=4 {
+        worker.tick(BackgroundJob::StaleTasks).await.unwrap();
+        let mut failed = 0;
+        for index in 0..12 {
+            let task = engine
+                .get_task(&TaskScope::new("ns", "tenant"), &format!("task-{index:03}"))
+                .await
+                .unwrap()
+                .unwrap();
+            failed += usize::from(task.status.state == TaskState::Failed);
+        }
+        assert_eq!(failed, turn * 3);
+    }
+}
+
 #[tokio::test]
 async fn dropping_poll_loop_unregisters_its_wait() {
     let clock = clock();

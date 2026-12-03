@@ -21,7 +21,6 @@ use axum::{
 };
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::RwLock;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -193,7 +192,7 @@ impl Fixture {
         let metrics = gateway.metrics_arc();
         let state = AppState {
             timeline: None,
-            gateway: Arc::new(RwLock::new(gateway)),
+            gateway: Arc::new(gateway),
             metrics,
             audit: None,
             analytics: None,
@@ -439,8 +438,7 @@ async fn http_sessions_bind_owner_fresh_grants_scope_and_definition() {
     changed.updated_at = chrono::Utc::now();
     f.state
         .gateway
-        .read()
-        .await
+        .as_ref()
         .state_store()
         .set(
             &StateKey::new("test", "tenant", KeyKind::BusSubscription, &f.sub.id),
@@ -563,8 +561,7 @@ async fn http_sessions_bound_records_and_expire_unacknowledged_work_without_comm
     f.sub.ack_timeout_ms = 1500;
     f.state
         .gateway
-        .read()
-        .await
+        .as_ref()
         .state_store()
         .set(
             &StateKey::new("test", "tenant", KeyKind::BusSubscription, &f.sub.id),

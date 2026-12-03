@@ -1,7 +1,7 @@
 /**
  * Playwright script to capture Rule Playground screenshots with realistic mock data.
  *
- * Usage: npx playwright test playground-screenshots --project chromium
+ * Usage: npm run test:visual -- playground-screenshots --project chromium
  */
 import { test } from '@playwright/test'
 import path from 'node:path'

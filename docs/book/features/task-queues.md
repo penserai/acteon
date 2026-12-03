@@ -119,7 +119,11 @@ Scaling is horizontal: add more workers polling the same queue.
   `queue:{queue_name}` and can be inspected and resubmitted from the UI.
 - Enable `[background] enabled = true` to repair interrupted enqueue discovery
   on the cleanup cadence (default 60 seconds). Background processing is disabled
-  by default. Embedders can call `Gateway::reconcile_worker_task_indexes()`.
+  by default. Background repair uses bounded, resumable pages and combines
+  canonical index repair with result-handoff recovery. The limits are configured
+  under `[background.recovery]`. Stale pending and leased hints have separate
+  bounded traversals. Embedders can call the explicit whole-store maintenance
+  facade `Gateway::reconcile_worker_task_indexes()`.
 - Active discovery remains present throughout leases and retries. The scoped
   primary record determines ownership; stale indexes cannot redeliver terminal
   tasks. Enqueue never overwrites an existing task ID.

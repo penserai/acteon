@@ -49,6 +49,8 @@ impl Gateway {
 
     /// Rebuild continuation and timer discovery after interrupted workflow
     /// writes. Each receiving execution is reloaded under its workflow lock.
+    /// This whole-store maintenance facade shares record repairs with the
+    /// bounded background traversal.
     pub async fn reconcile_workflow_discovery(&self) -> Result<usize, GatewayError> {
         let rows = self
             .state
@@ -57,36 +59,8 @@ impl Gateway {
         let mut repaired = 0;
         let mut first_error = None;
         for (key, _) in rows {
-            let parts: Vec<_> = key.splitn(4, ':').collect();
-            if parts.len() != 4 || parts[2] != WORKFLOW_EXEC_KIND {
-                continue;
-            }
-            let repair = async {
-                let guard = self.lock_workflow(parts[3]).await?;
-                let result = async {
-                    if let Some(exec) = self.load_workflow(parts[0], parts[1], parts[3]).await? {
-                        self.repair_workflow_discovery(&exec).await?;
-                        let version = exec.state_version.filter(|_| !exec.status.is_active());
-                        return Ok::<_, GatewayError>((
-                            Self::terminal_workflow_follow_ups(&exec),
-                            version,
-                        ));
-                    }
-                    Ok((Vec::new(), None))
-                }
-                .await;
-                guard
-                    .release()
-                    .await
-                    .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-                let (follow_ups, version) = result?;
-                self.run_follow_ups(parts[0], parts[1], follow_ups).await?;
-                self.finish_workflow_close(parts[0], parts[1], parts[3], version)
-                    .await
-            }
-            .await;
-            match repair {
-                Ok(()) => repaired += 1,
+            match self.repair_workflow_discovery_key(&key).await {
+                Ok(done) => repaired += usize::from(done),
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
@@ -96,6 +70,36 @@ impl Gateway {
             Some(error) => Err(error),
             None => Ok(repaired),
         }
+    }
+
+    pub(crate) async fn repair_workflow_discovery_key(
+        &self,
+        canonical: &str,
+    ) -> Result<bool, GatewayError> {
+        let parts: Vec<_> = canonical.splitn(4, ':').collect();
+        if parts.len() != 4 || parts[2] != WORKFLOW_EXEC_KIND {
+            return Ok(false);
+        }
+        let guard = self.lock_workflow(parts[3]).await?;
+        let result = async {
+            if let Some(exec) = self.load_workflow(parts[0], parts[1], parts[3]).await? {
+                self.repair_workflow_listing_index(&exec).await?;
+                self.repair_workflow_discovery(&exec).await?;
+                let version = exec.state_version.filter(|_| !exec.status.is_active());
+                return Ok::<_, GatewayError>((Self::terminal_workflow_follow_ups(&exec), version));
+            }
+            Ok((Vec::new(), None))
+        }
+        .await;
+        guard
+            .release()
+            .await
+            .map_err(|error| GatewayError::LockFailed(error.to_string()))?;
+        let (follow_ups, version) = result?;
+        self.run_follow_ups(parts[0], parts[1], follow_ups).await?;
+        self.finish_workflow_close(parts[0], parts[1], parts[3], version)
+            .await?;
+        Ok(true)
     }
     pub(super) async fn finish_workflow_close(
         &self,
@@ -111,13 +115,25 @@ impl Gateway {
         let result = async {
             if let Some(mut exec) = self.load_workflow(namespace, tenant, id).await?
                 && !exec.status.is_active()
-                && exec.close_pending
                 // Only acknowledge the terminal snapshot whose effects ran.
                 && exec.state_version == Some(version)
             {
-                exec.close_pending = false;
-                self.persist_workflow(&mut exec, Some(COMPLETED_WORKFLOW_TTL))
-                    .await?;
+                if exec.close_pending || exec.history_retention.is_none() {
+                    exec.close_pending = false;
+                    // Persist the deadline without native expiry first. Legacy
+                    // terminal records receive one conservative retention period
+                    // on adoption; subsequent repairs never refresh it.
+                    exec.history_retention = Some(crate::execution::retention::prepare_marker(
+                        self.clock.now(), COMPLETED_WORKFLOW_TTL,
+                    )?);
+                    self.persist_workflow(&mut exec).await?;
+                }
+                if let Err(error) = self.finish_workflow_history_retention(&mut exec).await {
+                    // Close acknowledgement committed. Preserve that result;
+                    // canonical recovery retries the unfinished expiry handoff.
+                    tracing::warn!(execution_id = %id, %error, "workflow history retention requires repair");
+                }
+                self.repair_workflow_listing_index(&exec).await?;
             }
             Ok(())
         }

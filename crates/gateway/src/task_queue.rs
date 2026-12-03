@@ -35,11 +35,11 @@ use crate::error::GatewayError;
 use crate::gateway::Gateway;
 
 /// State-store kind for worker task records.
-const WORKER_TASK_KIND: &str = "worker_task";
+pub(crate) const WORKER_TASK_KIND: &str = "worker_task";
 /// Per-queue active discovery (`{queue}:{task_id}`), retaining its legacy kind name.
-const QUEUE_PENDING_KIND: &str = "queue_pending";
+pub(crate) const QUEUE_PENDING_KIND: &str = "queue_pending";
 /// Legacy leased index, read only for migration cleanup.
-const QUEUE_LEASED_KIND: &str = "queue_leased";
+pub(crate) const QUEUE_LEASED_KIND: &str = "queue_leased";
 
 /// CAS retry budget for task transitions.
 const MAX_CAS_ATTEMPTS: usize = 5;

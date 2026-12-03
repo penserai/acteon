@@ -88,7 +88,7 @@ return {1, next_version}
 
 /// Conditional deletion of a live version, including legacy strings at version 1.
 /// KEYS: hash, legacy string, scope index, global kind index. ARGV: expected version, canonical
-/// key index member. A version conflict changes no stored value.
+/// key index member, optional expected raw value. A conflict changes no stored value.
 pub const COMPARE_AND_DELETE: &str = r"
 local current = redis.call('HGET', KEYS[1], 'v')
 local version
@@ -103,9 +103,47 @@ if not version then return redis.error_reply('missing entry version') end
 redis.call('ZADD', KEYS[3], 0, ARGV[2])
 redis.call('ZADD', KEYS[4], 0, ARGV[2])
 if version ~= tonumber(ARGV[1]) then return 0 end
+if ARGV[3] and current ~= ARGV[3] then return 0 end
 redis.call('DEL', KEYS[1], KEYS[2])
 redis.call('ZREM', KEYS[3], ARGV[2])
 redis.call('ZREM', KEYS[4], ARGV[2])
+return 1
+";
+
+/// Atomic guarded deletion and create-only durable receipt. KEYS: target
+/// hash/string, guard hash/string, receipt hash/string, target scope/kind indexes,
+/// receipt scope/kind indexes, fence hash/string (or repeated guard when absent).
+/// ARGV: target version/value, guard version/value, receipt value, target
+/// canonical key, receipt canonical key, fence version/value.
+pub const DELETE_WITH_RECEIPT: &str = r"
+local function matches(hash, legacy, version, expected)
+    local ht = redis.call('TYPE', hash).ok
+    local st = redis.call('TYPE', legacy).ok
+    if (ht ~= 'none' and ht ~= 'hash') or (st ~= 'none' and st ~= 'string') then
+        error('invalid canonical entry type')
+    end
+    if ht == 'hash' then
+        local value = redis.call('HGET', hash, 'v')
+        local current = redis.call('HGET', hash, 'ver')
+        return value and value == expected and current == version
+    end
+    return st == 'string' and version == '1' and redis.call('GET', legacy) == expected
+end
+if not matches(KEYS[1], KEYS[2], ARGV[1], ARGV[2]) or
+   not matches(KEYS[3], KEYS[4], ARGV[3], ARGV[4]) or
+   not matches(KEYS[11], KEYS[12], ARGV[8], ARGV[9]) then return 0 end
+if redis.call('EXISTS', KEYS[5], KEYS[6]) ~= 0 then return 0 end
+-- Lua errors do not roll back earlier writes. Validate index types first.
+for i = 7, 10 do
+    local typ = redis.call('TYPE', KEYS[i]).ok
+    if typ ~= 'none' and typ ~= 'zset' then return redis.error_reply('invalid discovery index type') end
+end
+redis.call('HSET', KEYS[5], 'v', ARGV[5], 'ver', 1)
+redis.call('ZADD', KEYS[9], 0, ARGV[7])
+redis.call('ZADD', KEYS[10], 0, ARGV[7])
+redis.call('DEL', KEYS[1], KEYS[2])
+redis.call('ZREM', KEYS[7], ARGV[6])
+redis.call('ZREM', KEYS[8], ARGV[6])
 return 1
 ";
 
@@ -176,4 +214,20 @@ end
 redis.call('ZADD', KEYS[3], 0, ARGV[3])
 redis.call('ZADD', KEYS[4], 0, ARGV[3])
 return value
+";
+/// Read at most N index candidates. A cursor keeps the first unreturned member
+/// as a witness. If it was removed/rescheduled, revisit its deadline bucket;
+/// this may duplicate hints but cannot skip the rest of a stable bucket.
+/// KEYS: due ZSET. ARGV: horizon, candidate count, witness member, witness score.
+pub const READ_DUE_PAGE: &str = r"
+local start = '-inf'
+if ARGV[3] ~= '' then
+    start = ARGV[4]
+    local score = redis.call('ZSCORE', KEYS[1], ARGV[3])
+    if score and tonumber(score) == tonumber(ARGV[4]) then
+        local rank = redis.call('ZRANK', KEYS[1], ARGV[3])
+        return redis.call('ZRANGE', KEYS[1], rank, rank + tonumber(ARGV[2]) - 1, 'WITHSCORES')
+    end
+end
+return redis.call('ZRANGEBYSCORE', KEYS[1], start, ARGV[1], 'WITHSCORES', 'LIMIT', 0, ARGV[2])
 ";

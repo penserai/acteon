@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the cross-language operation catalog directly from registered routes.
+"""Generate the cross-language operation catalog from the canonical manifest.
 
 Run with --check in CI. Streaming endpoints remain on the native streaming APIs;
 this catalog covers finite JSON/text HTTP operations, including optional features.
@@ -11,83 +11,26 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-STREAMING = {
-    "a2a_a2a_rpc",
-    "a2a_a2a_task_events",
-    "agent_services_rpc",
-    "bus_subscribe",
-    "bus_consume_stream",
-    "stream_stream",
-    "subscribe_subscribe",
-}
-
-# Some protocol operations share one framework route because their action verb
-# is encoded as a suffix on the final path segment. Keep the generated client
-# catalog at the protocol-operation level while permission checks inventory the
-# single route that Axum actually matches.
-LOGICAL_ROUTE_VARIANTS = {
-    "agent_services_peer_submission_action": [
-        {
-            "name": "agent_services_peer_cancel",
-            "path": "/a2a/agents/{agent}/v1/tasks/{id}/peers/{target}/{skill}/submissions/{submission}:cancel",
-        },
-        {
-            "name": "agent_services_peer_refresh",
-            "path": "/a2a/agents/{agent}/v1/tasks/{id}/peers/{target}/{skill}/submissions/{submission}:refresh",
-        },
-    ],
-    "governance_federation_delivery_action": [
-        {
-            "name": "governance_abandon_federation_delivery",
-            "path": "/v1/governance/federation/deliveries/{delivery_id}:abandon",
-        },
-        {
-            "name": "governance_reconcile_federation_delivery",
-            "path": "/v1/governance/federation/deliveries/{delivery_id}:reconcile",
-        },
-    ],
-}
+MANIFEST = json.loads((ROOT / "crates/server/src/api/routes.json").read_text())
 
 def registered_operations():
-    source = (ROOT / "crates/server/src/api/mod.rs").read_text()
-    chunks = re.split(r'\.route\(\s*"', source)[1:]
-    result = []
-    for chunk in chunks:
-        path, rest = chunk.split('"', 1)
-        # Stop at the close of this route call, respecting nested calls.
-        depth = 1
-        end = 0
-        for end, char in enumerate(rest):
-            if char == "(":
-                depth += 1
-            elif char == ")":
-                depth -= 1
-                if not depth:
-                    break
-        for method, module, handler in re.findall(
-            r"\b(get|post|put|delete|patch)\((\w+)::(\w+)\)", rest[:end]
-        ):
-            name = module + "_" + handler
-            result.append(
-                {
-                    "name": name,
-                    "method": method.upper(),
-                    "path": path,
-                    "parameters": re.findall(r"\{(\w+)\}", path),
-                    "response": "stream"
-                    if name in STREAMING
-                    else "text"
-                    if module == "prometheus"
-                    else "json",
-                }
-            )
+    result = [
+        {
+            "name": route["name"],
+            "method": route["method"],
+            "path": route["path"],
+            "parameters": re.findall(r"\{(\w+)\}", route["path"]),
+            "response": route["response"],
+        }
+        for route in MANIFEST["routes"]
+    ]
     assert len({x["name"] for x in result}) == len(result), "Duplicate operation names"
     return sorted(result, key=lambda x: x["name"])
 
 def operations():
     result = []
     for operation in registered_operations():
-        variants = LOGICAL_ROUTE_VARIANTS.get(operation["name"])
+        variants = MANIFEST["logical_variants"].get(operation["name"])
         if variants is None:
             result.append(operation)
             continue

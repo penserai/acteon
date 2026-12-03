@@ -624,7 +624,7 @@ impl Gateway {
             .owned_receipt(attempt)
             .await
             .map_err(admission_gateway_error)?;
-        let config = self.chains.read().get(name).cloned().ok_or_else(|| {
+        let config = self.chain_domain.get(name).ok_or_else(|| {
             GatewayError::ChainError(format!("chain configuration not found: {name}"))
         })?;
         if config.steps.is_empty() || !config.validate().is_empty() {

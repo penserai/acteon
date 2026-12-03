@@ -56,27 +56,8 @@ impl Gateway {
             .await?;
         let mut completed = 0;
         let mut first_error = None;
-        for (key, raw) in rows {
-            let parts: Vec<_> = key.splitn(4, ':').collect();
-            if parts.len() != 4 || parts[2] != WORKER_TASK_KIND {
-                continue;
-            }
-            let task = match self.decode_worker_task(&raw, parts[0], parts[1], parts[3]) {
-                Ok(task) => task,
-                Err(error) => {
-                    warn!(%error, "invalid worker handoff record retained");
-                    continue;
-                }
-            };
-            if task.status.is_active()
-                || task
-                    .handoff
-                    .as_ref()
-                    .is_none_or(|handoff| handoff.completed_at.is_some())
-            {
-                continue;
-            }
-            match Box::pin(self.deliver_worker_handoff(parts[0], parts[1], parts[3])).await {
+        for (key, _) in rows {
+            match self.repair_worker_handoff_key(&key).await {
                 Ok(true) => completed += 1,
                 Ok(false) => {}
                 Err(error) => {
@@ -88,6 +69,39 @@ impl Gateway {
             Some(error) => Err(error),
             None => Ok(completed),
         }
+    }
+
+    pub(crate) async fn repair_worker_handoff_key(
+        &self,
+        canonical: &str,
+    ) -> Result<bool, GatewayError> {
+        let parts: Vec<_> = canonical.splitn(4, ':').collect();
+        if parts.len() != 4 || parts[2] != WORKER_TASK_KIND {
+            return Ok(false);
+        }
+        let Some(raw) = self
+            .state
+            .get(&task_key(parts[0], parts[1], parts[3]))
+            .await?
+        else {
+            return Ok(false);
+        };
+        let task = match self.decode_worker_task(&raw, parts[0], parts[1], parts[3]) {
+            Ok(task) => task,
+            Err(error) => {
+                warn!(%error, "invalid worker handoff record retained");
+                return Ok(false);
+            }
+        };
+        if task.status.is_active()
+            || task
+                .handoff
+                .as_ref()
+                .is_none_or(|handoff| handoff.completed_at.is_some())
+        {
+            return Ok(false);
+        }
+        Box::pin(self.deliver_worker_handoff(parts[0], parts[1], parts[3])).await
     }
 
     async fn claim_worker_handoff(

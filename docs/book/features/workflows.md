@@ -97,6 +97,10 @@ same step name in a loop yields stable, distinct checkpoints.
   mid-run simply re-delivers the task and the function replays its
   checkpoints (3 attempts by default, then the execution fails).
 
+Workflow lists are newest-first bounded index queries. Use the opaque
+`next_cursor` response as the next request's `cursor`; `limit` is capped at 200,
+and selective filters may yield a short page with a continuation.
+
 ## Workflows vs. chains
 
 | | Chains | Workflows |
