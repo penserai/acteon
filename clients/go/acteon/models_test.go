@@ -2,6 +2,7 @@ package acteon
 
 import (
 	"encoding/json"
+	"os"
 	"testing"
 )
 
@@ -243,6 +244,24 @@ func TestProviderHealthStatus(t *testing.T) {
 	}
 	if status.SuccessRate != 98.67 {
 		t.Errorf("expected success rate 98.67, got %f", status.SuccessRate)
+	}
+}
+
+func TestProviderHealthFreshnessFixture(t *testing.T) {
+	raw, err := os.ReadFile("../../contract-fixtures/provider-health.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response ListProviderHealthResponse
+	if err := json.Unmarshal(raw, &response); err != nil {
+		t.Fatal(err)
+	}
+	status := response.Providers[0]
+	if status.HealthCheckedAt == nil || *status.HealthCheckedAt != 1707900000000 {
+		t.Fatalf("missing health timestamp: %+v", status)
+	}
+	if status.HealthCacheTtlMs == nil || *status.HealthCacheTtlMs != 10000 {
+		t.Fatalf("missing cache lifetime: %+v", status)
 	}
 }
 

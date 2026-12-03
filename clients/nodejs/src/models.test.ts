@@ -1,4 +1,5 @@
 import { describe, it, assert } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   createWebhookAction,
   parseActionOutcome,
@@ -91,6 +92,14 @@ describe("createWebhookAction", () => {
 });
 
 describe("parseProviderHealthStatus", () => {
+  it("consumes health freshness from the shared provider-health fixture", () => {
+    const fixture = JSON.parse(readFileSync(new URL("../../contract-fixtures/provider-health.json", import.meta.url), "utf8"));
+    const status = parseListProviderHealthResponse(fixture).providers[0];
+    assert.equal(status.healthCheckedAt, 1707900000000);
+    assert.equal(status.healthCacheTtlMs, 10000);
+    delete fixture.providers[0].circuit_breaker_state;
+    assert.equal(parseListProviderHealthResponse(fixture).providers[0].circuitBreakerState, undefined);
+  });
   it("parses provider health status with all fields", () => {
     const data = {
       provider: "email",

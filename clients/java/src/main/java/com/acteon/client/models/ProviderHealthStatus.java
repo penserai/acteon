@@ -7,6 +7,8 @@ public class ProviderHealthStatus {
     private String provider;
     private boolean healthy;
     private String healthCheckError;
+    private Long healthCheckedAt;
+    private Long healthCacheTtlMs;
     private String circuitBreakerState;
     private int totalRequests;
     private int successes;
@@ -26,6 +28,10 @@ public class ProviderHealthStatus {
     public void setHealthy(boolean healthy) { this.healthy = healthy; }
 
     public String getHealthCheckError() { return healthCheckError; }
+    public Long getHealthCheckedAt() { return healthCheckedAt; }
+    public void setHealthCheckedAt(Long healthCheckedAt) { this.healthCheckedAt = healthCheckedAt; }
+    public Long getHealthCacheTtlMs() { return healthCacheTtlMs; }
+    public void setHealthCacheTtlMs(Long healthCacheTtlMs) { this.healthCacheTtlMs = healthCacheTtlMs; }
     public void setHealthCheckError(String healthCheckError) { this.healthCheckError = healthCheckError; }
 
     public String getCircuitBreakerState() { return circuitBreakerState; }

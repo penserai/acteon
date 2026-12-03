@@ -1,12 +1,20 @@
 """Tests for provider health models in acteon_client.models."""
 
+import json
 import unittest
+from pathlib import Path
 
 from acteon_client.models import ListProviderHealthResponse, ProviderHealthStatus
 
 
 class TestProviderHealthStatus(unittest.TestCase):
     """Tests for the ProviderHealthStatus dataclass."""
+
+    def test_shared_provider_health_freshness(self):
+        fixture = Path(__file__).parents[2] / "contract-fixtures" / "provider-health.json"
+        status = ListProviderHealthResponse.from_dict(json.loads(fixture.read_text())).providers[0]
+        self.assertEqual(status.health_checked_at, 1707900000000)
+        self.assertEqual(status.health_cache_ttl_ms, 10000)
 
     def test_from_dict_complete(self):
         """ProviderHealthStatus.from_dict() should parse all fields."""
@@ -63,6 +71,8 @@ class TestProviderHealthStatus(unittest.TestCase):
         self.assertIsNone(status.health_check_error)
         self.assertIsNone(status.last_request_at)
         self.assertIsNone(status.last_error)
+        del data["circuit_breaker_state"]
+        self.assertIsNone(ProviderHealthStatus.from_dict(data).circuit_breaker_state)
 
 
 class TestListProviderHealthResponse(unittest.TestCase):

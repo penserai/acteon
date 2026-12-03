@@ -11,6 +11,7 @@ use crate::provider::DynProvider;
 /// reference or wrapped in an `Arc`.
 pub struct ProviderRegistry {
     providers: HashMap<String, Arc<dyn DynProvider>>,
+    pub(crate) health_cache: tokio::sync::Mutex<Option<crate::health::HealthSnapshot>>,
 }
 
 impl ProviderRegistry {
@@ -18,6 +19,7 @@ impl ProviderRegistry {
     pub fn new() -> Self {
         Self {
             providers: HashMap::new(),
+            health_cache: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -26,6 +28,8 @@ impl ProviderRegistry {
     ///
     /// If a provider with the same name already exists, it is replaced.
     pub fn register(&mut self, provider: Arc<dyn DynProvider>) {
+        // The cached sample belongs to exactly this provider registry revision.
+        *self.health_cache.get_mut() = None;
         let name = provider.name().to_owned();
         self.providers.insert(name, provider);
     }

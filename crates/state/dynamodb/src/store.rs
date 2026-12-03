@@ -828,6 +828,7 @@ impl StateStore for DynamoStateStore {
         // For DynamoDB, we need to scan the entire table and filter by kind.
         // This is expensive but necessary for global scans.
         let sk_prefix = format!("{kind}:");
+        let pk_prefix = format!("{}:", self.prefix);
 
         let now_epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -842,10 +843,11 @@ impl StateStore for DynamoStateStore {
                 .scan()
                 .table_name(&self.table_name)
                 .filter_expression(
-                    "begins_with(sk, :sk_prefix) AND \
+                    "begins_with(pk, :pk_prefix) AND begins_with(sk, :sk_prefix) AND \
                      (attribute_not_exists(expires_at) OR expires_at > :now)",
                 )
                 .expression_attribute_values(":sk_prefix", AttributeValue::S(sk_prefix.clone()))
+                .expression_attribute_values(":pk_prefix", AttributeValue::S(pk_prefix.clone()))
                 .expression_attribute_values(":now", AttributeValue::N(now_epoch.to_string()));
 
             if let Some(key) = exclusive_start_key {
@@ -865,7 +867,9 @@ impl StateStore for DynamoStateStore {
                 };
                 // pk format: {prefix}:{namespace}:{tenant}
                 // Strip the prefix to get namespace:tenant
-                let ns_tenant = pk.strip_prefix(&format!("{}:", self.prefix)).unwrap_or(&pk);
+                let Some(ns_tenant) = pk.strip_prefix(&pk_prefix) else {
+                    continue;
+                };
 
                 let sk = match item.get("sk") {
                     Some(AttributeValue::S(s)) => s.clone(),
@@ -1184,6 +1188,57 @@ mod integration_tests {
         acteon_state::testing::run_bounded_scan_conformance_tests(&store)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn global_scans_isolate_storage_prefixes() {
+        let config = test_config();
+        let own = DynamoStateStore::new(&config).await.unwrap();
+        let other = DynamoStateStore::new(&DynamoConfig {
+            key_prefix: format!("other-{}", uuid::Uuid::new_v4()),
+            ..config
+        })
+        .await
+        .unwrap();
+        create_table(&own.client, &own.table_name).await.unwrap();
+        let key = StateKey::new(
+            "ns",
+            "tenant",
+            KeyKind::Custom(format!("isolation-{}", uuid::Uuid::new_v4())),
+            "id",
+        );
+        own.set(&key, "own", None).await.unwrap();
+        other.set(&key, "foreign", None).await.unwrap();
+        let expected = vec![(key.canonical(), "own".to_owned())];
+        assert_eq!(
+            own.scan_keys_by_kind(key.kind.clone()).await.unwrap(),
+            expected
+        );
+        for bounded in [false, true] {
+            let mut cursor = None;
+            let mut entries = Vec::new();
+            for _ in 0..10_000 {
+                let page: StateScanPage = if bounded {
+                    own.scan_keys_by_kind_page_bounded(key.kind.clone(), cursor.as_deref(), 1000)
+                        .await
+                        .unwrap()
+                        .into()
+                } else {
+                    own.scan_keys_by_kind_page(key.kind.clone(), cursor.as_deref(), 1000)
+                        .await
+                        .unwrap()
+                };
+                entries.extend(page.entries);
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert!(cursor.is_none());
+            assert_eq!(entries, expected);
+        }
+        own.delete(&key).await.unwrap();
+        other.delete(&key).await.unwrap();
     }
 
     #[tokio::test]

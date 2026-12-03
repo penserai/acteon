@@ -8,7 +8,6 @@ permissions:
   contents: read
 jobs:
   python:
-    if: github.head_ref != 'codex/consolidated-build-deps'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -32,7 +31,6 @@ jobs:
           cd /tmp
           /tmp/acteon-wheel/bin/python -c 'from acteon_client import ActeonClient'
   node:
-    if: github.head_ref != 'codex/consolidated-build-deps'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -52,7 +50,6 @@ jobs:
       - run: npm run package:check
       - run: npm audit --audit-level=high
   go:
-    if: github.head_ref != 'codex/consolidated-build-deps'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,7 +59,6 @@ jobs:
           cache-dependency-path: clients/go/go.sum
       - run: cd clients/go && go test -race ./... && go vet ./...
   java:
-    if: github.head_ref != 'codex/consolidated-build-deps'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

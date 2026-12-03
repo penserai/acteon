@@ -11,8 +11,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  SCCACHE_GHA_ENABLED: ${{ github.head_ref != 'codex/consolidated-build-deps' && 'true' || '' }}
-  RUSTC_WRAPPER: ${{ github.head_ref != 'codex/consolidated-build-deps' && 'sccache' || '' }}
+  SCCACHE_GHA_ENABLED: 'true'
+  RUSTC_WRAPPER: sccache
 
 # `acteon-bus` brings in `rdkafka-sys` 4.10 which vendors librdkafka
 # 2.12.1 and builds it statically through `cmake-build`. librdkafka
@@ -21,127 +21,69 @@ env:
 # fails on runners that don't have libcurl headers. Every Rust job
 # that compiles the workspace needs them.
 
-# The consolidated dependency PR runs the required non-Docker checks on the
-# self-hosted Mac so their branch-protection contexts remain present without
-# using hosted runner minutes.
 jobs:
   check:
     name: "Check (${{ matrix.rust }})"
-    runs-on: ${{ github.head_ref == 'codex/consolidated-build-deps' && fromJSON('["self-hosted","macOS","X64"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         rust: [stable, "1.88"]
     steps:
-      - name: Configure macOS arm64 toolchain
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p "$RUNNER_TEMP/arm64-bin"
-          printf '#!/bin/sh\nexec /usr/bin/arch -arm64 /usr/bin/xcrun "$@"\n' > "$RUNNER_TEMP/arm64-bin/xcrun"
-          chmod +x "$RUNNER_TEMP/arm64-bin/xcrun"
-          echo "$RUNNER_TEMP/arm64-bin" >> "$GITHUB_PATH"
-          echo "/Library/Developer/CommandLineTools/usr/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          echo "SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" >> "$GITHUB_ENV"
-          echo "CC=/Library/Developer/CommandLineTools/usr/bin/cc" >> "$GITHUB_ENV"
-          echo "CXX=/Library/Developer/CommandLineTools/usr/bin/c++" >> "$GITHUB_ENV"
-          echo "AR=/Library/Developer/CommandLineTools/usr/bin/ar" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/Library/Developer/CommandLineTools/usr/bin/cc" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install librdkafka build deps
-        if: github.head_ref != 'codex/consolidated-build-deps'
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ matrix.rust }}
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: github.head_ref != 'codex/consolidated-build-deps'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: github.head_ref != 'codex/consolidated-build-deps'
       - run: cargo check --locked --workspace --all-targets
 
   clippy:
     name: "Clippy (${{ matrix.rust }})"
-    runs-on: ${{ github.head_ref == 'codex/consolidated-build-deps' && fromJSON('["self-hosted","macOS","X64"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         rust: [stable, "1.88"]
     steps:
-      - name: Configure macOS arm64 toolchain
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p "$RUNNER_TEMP/arm64-bin"
-          printf '#!/bin/sh\nexec /usr/bin/arch -arm64 /usr/bin/xcrun "$@"\n' > "$RUNNER_TEMP/arm64-bin/xcrun"
-          chmod +x "$RUNNER_TEMP/arm64-bin/xcrun"
-          echo "$RUNNER_TEMP/arm64-bin" >> "$GITHUB_PATH"
-          echo "/Library/Developer/CommandLineTools/usr/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          echo "SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" >> "$GITHUB_ENV"
-          echo "CC=/Library/Developer/CommandLineTools/usr/bin/cc" >> "$GITHUB_ENV"
-          echo "CXX=/Library/Developer/CommandLineTools/usr/bin/c++" >> "$GITHUB_ENV"
-          echo "AR=/Library/Developer/CommandLineTools/usr/bin/ar" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/Library/Developer/CommandLineTools/usr/bin/cc" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install librdkafka build deps
-        if: github.head_ref != 'codex/consolidated-build-deps'
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ matrix.rust }}
           components: clippy
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: github.head_ref != 'codex/consolidated-build-deps'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: github.head_ref != 'codex/consolidated-build-deps'
       - run: cargo clippy --locked --workspace --no-deps -- -D warnings
 
   test:
     name: "Test (${{ matrix.rust }})"
-    runs-on: ${{ github.head_ref == 'codex/consolidated-build-deps' && fromJSON('["self-hosted","macOS","X64"]') || 'ubuntu-latest' }}
-    env:
-      CARGO_PROFILE_DEV_DEBUG: ${{ github.head_ref == 'codex/consolidated-build-deps' && '1' || '2' }}
-      CARGO_PROFILE_TEST_DEBUG: ${{ github.head_ref == 'codex/consolidated-build-deps' && '1' || '2' }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         rust: [stable, "1.88"]
     steps:
-      - name: Configure macOS arm64 toolchain
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p "$RUNNER_TEMP/arm64-bin"
-          printf '#!/bin/sh\nexec /usr/bin/arch -arm64 /usr/bin/xcrun "$@"\n' > "$RUNNER_TEMP/arm64-bin/xcrun"
-          chmod +x "$RUNNER_TEMP/arm64-bin/xcrun"
-          echo "$RUNNER_TEMP/arm64-bin" >> "$GITHUB_PATH"
-          echo "/Library/Developer/CommandLineTools/usr/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          echo "SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" >> "$GITHUB_ENV"
-          echo "CC=/Library/Developer/CommandLineTools/usr/bin/cc" >> "$GITHUB_ENV"
-          echo "CXX=/Library/Developer/CommandLineTools/usr/bin/c++" >> "$GITHUB_ENV"
-          echo "AR=/Library/Developer/CommandLineTools/usr/bin/ar" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/Library/Developer/CommandLineTools/usr/bin/cc" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # This job builds the full workspace with debug info plus the cloud
       # provider feature matrices; the runner's default free space is no
       # longer enough and the linker dies with SIGBUS at 0 MB free.
       # Reclaim ~25 GB by dropping preinstalled toolchains we never use.
       - name: Free disk space
-        if: github.head_ref != 'codex/consolidated-build-deps'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h /
       - name: Install librdkafka build deps
-        if: github.head_ref != 'codex/consolidated-build-deps'
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ matrix.rust }}
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: github.head_ref != 'codex/consolidated-build-deps'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: github.head_ref != 'codex/consolidated-build-deps'
       - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # nextest
         with:
           tool: cargo-nextest
@@ -175,17 +117,8 @@ jobs:
 
   fmt:
     name: Format
-    runs-on: ${{ github.head_ref == 'codex/consolidated-build-deps' && fromJSON('["self-hosted","macOS","X64"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
-      - name: Configure macOS arm64 toolchain
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p "$RUNNER_TEMP/arm64-bin"
-          printf '#!/bin/sh\nexec /usr/bin/arch -arm64 /usr/bin/xcrun "$@"\n' > "$RUNNER_TEMP/arm64-bin/xcrun"
-          chmod +x "$RUNNER_TEMP/arm64-bin/xcrun"
-          echo "$RUNNER_TEMP/arm64-bin" >> "$GITHUB_PATH"
-          echo "/Library/Developer/CommandLineTools/usr/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
         with:
@@ -194,7 +127,6 @@ jobs:
       - run: cargo fmt --all -- --check
 
   documentation:
-    if: github.head_ref != 'codex/consolidated-build-deps'
     name: Documentation
     runs-on: ubuntu-latest
     steps:
@@ -207,36 +139,19 @@ jobs:
 
   frontend:
     name: Frontend
-    runs-on: ${{ github.head_ref == 'codex/consolidated-build-deps' && fromJSON('["self-hosted","macOS","X64"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
-      - name: Configure macOS arm64 toolchain
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p "$RUNNER_TEMP/arm64-bin"
-          printf '#!/bin/sh\nexec /usr/bin/arch -arm64 /usr/bin/xcrun "$@"\n' > "$RUNNER_TEMP/arm64-bin/xcrun"
-          chmod +x "$RUNNER_TEMP/arm64-bin/xcrun"
-          echo "$RUNNER_TEMP/arm64-bin" >> "$GITHUB_PATH"
-          echo "/Library/Developer/CommandLineTools/usr/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          echo "SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" >> "$GITHUB_ENV"
-          echo "CC=/Library/Developer/CommandLineTools/usr/bin/cc" >> "$GITHUB_ENV"
-          echo "CXX=/Library/Developer/CommandLineTools/usr/bin/c++" >> "$GITHUB_ENV"
-          echo "AR=/Library/Developer/CommandLineTools/usr/bin/ar" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/Library/Developer/CommandLineTools/usr/bin/cc" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
-          cache: ${{ github.head_ref != 'codex/consolidated-build-deps' && 'npm' || '' }}
+          cache: npm
           cache-dependency-path: ui/package-lock.json
       - run: cd ui && npm ci
       - run: cd ui && npm run lint
       - run: cd ui && npm run build
       - run: cd ui && npm audit --audit-level=high
       - run: cd ui && npx playwright install --with-deps chromium
-        if: github.head_ref != 'codex/consolidated-build-deps'
-      - run: cd ui && npx playwright install chromium
-        if: github.head_ref == 'codex/consolidated-build-deps'
       - name: Functional browser contracts (desktop and mobile)
         run: cd ui && ACTEON_UI_TEST_PORT=5184 npm run test:functional -- --reporter=line
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -249,39 +164,21 @@ jobs:
 
   doc:
     name: Doc
-    runs-on: ${{ github.head_ref == 'codex/consolidated-build-deps' && fromJSON('["self-hosted","macOS","X64"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
-      - name: Configure macOS arm64 toolchain
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p "$RUNNER_TEMP/arm64-bin"
-          printf '#!/bin/sh\nexec /usr/bin/arch -arm64 /usr/bin/xcrun "$@"\n' > "$RUNNER_TEMP/arm64-bin/xcrun"
-          chmod +x "$RUNNER_TEMP/arm64-bin/xcrun"
-          echo "$RUNNER_TEMP/arm64-bin" >> "$GITHUB_PATH"
-          echo "/Library/Developer/CommandLineTools/usr/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          echo "SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" >> "$GITHUB_ENV"
-          echo "CC=/Library/Developer/CommandLineTools/usr/bin/cc" >> "$GITHUB_ENV"
-          echo "CXX=/Library/Developer/CommandLineTools/usr/bin/c++" >> "$GITHUB_ENV"
-          echo "AR=/Library/Developer/CommandLineTools/usr/bin/ar" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/Library/Developer/CommandLineTools/usr/bin/cc" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install librdkafka build deps
-        if: github.head_ref != 'codex/consolidated-build-deps'
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
         with:
           toolchain: stable
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: github.head_ref != 'codex/consolidated-build-deps'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: github.head_ref != 'codex/consolidated-build-deps'
       - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
 
   tla-specs:
-    if: github.head_ref != 'codex/consolidated-build-deps'
     name: TLA+ Specs
     runs-on: ubuntu-latest
     steps:
@@ -294,7 +191,6 @@ jobs:
         run: ./specs/tla/ci/run-tlc.sh
 
   kafka:
-    if: github.head_ref != 'codex/consolidated-build-deps'
     name: Kafka conformance (stable)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -334,7 +230,6 @@ jobs:
           toolchain: stable
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: github.head_ref != 'codex/consolidated-build-deps'
       - name: Run real-broker and transport recovery tests
         run: |
           test -n "$ACTEON_KAFKA_BOOTSTRAP"
@@ -346,7 +241,6 @@ jobs:
         run: docker logs "${{ job.services.kafka.id }}"
 
   integration:
-    if: github.head_ref != 'codex/consolidated-build-deps'
     name: Integration (stable)
     runs-on: ubuntu-latest
     services:
@@ -384,8 +278,9 @@ jobs:
           toolchain: stable
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: github.head_ref != 'codex/consolidated-build-deps'
       - run: cargo test --locked -p acteon-state-redis -p acteon-state-postgres --features integration --lib
+      - name: Literal scope isolation over authenticated HTTP
+        run: cargo test --locked -p acteon-server --features postgres --test api_tests events_http_scope_is_literal -- --include-ignored
       - name: A2A callback cutover Redis contract
         run: cargo test --locked -p acteon-server --test a2a_push_cutover_backends redis_a2a_push_cutover_contract -- --ignored
       - name: A2A callback cutover PostgreSQL contract

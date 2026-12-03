@@ -1421,6 +1421,8 @@ type SseEvent struct {
 
 // ProviderHealthStatus represents health and metrics for a single provider.
 type ProviderHealthStatus struct {
+	HealthCheckedAt     *int64  `json:"health_checked_at,omitempty"`
+	HealthCacheTtlMs    *uint64 `json:"health_cache_ttl_ms,omitempty"`
 	Provider            string  `json:"provider"`
 	Healthy             bool    `json:"healthy"`
 	HealthCheckError    *string `json:"health_check_error,omitempty"`

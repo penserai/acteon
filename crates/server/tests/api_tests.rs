@@ -245,6 +245,117 @@ fn auth_headers() -> (http::HeaderName, &'static str) {
     (http::header::AUTHORIZATION, "Bearer test-raw-key")
 }
 
+async fn literal_event_scope_contract(store: Arc<dyn StateStore>) {
+    for (literal, decoy) in [
+        ("team_", "teamX"),
+        ("team%", "teamXYZ"),
+        ("team?", "teamX"),
+        ("team[ab]", "teama"),
+    ] {
+        for (namespace, tenant, other_namespace, other_tenant) in [
+            (literal, "tenant", decoy, "tenant"),
+            ("namespace", literal, "namespace", decoy),
+        ] {
+            let own = StateKey::new(namespace, tenant, KeyKind::EventState, "own");
+            let foreign = StateKey::new(
+                other_namespace,
+                other_tenant,
+                KeyKind::EventState,
+                "foreign-secret",
+            );
+            let foreign_kind = StateKey::new(
+                namespace,
+                tenant,
+                KeyKind::Custom("eventXstate".into()),
+                "wrong-kind-secret",
+            );
+            for key in [&own, &foreign, &foreign_kind] {
+                store.set(key, r#"{"state":"open"}"#, None).await.unwrap();
+            }
+            let mut state = build_test_state_with_auth(vec![Grant {
+                namespaces: vec![namespace.into()],
+                tenants: vec![tenant.into()],
+                providers: vec!["*".into()],
+                actions: vec!["*".into()],
+                agent_id: None,
+            }]);
+            state.gateway = Arc::new(
+                GatewayBuilder::new()
+                    .state(store.clone())
+                    .lock(Arc::new(MemoryDistributedLock::new()))
+                    .provider(Arc::new(MockProvider::new("email")))
+                    .build()
+                    .unwrap(),
+            );
+            state.metrics = state.gateway.metrics_arc();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, build_app(state)).await.unwrap();
+            });
+            let response = reqwest::Client::new()
+                .get(format!("http://{address}/v1/events"))
+                .bearer_auth("test-raw-key")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value = response.json().await.unwrap();
+            server.abort();
+            assert_eq!(body["count"], 1, "scope {namespace}/{tenant}: {body}");
+            assert_eq!(body["events"][0]["fingerprint"], "own");
+            for key in [&own, &foreign, &foreign_kind] {
+                store.delete(key).await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_events_http_scope_is_literal() {
+    literal_event_scope_contract(Arc::new(MemoryStateStore::new())).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires DATABASE_URL; isolated table prefix"]
+async fn postgres_events_http_scope_is_literal() {
+    use acteon_state_postgres::{PostgresConfig, PostgresStateStore};
+    let config = PostgresConfig {
+        url: std::env::var("DATABASE_URL").unwrap(),
+        table_prefix: format!("literal_http_{}_", uuid::Uuid::new_v4().simple()),
+        ..PostgresConfig::default()
+    };
+    literal_event_scope_contract(Arc::new(
+        PostgresStateStore::new(config.clone()).await.unwrap(),
+    ))
+    .await;
+    let pool = sqlx::PgPool::connect(&config.url).await.unwrap();
+    for suffix in ["state", "locks", "timeout_index", "chain_ready_index"] {
+        sqlx::query(&format!(
+            "DROP TABLE public.{}{suffix}",
+            config.table_prefix
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pool.close().await;
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+#[ignore = "requires REDIS_URL; isolated key prefix"]
+async fn redis_events_http_scope_is_literal() {
+    let store = acteon_state_redis::RedisStateStore::new(&acteon_state_redis::RedisConfig {
+        url: std::env::var("REDIS_URL").unwrap(),
+        prefix: format!("literal-http-{}", uuid::Uuid::new_v4()),
+        ..acteon_state_redis::RedisConfig::default()
+    })
+    .unwrap();
+    literal_event_scope_contract(Arc::new(store)).await;
+}
+
 fn test_action() -> Action {
     Action::new(
         "notifications",

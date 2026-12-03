@@ -1,0 +1,76 @@
+# Project hardening follow-up
+
+Baseline: `a7e14d72`. Scope: all twelve findings and all three structural
+improvements in the second project review. Status: in progress.
+
+Preserve tenant and execution authority, persisted compatibility, and unrelated
+workspace files. Each item needs behavioral evidence; inventory checks alone do
+not prove runtime guarantees. Do not mark this plan complete until all rows and
+the integrated validation gates below are satisfied.
+
+| ID | Required outcome | Status | Acceptance evidence required |
+| --- | --- | --- | --- |
+| H01 | Literal, exact scope matching for every state scan API | Complete | Memory, Redis, PostgreSQL, DynamoDB conformance for SQL/glob metacharacters in scope, kind, and prefix; real HTTP isolation regression |
+| H02 | Invalid or interrupted static quota reload preserves a coherent configuration | Pending | Invalid-entry regression; complete validation before writes; recoverable revision publication and interrupted-reload tests |
+| H03 | Quota canonical records and discovery converge after interrupted mutation | Pending | Fault injection at create/delete/index boundaries; no enabled but undiscoverable policy; bounded durable repair |
+| H04 | Concurrent template/profile mutations preserve uniqueness and references | Pending | Concurrent create, update/delete, and cross-replica reference tests with version-fenced mutation ownership |
+| H05 | Configuration snapshots cannot replace newer accepted changes | Pending | Barrier-controlled scan/mutation races; templates and profiles installed as one revision |
+| H06 | HTTP and HTTPS share bounded graceful shutdown | Pending | Active request, SSE, TLS handshake and worker shutdown tests under one overall deadline |
+| H07 | DLQ supports recoverable inspection, claim/ack, replay and discard | Pending | Scoped API/SDK/UI contracts; no payload loss on response loss/decryption/storage failure; stable entry identity and retention |
+| H08 | Webhook logs and transport errors never expose URL secrets | Complete | Captured-log and failure-response tests with path/query secrets across execute, multipart, and health |
+| H09 | Health checks have bounded concurrency/deadlines and cached freshness | Complete | Slow/hung provider and concurrent-reader tests; explicit freshness contract in API and UI |
+| H10 | SSE connection limits are atomic | Complete | Concurrent admission never exceeds cap; release/cancellation restores capacity |
+| H11 | Foreground lists use scoped bounded queries | Pending | Inventory all production list scans; cursor/filter compatibility, examined-record budgets and multi-backend tests |
+| H12 | CI coverage and runner trust do not depend on a magic branch name | Complete | Remove consolidation exceptions; preserve integration/Kafka/all SDK gates and verify workflow structure |
+| S01 | Configuration service owns revisioned templates/profiles/silences/intervals/quotas | Pending | Narrow mutation/read/sync interfaces and coherent generation-fenced snapshots; no unrestricted parallel cache ownership |
+| S02 | Contract coverage ties API/schema inventory to executable consumers | Pending | Complete operation/DTO denominator, checked test identifiers and fixture consumption; negative drift checks |
+| S03 | Dependency incompatibilities are recorded and enforced | Complete | Explain tokio-util compatibility/removal criterion, constrained automation, supported Rust/Azure validation |
+
+## Validation gates
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --no-deps -- -D warnings`
+- `cargo test --workspace --lib --bins --tests`
+- `cargo check --all-targets`
+- `cd ui && npm run lint && npm run build`
+- Affected browser, SDK/package, state-backend and AWS/Azure/GCP feature suites.
+- Route/permission/schema/contract generation checks and CI workflow checks.
+- Final requirement-by-requirement audit against this complete scope.
+
+## Evidence and next actions
+
+Implementation started on `codex/project-hardening`. First reproduce H01 in the
+shared state conformance suite, then repair every backend's literal matching.
+
+### First implementation batch
+
+- H01: reproduced PostgreSQL literal-underscore leakage before the fix. SQL
+  prefixes now escape LIKE operators, global SQL scans compare the kind segment,
+  and Redis escapes physical/canonical glob prefixes and checks the kind segment.
+  DynamoDB legacy global scans now enforce the storage prefix.
+- Shared conformance covers all six scan APIs, seven metacharacter pairs, all
+  four key dimensions, and misleading kind markers inside IDs. Memory (22),
+  Redis (16), and DynamoDB (18) library tests pass; PostgreSQL conformance passes.
+  Authenticated HTTP regressions pass for memory, Redis and PostgreSQL.
+- H08: diagnostic URLs expose only origins; health transport errors strip URLs
+  and health failures omit remote bodies. The HTTP/webhook suites pass, including
+  captured-log tests for JSON, multipart and health paths.
+- H09: eight-probe concurrency cap, two-second batch deadline, ten-second shared
+  cache, cancellation cleanup and registry invalidation are implemented. All six
+  health tests pass. The shared freshness fixture passes Node, Python, Go and
+  Java consumers; UI lint/build and both desktop/mobile freshness tests pass.
+- H10: admission uses a compare-and-exchange reservation; simultaneous arrivals
+  and cancelled sessions pass dedicated capacity tests.
+- H12: removed branch-selected self-hosted runners, skipped gates and redundant
+  dependency-only workflow. All ordinary jobs remain on hosted Linux.
+  Actionlint 1.7.7 passes.
+- S03: exact utility dependency constraint and narrowly scoped Dependabot ignore
+  are documented with removal criteria. All 41 full-feature Azure tests pass
+  on both Rust 1.88 and stable.
+- Required integrated validation passes: formatting, workspace Clippy, 4,115
+  workspace tests (54 environment-gated tests ignored), all-target compilation,
+  and frontend lint/build. All four SDK suites pass; Node's packed client installs
+  and imports successfully. Route, permission and fixture inventories pass.
+- H01, H08, H09, H10, H12 and S03 satisfy their local acceptance criteria. The
+  remaining nine items keep the overall goal active. Next: configuration
+  publication/index recovery and one bounded HTTP/HTTPS shutdown lifecycle.

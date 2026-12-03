@@ -11,6 +11,17 @@ use acteon_state::store::{BoundedStateScanPage, CasResult, StateScanPage, StateS
 use crate::config::PostgresConfig;
 use crate::migrations;
 
+/// Escape a literal key prefix for SQL `LIKE ... ESCAPE '!'`.
+fn like_prefix(value: &str) -> String {
+    format!(
+        "{}%",
+        value
+            .replace('!', "!!")
+            .replace('%', "!%")
+            .replace('_', "!_")
+    )
+}
+
 /// Build `PgConnectOptions` from a [`PostgresConfig`], applying SSL settings
 /// when configured.
 pub(crate) fn build_connect_options(
@@ -641,18 +652,16 @@ impl StateStore for PostgresStateStore {
         prefix: Option<&str>,
     ) -> Result<Vec<(String, String)>, StateError> {
         let table = self.config.state_table();
-        let key_prefix = match prefix {
-            Some(p) => format!("{namespace}:{tenant}:{kind}:{p}%"),
-            None => format!("{namespace}:{tenant}:{kind}:%"),
-        };
+        let key_prefix = format!("{namespace}:{tenant}:{kind}:{}", prefix.unwrap_or(""));
+        let pattern = like_prefix(&key_prefix);
 
         let query = format!(
             "SELECT key, value FROM {table} \
-             WHERE key LIKE $1 AND (expires_at IS NULL OR expires_at > NOW())"
+             WHERE key LIKE $1 ESCAPE '!' AND (expires_at IS NULL OR expires_at > NOW())"
         );
 
         let rows: Vec<(String, String)> = sqlx::query_as(&query)
-            .bind(&key_prefix)
+            .bind(&pattern)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| StateError::Backend(e.to_string()))?;
@@ -680,13 +689,7 @@ impl StateStore for PostgresStateStore {
             return Err(StateError::Backend("invalid state scan page cursor".into()));
         }
         let table = self.config.state_table();
-        let pattern = format!(
-            "{}%",
-            canonical_prefix
-                .replace('!', "!!")
-                .replace('%', "!%")
-                .replace('_', "!_")
-        );
+        let pattern = like_prefix(&canonical_prefix);
         let query = format!(
             "SELECT key, value FROM {table} \
              WHERE key LIKE $1 ESCAPE '!' AND key > $2 \
@@ -713,17 +716,13 @@ impl StateStore for PostgresStateStore {
 
     async fn scan_keys_by_kind(&self, kind: KeyKind) -> Result<Vec<(String, String)>, StateError> {
         let table = self.config.state_table();
-        // Match keys where the third colon-separated segment is the kind.
-        // Pattern: %:*:{kind}:%
-        let pattern = format!("%:%:{kind}:%");
-
         let query = format!(
             "SELECT key, value FROM {table} \
-             WHERE key LIKE $1 AND (expires_at IS NULL OR expires_at > NOW())"
+             WHERE split_part(key, ':', 3) = $1 AND (expires_at IS NULL OR expires_at > NOW())"
         );
 
         let rows: Vec<(String, String)> = sqlx::query_as(&query)
-            .bind(&pattern)
+            .bind(kind.as_str())
             .fetch_all(&self.pool)
             .await
             .map_err(|e| StateError::Backend(e.to_string()))?;

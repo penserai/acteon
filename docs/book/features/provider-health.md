@@ -14,6 +14,13 @@ The gateway tracks three orthogonal dimensions of provider health:
 
 These data sources are combined into a unified health report that updates in real-time as actions are dispatched.
 
+Health probes run with at most eight concurrent checks and a two-second deadline
+for the complete batch. A hung or unstarted check reports an explicit deadline
+error. Concurrent dashboard requests share a sample cached for up to ten seconds;
+execution metrics and circuit breaker state are read on each request. Samples
+are local to each server replica and are invalidated when providers change.
+The UI displays the sample timestamp separately from the last execution time.
+
 ### Metric Collection
 
 The gateway collects per-provider statistics automatically during `execute_action()`:
@@ -91,6 +98,8 @@ Returns health status, circuit breaker state, and execution metrics for all regi
 | `provider` | string | Provider name |
 | `healthy` | bool | Whether the provider's health check passed |
 | `health_check_error` | string? | Health check error message (null if healthy) |
+| `health_checked_at` | i64? | Unix milliseconds when the health check completed or timed out; absent on older servers |
+| `health_cache_ttl_ms` | u64? | Maximum server-side sample cache lifetime (10000 milliseconds); absent on older servers |
 | `circuit_breaker_state` | string? | Circuit state (`closed`, `open`, `half_open`) — null if circuit breakers are disabled |
 | `total_requests` | u64 | Total requests routed to this provider since startup (0 if never used) |
 | `successes` | u64 | Successful executions |

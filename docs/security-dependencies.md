@@ -43,6 +43,28 @@ runtime behavior. Do not disable whole advisory categories or add broad ignores
 to make CI pass. Store scan output with release evidence and reassess reachability
 when dependencies or feature flags change.
 
+## Tokio utility compatibility constraint
+
+`tokio-util` is pinned to `=0.7.18` in the workspace manifest. Version 0.7.20
+breaks the `fe2o3-amqp` 0.14 dependency used by Azure Event Hubs on the supported
+Rust 1.88 toolchain. The lockfile alone is not a durable constraint: an unrelated
+dependency refresh could otherwise select the incompatible release.
+
+Dependabot ignores only the known incompatible 0.7.20 release. Future versions
+remain eligible for review. Remove or advance the pin when a candidate utility
+or AMQP/Azure SDK update passes both supported Rust toolchains with Azure's
+optional Event Hubs feature enabled:
+
+```sh
+cargo +1.88 test --locked -p acteon-azure --features full --lib --tests
+cargo +stable test --locked -p acteon-azure --features full --lib --tests
+```
+
+The ordinary CI test matrix runs this full Azure feature suite on both
+toolchains for every PR. Updating the compatibility constraint must retain that
+gate and record the tested versions here. This is a build compatibility pin,
+not a security advisory exception.
+
 ## License, source, and secret policy
 
 `deny.toml` checks all features against an explicit permissive license list and
