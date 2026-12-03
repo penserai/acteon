@@ -257,14 +257,16 @@ impl BusSessionRegistry {
             }
         }
     }
+    pub fn begin_shutdown(&self) {
+        // Serialize shutdown against registration: no actor can be spawned
+        // after the tracker has drained. Never hold this lock across await.
+        let _entries = self.inner.entries.lock().expect("session registry lock");
+        self.inner.cancel.cancel();
+        self.inner.tasks.close();
+    }
+
     pub async fn shutdown(&self) {
-        {
-            // Serialize shutdown against registration: no actor can be spawned
-            // after the tracker has drained. Never hold this lock across await.
-            let _entries = self.inner.entries.lock().expect("session registry lock");
-            self.inner.cancel.cancel();
-            self.inner.tasks.close();
-        }
+        self.begin_shutdown();
         self.inner.tasks.wait().await;
     }
 }

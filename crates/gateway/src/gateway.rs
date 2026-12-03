@@ -355,30 +355,8 @@ pub struct Gateway {
     /// Data retention policies indexed by `"namespace:tenant"`.
     pub(crate) retention_policies:
         parking_lot::RwLock<HashMap<String, acteon_core::RetentionPolicy>>,
-    /// Payload templates indexed by `(namespace, tenant)` → `name` → `Template`.
-    pub(crate) templates:
-        parking_lot::RwLock<HashMap<(String, String), HashMap<String, acteon_core::Template>>>,
-    /// Template profiles indexed by `(namespace, tenant)` → `name` → `TemplateProfile`.
-    pub(crate) template_profiles: parking_lot::RwLock<
-        HashMap<(String, String), HashMap<String, acteon_core::TemplateProfile>>,
-    >,
-    /// Active silences indexed by `namespace` → list of silences with
-    /// pre-compiled regex matchers. Evaluated after rule evaluation but
-    /// before provider dispatch.
-    ///
-    /// The cache is keyed by namespace only (not `(namespace, tenant)`)
-    /// so that hierarchical tenant matching works at dispatch time — a
-    /// silence on tenant `acme` correctly covers dispatches to
-    /// `acme.us-east`. The tenant is matched per-silence inside the
-    /// iteration using the [`tenant_matches`](crate::Gateway::check_silence)
-    /// helper.
-    pub(crate) silences:
-        parking_lot::RwLock<HashMap<String, Vec<crate::silence_enforcement::CachedSilence>>>,
-    /// Named time intervals indexed by `namespace` → list. The cache is
-    /// keyed by namespace alone so that hierarchical tenant matching
-    /// works the same way silences do (a parent-tenant interval covers
-    /// child tenants).
-    pub(crate) time_intervals: parking_lot::RwLock<HashMap<String, Vec<acteon_core::TimeInterval>>>,
+    /// Revisioned configuration; templates and profiles share one snapshot.
+    pub(crate) configuration: crate::sync_state::ConfigurationCaches,
     /// Per-provider execution metrics (latency, success/failure counters).
     pub(crate) provider_metrics: Arc<crate::metrics::ProviderMetrics>,
     /// Optional WASM plugin runtime for rule condition evaluation.
@@ -395,10 +373,6 @@ pub struct Gateway {
     pub(crate) max_inline_bytes: u64,
     /// Maximum number of attachments per action.
     pub(crate) max_attachments_per_action: usize,
-    /// Tracks the last cache-sync version observed per domain so the periodic
-    /// template/silence/time-interval sync workers can skip the expensive
-    /// full-keyspace scan when nothing has changed.
-    pub(crate) sync_versions: crate::sync_state::SyncVersionTracker,
 }
 
 impl std::fmt::Debug for Gateway {
@@ -886,14 +860,13 @@ impl Gateway {
         // If the action has a template profile, render it and merge into payload.
         // This runs before rule evaluation so rules see the rendered payload.
         if let Some(ref profile_name) = action.template {
-            let profile = self
-                .template_profile_by_scope(&action.namespace, &action.tenant, profile_name)
+            let (profile, scoped_templates) = self
+                .template_render_snapshot(&action.namespace, &action.tenant, profile_name)
                 .ok_or_else(|| {
                     GatewayError::TemplateRender(format!(
                         "template profile not found: {profile_name}"
                     ))
                 })?;
-            let scoped_templates = self.templates_for_scope(&action.namespace, &action.tenant);
             let payload_snapshot = action.payload.clone();
             let attachments_snapshot = action.attachments.clone();
 

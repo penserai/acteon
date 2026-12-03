@@ -29,6 +29,8 @@ pub enum WriteOperation {
 pub enum ReadOperation {
     Get,
     GetVersioned,
+    ScanByKind,
+    ScanByKindBounded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +165,21 @@ impl FaultStore {
             },
         })?;
         Ok((reached_rx, resume_tx))
+    }
+
+    pub fn fail_next_read(
+        &self,
+        kind: KeyKind,
+        operation: ReadOperation,
+        timing: FaultTiming,
+    ) -> Result<(), StateError> {
+        self.arm(ArmedFault {
+            kind,
+            operation: operation.into(),
+            timing,
+            matches_before_interrupt: 0,
+            interruption: Interruption::Fail,
+        })
     }
 
     #[must_use]
@@ -402,7 +419,13 @@ impl StateStore for FaultStore {
         self.inner.scan_keys(namespace, tenant, kind, prefix).await
     }
     async fn scan_keys_by_kind(&self, kind: KeyKind) -> Result<Vec<(String, String)>, StateError> {
-        self.inner.scan_keys_by_kind(kind).await
+        let key = StateKey::new("_system", "_scan", kind.clone(), "boundary");
+        self.interrupt(&key, ReadOperation::ScanByKind.into(), FaultTiming::Before)
+            .await?;
+        let rows = self.inner.scan_keys_by_kind(kind).await?;
+        self.interrupt(&key, ReadOperation::ScanByKind.into(), FaultTiming::After)
+            .await?;
+        Ok(rows)
     }
     async fn scan_keys_page(
         &self,
@@ -456,9 +479,24 @@ impl StateStore for FaultStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<BoundedStateScanPage, StateError> {
-        self.inner
+        let key = StateKey::new("_system", "_scan", kind.clone(), "boundary");
+        self.interrupt(
+            &key,
+            ReadOperation::ScanByKindBounded.into(),
+            FaultTiming::Before,
+        )
+        .await?;
+        let page = self
+            .inner
             .scan_keys_by_kind_page_bounded(kind, after, limit)
-            .await
+            .await?;
+        self.interrupt(
+            &key,
+            ReadOperation::ScanByKindBounded.into(),
+            FaultTiming::After,
+        )
+        .await?;
+        Ok(page)
     }
     async fn index_timeout(&self, key: &StateKey, expires_at_ms: i64) -> Result<(), StateError> {
         self.interrupt(

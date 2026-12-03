@@ -1138,16 +1138,14 @@ pub async fn render_preview(
 
     let gw = state.gateway.as_ref();
 
-    let Some(profile) = gw.template_profile_by_scope(&req.namespace, &req.tenant, &req.profile)
+    let Some((profile, scoped_templates)) =
+        gw.template_render_snapshot(&req.namespace, &req.tenant, &req.profile)
     else {
         return error_response(
             StatusCode::NOT_FOUND,
             &format!("profile not found: {}", req.profile),
         );
     };
-
-    // Gather scoped templates — O(1) lookup.
-    let scoped_templates = gw.templates_for_scope(&req.namespace, &req.tenant);
 
     match acteon_gateway::template_engine::render_profile(
         &profile,

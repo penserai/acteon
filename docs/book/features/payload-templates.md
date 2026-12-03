@@ -756,4 +756,14 @@ Triggers:
 - **File watcher** — debounced 500ms; runs on every save to the manifest file.
 - **`POST /v1/templates/reload`** — explicit; returns `{ templates_upserted, templates_deleted, profiles_upserted, profiles_deleted, skipped }`.
 
-Cross-instance propagation is the same as quotas: each gateway re-fetches from the state store on its next cache miss/expiry, so a single instance handling the reload is sufficient for the cluster to converge.
+Peer gateways refresh through the background template sync task. Each scan
+captures a local generation and durable change version; publication is rejected
+if either changes while the scan is running. Templates and profiles publish as
+one snapshot, and dispatch and render preview read both from that snapshot.
+This prevents a late scan from overwriting accepted local edits or rendering a
+profile against a different cache revision.
+
+Propagation is eventual: bounded scans may span several turns, changed versions
+cause a retry, and failed version bumps are covered by periodic reconciliation.
+These cache guarantees do not make a multi-record manifest reload a storage
+transaction.

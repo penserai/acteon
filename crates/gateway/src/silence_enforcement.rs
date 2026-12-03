@@ -147,11 +147,11 @@ fn action_labels(metadata: &ActionMetadata) -> &HashMap<String, String> {
 }
 
 impl Gateway {
-    pub(crate) fn install_silence_sync_snapshot(
+    pub(crate) async fn install_silence_sync_snapshot(
         &self,
         rows: Vec<(String, String)>,
-        version: i64,
-    ) -> usize {
+        ticket: crate::sync_state::SyncTicket,
+    ) -> Result<usize, GatewayError> {
         let mut cache: HashMap<String, Vec<CachedSilence>> = HashMap::new();
         let mut loaded = 0;
         for (_, raw) in rows {
@@ -170,10 +170,16 @@ impl Gateway {
                 Err(error) => warn!(%error, "silence cache load: skipping malformed silence"),
             }
         }
-        *self.silences.write() = cache;
-        self.sync_versions
-            .record(acteon_state::SyncDomain::Silences, version);
-        loaded
+        let installed = self
+            .configuration
+            .silences
+            .install(self.state.as_ref(), ticket, cache)
+            .await?;
+        Ok(if installed {
+            loaded
+        } else {
+            self.silence_cache_size()
+        })
     }
 
     /// Check whether an action should be silenced.
@@ -190,7 +196,7 @@ impl Gateway {
     #[must_use]
     pub fn check_silence(&self, action: &Action) -> Option<String> {
         let now = self.clock.now();
-        let silences = self.silences.read();
+        let silences = self.configuration.silences.read();
         let list = silences.get(action.namespace.as_str())?;
         let labels = action_labels(&action.metadata);
         for cached in list {
@@ -222,7 +228,7 @@ impl Gateway {
     pub fn upsert_silence_cache(&self, silence: Silence) -> Result<(), String> {
         let cached = CachedSilence::new(silence)?;
         let namespace = cached.silence.namespace.clone();
-        let mut silences = self.silences.write();
+        let mut silences = self.configuration.silences.write();
         let list = silences.entry(namespace).or_default();
         // Remove any existing entry with the same ID, then push the new one.
         list.retain(|s| s.silence.id != cached.silence.id);
@@ -232,7 +238,7 @@ impl Gateway {
 
     /// Remove a silence from the in-memory cache by ID.
     pub fn remove_silence_cache(&self, namespace: &str, _tenant: &str, silence_id: &str) {
-        let mut silences = self.silences.write();
+        let mut silences = self.configuration.silences.write();
         if let Some(list) = silences.get_mut(namespace) {
             list.retain(|s| s.silence.id != silence_id);
             if list.is_empty() {
@@ -255,34 +261,7 @@ impl Gateway {
     ///
     /// Returns an error only if the state store scan itself fails.
     pub async fn load_silences_from_state_store(&self) -> Result<usize, GatewayError> {
-        let entries = self
-            .state
-            .scan_keys_by_kind(KeyKind::Silence)
-            .await
-            .map_err(GatewayError::from)?;
-
-        let mut new_cache: HashMap<String, Vec<CachedSilence>> = HashMap::new();
-        let mut loaded = 0usize;
-
-        for (_key, value) in entries {
-            let Ok(silence) = serde_json::from_str::<Silence>(&value) else {
-                warn!("silence cache load: failed to parse silence record");
-                continue;
-            };
-            match CachedSilence::new(silence) {
-                Ok(cached) => {
-                    let namespace = cached.silence.namespace.clone();
-                    new_cache.entry(namespace).or_default().push(cached);
-                    loaded += 1;
-                }
-                Err(e) => {
-                    warn!(error = %e, "silence cache load: skipping malformed silence");
-                }
-            }
-        }
-
-        *self.silences.write() = new_cache;
-        Ok(loaded)
+        self.refresh_silences(true).await
     }
 
     /// Periodically-invoked sync from the state store.
@@ -297,23 +276,20 @@ impl Gateway {
     ///
     /// Returns an error only if the underlying state store scan fails.
     pub async fn sync_silences_from_store(&self) -> Result<usize, GatewayError> {
-        let version = acteon_state::read_sync_version(
-            self.state.as_ref(),
-            acteon_state::SyncDomain::Silences,
-        )
-        .await
-        .unwrap_or(0);
-        if !self
-            .sync_versions
-            .should_sync(acteon_state::SyncDomain::Silences, version)
-        {
-            // Unchanged since the last sync — skip the full keyspace scan.
+        self.refresh_silences(false).await
+    }
+
+    async fn refresh_silences(&self, force: bool) -> Result<usize, GatewayError> {
+        let Some(ticket) = self
+            .configuration
+            .silences
+            .begin_sync(self.state.as_ref(), force)
+            .await?
+        else {
             return Ok(self.silence_cache_size());
-        }
-        let loaded = self.load_silences_from_state_store().await?;
-        self.sync_versions
-            .record(acteon_state::SyncDomain::Silences, version);
-        Ok(loaded)
+        };
+        let rows = self.state.scan_keys_by_kind(KeyKind::Silence).await?;
+        self.install_silence_sync_snapshot(rows, ticket).await
     }
 
     /// Persist a silence to the state store.
@@ -384,7 +360,7 @@ impl Gateway {
     /// created for this tenant").
     #[must_use]
     pub fn list_silences(&self, namespace: Option<&str>, tenant: Option<&str>) -> Vec<Silence> {
-        let silences = self.silences.read();
+        let silences = self.configuration.silences.read();
         silences
             .iter()
             .filter(|(ns, _)| namespace.is_none_or(|n| n == ns.as_str()))
@@ -399,7 +375,12 @@ impl Gateway {
     /// Return the silence cache size, for metrics and tests.
     #[must_use]
     pub fn silence_cache_size(&self) -> usize {
-        self.silences.read().values().map(Vec::len).sum()
+        self.configuration
+            .silences
+            .read()
+            .values()
+            .map(Vec::len)
+            .sum()
     }
 
     /// Scan the cache for silences whose `ends_at` is in the past, returning
@@ -408,7 +389,7 @@ impl Gateway {
     /// Used by the background reaper.
     #[must_use]
     pub fn expired_silence_ids(&self, now: DateTime<Utc>) -> Vec<(String, String, String)> {
-        let silences = self.silences.read();
+        let silences = self.configuration.silences.read();
         let mut out = Vec::new();
         for (ns, list) in silences.iter() {
             for cached in list {

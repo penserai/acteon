@@ -180,6 +180,16 @@ the cutover patterns, and what's still different between the two
 systems — see the
 [Migrating from Alertmanager guide](../guides/migrating-from-alertmanager.md).
 
+## Distributed cache refresh
+
+Time intervals propagate between gateways through background scans. A refresh
+publishes only if the local cache generation and durable change version still
+match those captured before the scan. Otherwise it preserves the current cache
+and retries; storage/version-read failures also preserve the current cache.
+Propagation is eventual and can take multiple bounded scan turns. As with
+[silences](silences.md), periodic reconciliation
+recovers lost change notifications.
+
 ## Related features
 
 - [Silences](silences.md) — one-off, time-bounded label-pattern mutes.

@@ -11,12 +11,12 @@ use crate::error::GatewayError;
 use crate::gateway::Gateway;
 
 impl Gateway {
-    pub(crate) fn install_template_sync_snapshot(
+    pub(crate) async fn install_template_sync_snapshot(
         &self,
         template_rows: Vec<(String, String)>,
         profile_rows: Vec<(String, String)>,
-        version: i64,
-    ) -> usize {
+        ticket: crate::sync_state::SyncTicket,
+    ) -> Result<usize, GatewayError> {
         let mut templates = HashMap::new();
         let mut profiles = HashMap::new();
         let mut count = 0;
@@ -38,11 +38,23 @@ impl Gateway {
                 count += 1;
             }
         }
-        *self.templates.write() = templates;
-        *self.template_profiles.write() = profiles;
-        self.sync_versions
-            .record(acteon_state::SyncDomain::Templates, version);
-        count
+        let installed = self
+            .configuration
+            .templates
+            .install(
+                self.state.as_ref(),
+                ticket,
+                crate::sync_state::TemplateCatalog {
+                    templates,
+                    profiles,
+                },
+            )
+            .await?;
+        Ok(if installed {
+            count
+        } else {
+            self.template_cache_size()
+        })
     }
 
     /// Return a flat snapshot of the current in-memory templates.
@@ -50,8 +62,10 @@ impl Gateway {
     /// Keyed by `"namespace:tenant:name"` for backward compatibility with
     /// CRUD handlers. **Not** used on the hot dispatch path.
     pub fn templates(&self) -> HashMap<String, acteon_core::Template> {
-        self.templates
+        self.configuration
+            .templates
             .read()
+            .templates
             .iter()
             .flat_map(|((ns, t), inner)| {
                 inner
@@ -64,8 +78,10 @@ impl Gateway {
     /// Add or replace a template in the nested map.
     pub fn set_template(&self, template: acteon_core::Template) {
         let scope = (template.namespace.clone(), template.tenant.clone());
-        self.templates
+        self.configuration
+            .templates
             .write()
+            .templates
             .entry(scope)
             .or_default()
             .insert(template.name.clone(), template);
@@ -79,7 +95,8 @@ impl Gateway {
         name: &str,
     ) -> Option<acteon_core::Template> {
         let scope = (namespace.to_owned(), tenant.to_owned());
-        let mut guard = self.templates.write();
+        let mut catalog = self.configuration.templates.write();
+        let guard = &mut catalog.templates;
         let inner = guard.get_mut(&scope)?;
         let removed = inner.remove(name);
         if inner.is_empty() {
@@ -91,8 +108,10 @@ impl Gateway {
     /// Check whether a template exists in a given scope — O(1).
     pub fn template_exists(&self, namespace: &str, tenant: &str, name: &str) -> bool {
         let scope = (namespace.to_owned(), tenant.to_owned());
-        self.templates
+        self.configuration
+            .templates
             .read()
+            .templates
             .get(&scope)
             .is_some_and(|inner| inner.contains_key(name))
     }
@@ -102,8 +121,10 @@ impl Gateway {
     /// Keyed by `"namespace:tenant:name"` for backward compatibility with
     /// CRUD handlers. **Not** used on the hot dispatch path.
     pub fn template_profiles(&self) -> HashMap<String, acteon_core::TemplateProfile> {
-        self.template_profiles
+        self.configuration
+            .templates
             .read()
+            .profiles
             .iter()
             .flat_map(|((ns, t), inner)| {
                 inner
@@ -120,8 +141,10 @@ impl Gateway {
         tenant: &str,
     ) -> HashMap<String, acteon_core::TemplateProfile> {
         let scope = (namespace.to_owned(), tenant.to_owned());
-        self.template_profiles
+        self.configuration
+            .templates
             .read()
+            .profiles
             .get(&scope)
             .cloned()
             .unwrap_or_default()
@@ -135,8 +158,10 @@ impl Gateway {
         name: &str,
     ) -> Option<acteon_core::TemplateProfile> {
         let scope = (namespace.to_owned(), tenant.to_owned());
-        self.template_profiles
+        self.configuration
+            .templates
             .read()
+            .profiles
             .get(&scope)
             .and_then(|inner| inner.get(name).cloned())
     }
@@ -144,8 +169,10 @@ impl Gateway {
     /// Add or replace a template profile in the nested map.
     pub fn set_template_profile(&self, profile: acteon_core::TemplateProfile) {
         let scope = (profile.namespace.clone(), profile.tenant.clone());
-        self.template_profiles
+        self.configuration
+            .templates
             .write()
+            .profiles
             .entry(scope)
             .or_default()
             .insert(profile.name.clone(), profile);
@@ -159,7 +186,8 @@ impl Gateway {
         name: &str,
     ) -> Option<acteon_core::TemplateProfile> {
         let scope = (namespace.to_owned(), tenant.to_owned());
-        let mut guard = self.template_profiles.write();
+        let mut catalog = self.configuration.templates.write();
+        let guard = &mut catalog.profiles;
         let inner = guard.get_mut(&scope)?;
         let removed = inner.remove(name);
         if inner.is_empty() {
@@ -175,8 +203,10 @@ impl Gateway {
         tenant: &str,
     ) -> HashMap<String, acteon_core::Template> {
         let scope = (namespace.to_owned(), tenant.to_owned());
-        self.templates
+        self.configuration
+            .templates
             .read()
+            .templates
             .get(&scope)
             .cloned()
             .unwrap_or_default()
@@ -196,79 +226,44 @@ impl Gateway {
     // would further cut propagation latency below the poll interval, but the
     // gate already removes the per-tick full-keyspace scan that dominated cost.
     pub async fn sync_templates_from_store(&self) -> Result<usize, GatewayError> {
-        let version = acteon_state::read_sync_version(
-            self.state.as_ref(),
-            acteon_state::SyncDomain::Templates,
-        )
-        .await
-        .unwrap_or(0);
-        if !self
-            .sync_versions
-            .should_sync(acteon_state::SyncDomain::Templates, version)
-        {
-            // Unchanged since the last sync — skip the scan, report cache size.
-            let cached = self
-                .templates
-                .read()
-                .values()
-                .map(HashMap::len)
-                .sum::<usize>()
-                + self
-                    .template_profiles
-                    .read()
-                    .values()
-                    .map(HashMap::len)
-                    .sum::<usize>();
-            return Ok(cached);
-        }
-
-        let mut new_templates: HashMap<(String, String), HashMap<String, acteon_core::Template>> =
-            HashMap::new();
-        let mut new_profiles: HashMap<
-            (String, String),
-            HashMap<String, acteon_core::TemplateProfile>,
-        > = HashMap::new();
-
-        let tpl_entries = self
-            .state
-            .scan_keys_by_kind(KeyKind::Template)
-            .await
-            .map_err(|e| GatewayError::Configuration(format!("template sync scan failed: {e}")))?;
-
-        let mut count = 0usize;
-        for (_key, value) in &tpl_entries {
-            if let Ok(tpl) = serde_json::from_str::<acteon_core::Template>(value) {
-                let scope = (tpl.namespace.clone(), tpl.tenant.clone());
-                new_templates
-                    .entry(scope)
-                    .or_default()
-                    .insert(tpl.name.clone(), tpl);
-                count += 1;
-            }
-        }
-
-        let prof_entries = self
+        let Some(ticket) = self
+            .configuration
+            .templates
+            .begin_sync(self.state.as_ref(), false)
+            .await?
+        else {
+            return Ok(self.template_cache_size());
+        };
+        let template_rows = self.state.scan_keys_by_kind(KeyKind::Template).await?;
+        let profile_rows = self
             .state
             .scan_keys_by_kind(KeyKind::TemplateProfile)
+            .await?;
+        self.install_template_sync_snapshot(template_rows, profile_rows, ticket)
             .await
-            .map_err(|e| GatewayError::Configuration(format!("profile sync scan failed: {e}")))?;
+    }
 
-        for (_key, value) in &prof_entries {
-            if let Ok(prof) = serde_json::from_str::<acteon_core::TemplateProfile>(value) {
-                let scope = (prof.namespace.clone(), prof.tenant.clone());
-                new_profiles
-                    .entry(scope)
-                    .or_default()
-                    .insert(prof.name.clone(), prof);
-                count += 1;
-            }
-        }
+    fn template_cache_size(&self) -> usize {
+        let catalog = self.configuration.templates.read();
+        catalog.templates.values().map(HashMap::len).sum::<usize>()
+            + catalog.profiles.values().map(HashMap::len).sum::<usize>()
+    }
 
-        *self.templates.write() = new_templates;
-        *self.template_profiles.write() = new_profiles;
-
-        self.sync_versions
-            .record(acteon_state::SyncDomain::Templates, version);
-        Ok(count)
+    /// Read a profile and its scoped templates from the same configuration
+    /// revision. Rendering callers should use this instead of separate lookups.
+    pub fn template_render_snapshot(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        name: &str,
+    ) -> Option<(
+        acteon_core::TemplateProfile,
+        HashMap<String, acteon_core::Template>,
+    )> {
+        let scope = (namespace.to_owned(), tenant.to_owned());
+        let catalog = self.configuration.templates.read();
+        let profile = catalog.profiles.get(&scope)?.get(name)?.clone();
+        let templates = catalog.templates.get(&scope).cloned().unwrap_or_default();
+        Some((profile, templates))
     }
 }

@@ -181,13 +181,19 @@ Returns dispatch counters for monitoring dashboards:
 
 ## Graceful Shutdown
 
-Acteon supports graceful shutdown. When receiving SIGTERM:
+Acteon uses the same shutdown lifecycle for HTTP and HTTPS. SIGTERM or SIGINT
+starts one overall `shutdown_timeout_seconds` budget:
 
-1. Stop accepting new connections
-2. Wait for in-flight requests to complete (up to `shutdown_timeout_seconds`)
-3. Flush pending event groups
-4. Close database connections
-5. Exit
+1. Stop accepting connections and admitting background work. Close SSE streams
+   and cancel incomplete TLS handshakes.
+2. Drain active requests and tracked background consumers concurrently. Abort
+   and reap tasks that exceed the shared deadline.
+3. Use the remaining budget to finish pending audit records and flush telemetry.
+4. Exit. Another signal or worker does not restart the shutdown timer.
+
+An active SSE subscriber cannot keep the server alive indefinitely. Work cut
+off at the deadline is not reported as successfully completed; durable recovery
+and reconciliation determine its outcome after restart.
 
 ```toml
 [server]

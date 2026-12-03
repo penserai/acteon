@@ -83,9 +83,13 @@ pub async fn read_sync_version(
     state: &dyn StateStore,
     domain: SyncDomain,
 ) -> Result<i64, StateError> {
-    Ok(state
-        .get(&sync_version_key(domain))
-        .await?
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0))
+    let Some(raw) = state.get(&sync_version_key(domain)).await? else {
+        return Ok(0);
+    };
+    raw.parse::<i64>()
+        .ok()
+        .filter(|version| *version >= 0)
+        .ok_or_else(|| {
+            StateError::Serialization(format!("invalid {} sync version", domain.as_str()))
+        })
 }
