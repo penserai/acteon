@@ -44,7 +44,8 @@ function healthBadge(provider: ProviderHealthStatus) {
 
 export function ProviderHealth() {
   const { data: providers, isLoading, error } = useProviderHealth()
-  const [selected, setSelected] = useState<ProviderHealthStatus | null>(null)
+  const [selectedName, setSelected] = useState<string | null>(null)
+  const selected = providers?.find(provider => provider.provider === selectedName)
 
   if (isLoading) {
     return (
@@ -78,7 +79,7 @@ export function ProviderHealth() {
           {providers.map((p) => (
             <button
               key={p.provider}
-              onClick={() => setSelected(p)}
+              onClick={() => setSelected(p.provider)}
               className={cn(styles.providerCard)}
             >
               <div className={styles.cardHeader}>
@@ -103,6 +104,11 @@ export function ProviderHealth() {
                   <div className={styles.statValue}>{formatLatency(p.avg_latency_ms)}</div>
                   <div className={styles.statLabel}>Avg Latency</div>
                 </div>
+              </div>
+
+              <div className={styles.cardFooter}>
+                Health checked: {p.health_checked_at ? formatTimestamp(p.health_checked_at) : 'Unknown'}
+                {p.health_cache_ttl_ms != null && ` · Cached up to ${p.health_cache_ttl_ms / 1000}s`}
               </div>
 
               <div className={styles.latencyRow}>

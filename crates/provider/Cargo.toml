@@ -16,6 +16,8 @@ acteon-http = { workspace = true, optional = true }
 acteon-core = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
+futures.workspace = true
+tokio.workspace = true
 opentelemetry = { workspace = true }
 reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
@@ -24,7 +26,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -24,7 +24,7 @@ pub async fn list_provider_health(
 ) -> impl IntoResponse {
     let gw = state.gateway.as_ref();
 
-    // Run health checks on all registered providers.
+    // Concurrent dashboard readers share a bounded, cached health sample.
     let health_results = gw.check_provider_health().await;
 
     // Take a snapshot of per-provider execution metrics.
@@ -53,6 +53,11 @@ pub async fn list_provider_health(
             provider: name.clone(),
             healthy: result.healthy,
             health_check_error: result.error.clone(),
+            health_checked_at: Some(result.checked_at_ms),
+            health_cache_ttl_ms: Some(
+                u64::try_from(acteon_provider::health::HEALTH_CACHE_TTL.as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
             circuit_breaker_state,
             total_requests: pm.map_or(0, |s| s.total_requests),
             successes: pm.map_or(0, |s| s.successes),

@@ -9,6 +9,11 @@ updates:
   - package-ecosystem: cargo
     directory: /
     schedule: {interval: weekly}
+    # Known Azure Event Hubs / Rust 1.88 incompatibility. Future releases still
+    # get proposed and must pass the full Azure matrix before lifting the pin.
+    ignore:
+      - dependency-name: tokio-util
+        versions: ["0.7.20"]
     groups:
       cargo-compatible:
         patterns: ["*"]

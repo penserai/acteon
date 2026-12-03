@@ -38,6 +38,15 @@ pub struct ProviderHealthStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub health_check_error: Option<String>,
 
+    /// Unix timestamp (milliseconds) of the health sample, separate from execution metrics.
+    /// Absent when reading a response from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_checked_at: Option<i64>,
+
+    /// Maximum server-side health sample cache lifetime in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_cache_ttl_ms: Option<u64>,
+
     /// Current circuit breaker state (`closed`, `open`, `half_open`), if configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "utoipa", schema(example = "closed"))]
@@ -91,4 +100,30 @@ pub struct ProviderHealthStatus {
 pub struct ListProviderHealthResponse {
     /// Per-provider health and performance data.
     pub providers: Vec<ProviderHealthStatus>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_health_fixture_preserves_freshness_and_old_responses() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../clients/contract-fixtures/provider-health.json"
+        ))
+        .unwrap();
+        let response: ListProviderHealthResponse = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(
+            response.providers[0].health_checked_at,
+            Some(1_707_900_000_000)
+        );
+        assert_eq!(response.providers[0].health_cache_ttl_ms, Some(10_000));
+        assert_eq!(serde_json::to_value(&response).unwrap(), fixture);
+        let mut old = fixture;
+        let provider = old["providers"][0].as_object_mut().unwrap();
+        provider.remove("health_checked_at");
+        provider.remove("health_cache_ttl_ms");
+        let response: ListProviderHealthResponse = serde_json::from_value(old).unwrap();
+        assert!(response.providers[0].health_checked_at.is_none());
+    }
 }

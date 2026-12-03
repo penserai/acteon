@@ -2494,7 +2494,7 @@ class ProviderHealthStatus:
 
     Attributes:
         provider: Provider name.
-        healthy: Whether the provider is healthy (circuit breaker closed).
+        healthy: Whether the provider's health probe passed.
         health_check_error: Error message from last health check (if any).
         circuit_breaker_state: Current circuit breaker state (closed, open, half_open).
         total_requests: Total number of requests to this provider.
@@ -2511,7 +2511,7 @@ class ProviderHealthStatus:
 
     provider: str
     healthy: bool
-    circuit_breaker_state: str
+    circuit_breaker_state: str | None
     total_requests: int
     successes: int
     failures: int
@@ -2523,6 +2523,8 @@ class ProviderHealthStatus:
     health_check_error: str | None = None
     last_request_at: int | None = None
     last_error: str | None = None
+    health_checked_at: int | None = None
+    health_cache_ttl_ms: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProviderHealthStatus":
@@ -2530,7 +2532,9 @@ class ProviderHealthStatus:
             provider=data["provider"],
             healthy=data["healthy"],
             health_check_error=data.get("health_check_error"),
-            circuit_breaker_state=data["circuit_breaker_state"],
+            health_checked_at=data.get("health_checked_at"),
+            health_cache_ttl_ms=data.get("health_cache_ttl_ms"),
+            circuit_breaker_state=data.get("circuit_breaker_state"),
             total_requests=data["total_requests"],
             successes=data["successes"],
             failures=data["failures"],

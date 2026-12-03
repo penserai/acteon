@@ -118,7 +118,7 @@ fn encode(context: String, phase: Phase) -> Result<String, StateError> {
         .map_err(|e| StateError::Serialization(e.to_string()))
 }
 
-fn glob_literal(value: &str) -> String {
+pub(super) fn glob_literal(value: &str) -> String {
     let mut pattern = String::new();
     for character in value.chars() {
         if matches!(character, '*' | '?' | '[' | ']' | '\\') {

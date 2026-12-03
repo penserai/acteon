@@ -81,14 +81,7 @@ impl ConnectionRegistry {
         {
             let conns = self.connections.read().await;
             if let Some(counter) = conns.get(tenant) {
-                let current = counter.load(Ordering::Relaxed);
-                if current >= self.max_per_tenant {
-                    return None;
-                }
-                counter.fetch_add(1, Ordering::Relaxed);
-                return Some(ConnectionGuard {
-                    counter: Arc::clone(counter),
-                });
+                return self.reserve(counter);
             }
         }
         // Slow path: write lock to insert new tenant entry.
@@ -96,11 +89,27 @@ impl ConnectionRegistry {
         let counter = conns
             .entry(tenant.to_owned())
             .or_insert_with(|| Arc::new(AtomicUsize::new(0)));
-        let current = counter.load(Ordering::Relaxed);
-        if current >= self.max_per_tenant {
-            return None;
+        self.reserve(counter)
+    }
+
+    fn reserve(&self, counter: &Arc<AtomicUsize>) -> Option<ConnectionGuard> {
+        // Admission is one atomic operation, including on the shared-lock
+        // fast path. A load followed by fetch_add can overbook the tenant.
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            if current >= self.max_per_tenant {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
         }
-        counter.fetch_add(1, Ordering::Relaxed);
         Some(ConnectionGuard {
             counter: Arc::clone(counter),
         })
@@ -494,6 +503,56 @@ mod tests {
     use acteon_audit_memory::MemoryAuditStore;
     use acteon_core::{ActionOutcome, ProviderResponse};
     use chrono::{DateTime, Utc};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn connection_registry_concurrent_admission_respects_limit() {
+        let registry = Arc::new(ConnectionRegistry::new(4));
+        for _ in 0..100 {
+            let barrier = Arc::new(tokio::sync::Barrier::new(32));
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..32 {
+                let registry = registry.clone();
+                let barrier = barrier.clone();
+                tasks.spawn(async move {
+                    barrier.wait().await;
+                    registry.try_acquire("tenant").await
+                });
+            }
+            let mut guards = Vec::new();
+            while let Some(result) = tasks.join_next().await {
+                if let Some(guard) = result.unwrap() {
+                    guards.push(guard);
+                }
+            }
+            assert_eq!(guards.len(), 4);
+            assert!(registry.try_acquire("tenant").await.is_none());
+            // Dropping this batch must allow the next four admissions.
+            drop(guards);
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_registry_cancellation_releases_capacity() {
+        let registry = Arc::new(ConnectionRegistry::new(1));
+        let held = registry.clone();
+        let (ready, acquired) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _guard = held.try_acquire("tenant").await.unwrap();
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        acquired.await.unwrap();
+        assert!(registry.try_acquire("tenant").await.is_none());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(registry.try_acquire("tenant").await.is_some());
+        assert!(
+            ConnectionRegistry::new(0)
+                .try_acquire("tenant")
+                .await
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn connection_registry_acquire_and_release() {

@@ -162,7 +162,7 @@ impl Provider for WebhookProvider {
 
         debug!(
             method = self.config.method.as_str(),
-            url = %self.config.url,
+            origin = %acteon_http::diagnostic_origin(&self.config.url),
             "dispatching webhook"
         );
 
@@ -213,7 +213,7 @@ impl Provider for WebhookProvider {
 
         debug!(
             method = self.config.method.as_str(),
-            url = %self.config.url,
+            origin = %acteon_http::diagnostic_origin(&self.config.url),
             attachment_count = ctx.attachments.len(),
             "dispatching webhook with attachments (multipart)"
         );
@@ -259,7 +259,7 @@ impl Provider for WebhookProvider {
 
     #[instrument(skip(self), fields(provider = %self.provider_name))]
     async fn health_check(&self) -> Result<(), ProviderError> {
-        debug!(url = %self.config.url, "performing webhook health check");
+        debug!(origin = %acteon_http::diagnostic_origin(&self.config.url), "performing webhook health check");
 
         let response = self
             .client
@@ -267,7 +267,7 @@ impl Provider for WebhookProvider {
             .map_err(|e| ProviderError::Configuration(e.to_string()))?
             .send()
             .await
-            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+            .map_err(|e| ProviderError::Connection(e.without_url().to_string()))?;
 
         let status = response.status();
 
@@ -276,11 +276,10 @@ impl Provider for WebhookProvider {
         }
 
         if status.is_server_error() {
-            let body =
-                acteon_provider::read_bounded_body(response, MAX_ERROR_BODY_READ_BYTES).await;
+            // Remote diagnostics can echo the full secret-bearing request URL.
+            // A health result only needs the status, never the response body.
             return Err(ProviderError::Connection(format!(
-                "health check failed: HTTP {status}: {}",
-                acteon_provider::truncate_error_body(&body)
+                "health check failed: HTTP {status}"
             )));
         }
 
@@ -356,6 +355,89 @@ mod tests {
             "send_event",
             payload,
         )
+    }
+
+    #[derive(Clone, Default)]
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_and_transport_errors_hide_webhook_url_secrets() {
+        use tracing::instrument::WithSubscriber;
+
+        let logs = LogCapture::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // Keep the socket reserved but never respond. All three entry points
+        // fail with a transport timeout on exactly the same secret-bearing URL.
+        let server = MockWebhookServer::start().await;
+        let url = format!(
+            "{}/path-secret?token=query-secret#fragment-secret",
+            server.base_url
+        );
+        let mut config = WebhookConfig::new(&url).with_internal_host("127.0.0.1");
+        config.timeout = std::time::Duration::from_millis(50);
+        let provider = WebhookProvider::new("secret-test", config);
+        async {
+            let action = make_action(serde_json::json!({}));
+            let errors = [
+                provider.execute(&action).await.unwrap_err(),
+                provider
+                    .execute_with_context(&action, &DispatchContext::default())
+                    .await
+                    .unwrap_err(),
+                provider.health_check().await.unwrap_err(),
+            ];
+            for error in errors {
+                for secret in ["path-secret", "query-secret", "fragment-secret"] {
+                    assert!(!error.to_string().contains(secret), "{error}");
+                    assert!(!format!("{error:?}").contains(secret));
+                }
+            }
+        }
+        .with_subscriber(subscriber)
+        .await;
+        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(captured.contains("dispatching webhook"), "{captured}");
+        assert!(captured.contains("multipart"), "{captured}");
+        assert!(
+            captured.contains("performing webhook health check"),
+            "{captured}"
+        );
+        for secret in ["path-secret", "query-secret", "fragment-secret"] {
+            assert!(!captured.contains(secret), "{captured}");
+        }
+    }
+
+    #[tokio::test]
+    async fn health_failure_does_not_echo_remote_diagnostics() {
+        let server = MockWebhookServer::start().await;
+        let config = WebhookConfig::new(format!(
+            "{}/path-secret?token=query-secret",
+            server.base_url
+        ))
+        .with_internal_host("127.0.0.1");
+        let provider = WebhookProvider::new("secret-health", config);
+        let response =
+            tokio::spawn(async move { server.respond_once(503, "path-secret query-secret").await });
+        let error = provider.health_check().await.unwrap_err().to_string();
+        response.await.unwrap();
+        assert!(error.contains("503"));
+        assert!(!error.contains("path-secret"));
+        assert!(!error.contains("query-secret"));
     }
 
     #[test]

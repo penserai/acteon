@@ -10,6 +10,14 @@ class ProviderHealthStatusTest {
     private static final ObjectMapper MAPPER = JsonMapper.build();
 
     @Test
+    void sharedProviderHealthFreshness() throws Exception {
+        var fixture = java.nio.file.Files.readString(java.nio.file.Path.of("../contract-fixtures/provider-health.json"));
+        var status = MAPPER.readValue(fixture, ListProviderHealthResponse.class).getProviders().get(0);
+        assertEquals(1707900000000L, status.getHealthCheckedAt());
+        assertEquals(10000L, status.getHealthCacheTtlMs());
+    }
+
+    @Test
     void deserializesAllFields() throws Exception {
         String json = """
             {

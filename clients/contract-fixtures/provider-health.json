@@ -1,0 +1,17 @@
+{
+  "providers": [{
+    "provider": "email",
+    "healthy": true,
+    "health_checked_at": 1707900000000,
+    "health_cache_ttl_ms": 10000,
+    "circuit_breaker_state": "closed",
+    "total_requests": 10,
+    "successes": 10,
+    "failures": 0,
+    "success_rate": 100.0,
+    "avg_latency_ms": 5.0,
+    "p50_latency_ms": 5.0,
+    "p95_latency_ms": 6.0,
+    "p99_latency_ms": 7.0
+  }]
+}

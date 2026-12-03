@@ -11,6 +11,17 @@ use std::time::Duration;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
 
+/// An endpoint's origin for diagnostics, excluding credentials, path, query,
+/// and fragment. Webhook secrets frequently live outside the query string.
+/// Invalid URLs are never echoed back to the caller.
+#[must_use]
+pub fn diagnostic_origin(raw: &str) -> String {
+    reqwest::Url::parse(raw).map_or_else(
+        |_| "<invalid-url>".to_owned(),
+        |url| url.origin().ascii_serialization(),
+    )
+}
+
 /// Operator-controlled exceptions. Exact hostnames only; never tenant input.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +196,22 @@ impl GuardedClient {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn diagnostic_origins_exclude_every_secret_bearing_component() {
+        assert_eq!(
+            diagnostic_origin(
+                "https://user:password@example.com:8443/path-secret?token=query-secret#fragment-secret"
+            ),
+            "https://example.com:8443"
+        );
+        assert_eq!(
+            diagnostic_origin("https://[::1]:8443/path-secret"),
+            "https://[::1]:8443"
+        );
+        assert_eq!(diagnostic_origin("invalid-secret"), "<invalid-url>");
+        assert_eq!(diagnostic_origin("data:text/plain,path-secret"), "null");
+    }
 
     #[test]
     fn urls_and_internal_exceptions_are_exact_and_metadata_is_never_allowed() {

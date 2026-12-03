@@ -1414,7 +1414,7 @@ impl Gateway {
         self.providers.list()
     }
 
-    /// Run health checks on all registered providers.
+    /// Return bounded health checks, cached for ten seconds across callers.
     pub async fn check_provider_health(&self) -> Vec<acteon_provider::health::HealthStatus> {
         acteon_provider::health::check_all(&self.providers).await
     }

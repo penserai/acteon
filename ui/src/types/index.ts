@@ -402,6 +402,8 @@ export interface ProviderHealthStatus {
   provider: string
   healthy: boolean
   health_check_error?: string
+  health_checked_at?: number
+  health_cache_ttl_ms?: number
   circuit_breaker_state?: string
   total_requests: number
   successes: number

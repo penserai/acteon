@@ -2,6 +2,7 @@ mod bounded_scan;
 mod deletion;
 mod due;
 pub mod faults;
+mod literal_scan;
 mod repair_queue;
 pub use bounded_scan::run_bounded_scan_conformance_tests;
 
@@ -30,6 +31,7 @@ fn test_key(kind: KeyKind, id: &str) -> StateKey {
 ///
 /// Returns an error if any conformance test fails.
 pub async fn run_store_conformance_tests(store: &dyn StateStore) -> Result<(), StateError> {
+    literal_scan::run(store).await?;
     test_get_missing(store).await?;
     test_set_and_get(store).await?;
     test_check_and_set_new(store).await?;

@@ -8,6 +8,11 @@ and consolidate provider and API implementations.
 
 **Status:** Complete locally. M01–M10 and all required qualification gates passed.
 
+**Follow-up:** The subsequent project review is tracked in
+[Project hardening follow-up](project-hardening-follow-up.md). That active goal
+covers H01–H12 and S01–S03; completion of the original increments below does not
+imply that the follow-up work is complete.
+
 **Created:** December 2, 2026.
 
 **Review baseline:** `09271f2a7a64788c7d63fc293e94b13dd798aa89`.

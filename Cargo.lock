@@ -518,6 +518,7 @@ dependencies = [
  "acteon-http",
  "async-trait",
  "bytes",
+ "futures",
  "opentelemetry",
  "reqwest 0.12.28",
  "serde",
@@ -1037,6 +1038,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

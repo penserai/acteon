@@ -519,10 +519,12 @@ impl StateStore for RedisStateStore {
         kind: KeyKind,
         prefix: Option<&str>,
     ) -> Result<Vec<(String, String)>, StateError> {
-        let pattern = match prefix {
-            Some(p) => format!("{}:{}:{}:{}:{}*", self.prefix, namespace, tenant, kind, p),
-            None => format!("{}:{}:{}:{}:*", self.prefix, namespace, tenant, kind),
-        };
+        let literal = format!(
+            "{}:{namespace}:{tenant}:{kind}:{}",
+            self.prefix,
+            prefix.unwrap_or("")
+        );
+        let pattern = format!("{}*", bounded_scan::glob_literal(&literal));
 
         let mut conn = self.conn().await?;
         let mut results = Vec::new();
@@ -663,7 +665,12 @@ impl StateStore for RedisStateStore {
     async fn scan_keys_by_kind(&self, kind: KeyKind) -> Result<Vec<(String, String)>, StateError> {
         // Scan all keys matching the pattern: {prefix}:*:*:{kind}:*
         // This matches keys across all namespaces and tenants for the given kind.
-        let pattern = format!("{}:*:*:{}:*", self.prefix, kind);
+        let pattern = format!(
+            "{}:*:*:{}:*",
+            bounded_scan::glob_literal(&self.prefix),
+            bounded_scan::glob_literal(kind.as_str())
+        );
+        let physical_prefix = format!("{}:", self.prefix);
 
         let mut conn = self.conn().await?;
         let mut results = Vec::new();
@@ -681,6 +688,14 @@ impl StateStore for RedisStateStore {
                 .map_err(|e| StateError::Backend(e.to_string()))?;
 
             for key in keys {
+                // Redis `*` also matches colons. Enforce the canonical kind
+                // segment before reading; an ID can contain `:{kind}:` too.
+                let Some(canonical) = key.strip_prefix(&physical_prefix) else {
+                    continue;
+                };
+                if canonical.split(':').nth(2) != Some(kind.as_str()) {
+                    continue;
+                }
                 // Dispatch on the key shape: versioned hashes use suffix
                 // `:h`; legacy entries/counters may be strings. Issuing HGET
                 // against a string key fails the WHOLE scan with WRONGTYPE, so
@@ -1034,7 +1049,9 @@ mod integration_tests {
 
     #[tokio::test]
     async fn store_conformance() {
-        let config = test_config();
+        let mut config = test_config();
+        // Physical key prefixes, as well as canonical components, are literal.
+        config.prefix.push_str("[ab]*?\\prefix");
         let store = RedisStateStore::new(&config).expect("pool creation should succeed");
         acteon_state::testing::run_store_conformance_tests(&store)
             .await

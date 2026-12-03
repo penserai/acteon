@@ -2130,12 +2130,16 @@ export interface StreamOptions {
 export interface ProviderHealthStatus {
   /** Provider name. */
   provider: string;
-  /** Whether the provider is healthy (circuit breaker closed). */
+  /** Whether the provider's health probe passed. */
   healthy: boolean;
   /** Error message from last health check (if any). */
   healthCheckError?: string;
+  /** Health sample completion time (milliseconds since epoch). */
+  healthCheckedAt?: number;
+  /** Maximum server-side sample cache lifetime in milliseconds. */
+  healthCacheTtlMs?: number;
   /** Current circuit breaker state (closed, open, half_open). */
-  circuitBreakerState: string;
+  circuitBreakerState?: string;
   /** Total number of requests to this provider. */
   totalRequests: number;
   /** Number of successful requests. */
@@ -2163,7 +2167,9 @@ export function parseProviderHealthStatus(data: Record<string, unknown>): Provid
     provider: data.provider as string,
     healthy: data.healthy as boolean,
     healthCheckError: data.health_check_error as string | undefined,
-    circuitBreakerState: data.circuit_breaker_state as string,
+    healthCheckedAt: data.health_checked_at as number | undefined,
+    healthCacheTtlMs: data.health_cache_ttl_ms as number | undefined,
+    circuitBreakerState: data.circuit_breaker_state as string | undefined,
     totalRequests: data.total_requests as number,
     successes: data.successes as number,
     failures: data.failures as number,
