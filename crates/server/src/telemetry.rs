@@ -29,9 +29,14 @@ impl TelemetryGuard {
     ///
     /// This should be called during server shutdown to avoid losing
     /// in-flight trace data.
-    pub fn shutdown(mut self) {
+    pub fn shutdown(self) {
+        self.shutdown_with_timeout(Duration::from_secs(5));
+    }
+
+    /// Flush using the time remaining in the server's overall shutdown budget.
+    pub fn shutdown_with_timeout(mut self, timeout: Duration) {
         if let Some(provider) = self.provider.take()
-            && let Err(e) = provider.shutdown()
+            && let Err(e) = provider.shutdown_with_timeout(timeout)
         {
             tracing::warn!(error = %e, "OpenTelemetry tracer provider shutdown failed");
         }

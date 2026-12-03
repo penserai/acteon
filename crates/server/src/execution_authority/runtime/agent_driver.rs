@@ -68,10 +68,15 @@ pub struct AgentServiceDriver {
     task: JoinHandle<()>,
 }
 impl AgentServiceDriver {
+    /// Stop admission immediately, before other server components drain.
+    pub fn begin_shutdown(&self) {
+        self.stop.cancel();
+    }
+
     /// Stop taking work, allow bounded completion, then retain any ambiguous
     /// started work as unresolved. Aborting a future is never a cancellation ACK.
     pub async fn shutdown(mut self, timeout: Duration) {
-        self.stop.cancel();
+        self.begin_shutdown();
         if tokio::time::timeout(timeout, &mut self.task).await.is_err() {
             self.task.abort();
             let _ = self.task.await;

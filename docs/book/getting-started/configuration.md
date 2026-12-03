@@ -290,7 +290,7 @@ recovery_timeout_seconds = 60        # Seconds before probing
 |-------|------|---------|-------------|
 | `host` | string | `"127.0.0.1"` | Bind address |
 | `port` | u16 | `8080` | Bind port |
-| `shutdown_timeout_seconds` | u64 | `30` | Max time to drain pending tasks on shutdown |
+| `shutdown_timeout_seconds` | u64 | `30` | One overall deadline for HTTP/HTTPS requests, workers, audit and telemetry; SSE streams close when shutdown starts |
 | `max_sse_connections_per_tenant` | usize | `10` | Max concurrent SSE stream connections per tenant |
 
 ### `[state]`

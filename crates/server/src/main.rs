@@ -2113,6 +2113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Spawn background processor for group flushing and timeout processing.
     // This must be after gateway Arc is created so handlers can dispatch notifications.
+    let mut background_consumers = tokio::task::JoinSet::new();
     let background_processor = if config.background.enabled {
         let bg_config = BackgroundConfig {
             recovery_budget: config.background.recovery.budget(),
@@ -2221,7 +2222,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Spawn consumer for group flush events.
         // Creates a summary notification action and dispatches it through the gateway.
         let flush_gateway = Arc::clone(&gateway);
-        tokio::spawn(async move {
+        background_consumers.spawn(async move {
             while let Some(event) = flush_rx.recv().await {
                 let group = &event.group;
 
@@ -2325,7 +2326,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let timeout_gateway = Arc::clone(&gateway);
         let timeout_namespace = config.background.namespace.clone();
         let timeout_tenant = config.background.tenant.clone();
-        tokio::spawn(async move {
+        background_consumers.spawn(async move {
             while let Some(event) = timeout_rx.recv().await {
                 // Restore trace context from the original event that set the timeout.
                 acteon_server::api::trace_context::restore_trace_context(&event.trace_context);
@@ -2397,7 +2398,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Spawn consumer for approval retry events.
         // Retries sending the notification for approvals where it previously failed.
         let retry_gateway = Arc::clone(&gateway);
-        tokio::spawn(async move {
+        background_consumers.spawn(async move {
             while let Some(event) = approval_retry_rx.recv().await {
                 info!(
                     approval_id = %event.approval_id,
@@ -2442,15 +2443,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Each advance runs in its own task, bounded by a semaphore.
         let chain_gateway = Arc::clone(&gateway);
         let max_concurrent = config.chains.max_concurrent_advances;
-        tokio::spawn(async move {
+        background_consumers.spawn(async move {
             let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
+            let mut advances = tokio::task::JoinSet::new();
             while let Some(event) = chain_advance_rx.recv().await {
+                while advances.try_join_next().is_some() {}
                 let permit = Arc::clone(&semaphore).acquire_owned().await;
                 let Ok(permit) = permit else {
                     break; // semaphore closed
                 };
                 let gw = Arc::clone(&chain_gateway);
-                tokio::spawn(async move {
+                advances.spawn(async move {
                     let _permit = permit;
 
                     // Load chain state to restore trace context before advancing.
@@ -2500,12 +2503,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
+            while advances.join_next().await.is_some() {}
         });
 
         // Consume durable scheduled receipts. The gateway reloads the action,
         // renews ownership, and persists its outcome before index cleanup.
         let scheduled_gateway = Arc::clone(&gateway);
-        tokio::spawn(async move {
+        background_consumers.spawn(async move {
             while let Some(event) = scheduled_action_rx.recv().await {
                 let gw = scheduled_gateway.as_ref();
                 match gw.dispatch_scheduled_action(&event).await {
@@ -2527,7 +2531,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // updates execution state, and re-indexes the next occurrence.
         let recurring_gateway = Arc::clone(&gateway);
         let recurring_store = Arc::clone(&store);
-        tokio::spawn(async move {
+        background_consumers.spawn(async move {
             while let Some(event) = recurring_action_rx.recv().await {
                 let recurring = &event.recurring_action;
                 info!(
@@ -3057,9 +3061,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .transpose()
             .map(Option::flatten)
     };
-    let agent_service_driver;
-    // Serve with graceful shutdown on SIGINT / SIGTERM.
-    if config.tls.enabled
+    let tls_config = if config.tls.enabled
         && config.tls.server.cert_path.is_some()
         && config.tls.server.key_path.is_some()
     {
@@ -3067,100 +3069,88 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let key_path = config.tls.server.key_path.as_deref().unwrap();
         let min_version = acteon_crypto::tls::MinTlsVersion::parse(&config.tls.server.min_version)
             .unwrap_or_default();
-
-        let tls_config = acteon_crypto::tls::build_server_config(
+        let tls = acteon_crypto::tls::build_server_config(
             cert_path,
             key_path,
             config.tls.server.client_ca_path.as_deref(),
             min_version,
         )
         .map_err(|e| format!("TLS server config: {e}"))?;
-
-        info!(
-            address = %addr,
-            cert = cert_path,
-            mtls = config.tls.server.client_ca_path.is_some(),
-            "acteon-server listening (HTTPS)"
-        );
-
-        agent_service_driver = start_agent_driver()?;
-        serve_tls(listener, app, tls_config, shutdown_signal()).await?;
+        info!(address = %addr, cert = cert_path,
+            mtls = config.tls.server.client_ca_path.is_some(), "acteon-server listening (HTTPS)");
+        Some(tls)
     } else {
         info!(address = %addr, "acteon-server listening");
-        agent_service_driver = start_agent_driver()?;
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await?;
-    }
+        None
+    };
+    let agent_service_driver = start_agent_driver()?;
+    let shutdown = acteon_server::serving::Shutdown::new(Duration::from_secs(
+        config.server.shutdown_timeout_seconds,
+    ));
+    let server = acteon_server::serving::serve(listener, app, tls_config, shutdown.clone());
+    tokio::pin!(server);
+    let finished = tokio::select! {
+        () = shutdown_signal() => None,
+        result = &mut server => Some(result),
+    };
+    shutdown.begin();
 
-    if let Some((shutdown_tx, mut handle)) = background_processor {
+    // Signal every producer before awaiting any drain. HTTP/SSE connections and
+    // workers all consume the same deadline, including after a listener error.
+    if let Some((shutdown_tx, _)) = &background_processor {
         let _ = shutdown_tx.try_send(());
-        if tokio::time::timeout(
-            Duration::from_secs(config.server.shutdown_timeout_seconds),
-            &mut handle,
-        )
-        .await
-        .is_err()
-        {
-            handle.abort();
-            let _ = handle.await;
-            warn!("background shutdown timeout; unfinished durable work remains recoverable");
-        }
     }
-
+    if let Some(driver) = &agent_service_driver {
+        driver.begin_shutdown();
+    }
     #[cfg(feature = "bus")]
     {
         bus_reconciler_stop.cancel();
-        if let Some(mut handle) = bus_reconciler_handle
-            && tokio::time::timeout(
-                Duration::from_secs(config.server.shutdown_timeout_seconds),
-                &mut handle,
-            )
-            .await
-            .is_err()
-        {
-            handle.abort();
-            let _ = handle.await;
-            warn!("bus approval shutdown timeout; unfinished delivery remains recoverable");
+        bus_sessions.begin_shutdown();
+    }
+    let drain_server = async {
+        match finished {
+            Some(result) => result,
+            None => server.await,
         }
-    }
+    };
+    let drain_background = async {
+        if let Some((_, handle)) = background_processor {
+            shutdown.join(handle).await;
+        }
+        shutdown.drain(&mut background_consumers).await;
+    };
+    let drain_bus = async {
+        #[cfg(feature = "bus")]
+        {
+            if let Some(handle) = bus_reconciler_handle {
+                shutdown.join(handle).await;
+            }
+            if tokio::time::timeout_at(shutdown.deadline(), bus_sessions.shutdown())
+                .await
+                .is_err()
+            {
+                warn!("bus sessions exceeded shared shutdown deadline");
+            }
+        }
+    };
+    let drain_driver = async {
+        if let Some(driver) = agent_service_driver {
+            driver.shutdown(shutdown.remaining()).await;
+        }
+    };
+    let (server_result, (), (), ()) =
+        tokio::join!(drain_server, drain_background, drain_bus, drain_driver,);
 
-    #[cfg(feature = "bus")]
-    if tokio::time::timeout(
-        Duration::from_secs(config.server.shutdown_timeout_seconds),
-        bus_sessions.shutdown(),
-    )
-    .await
-    .is_err()
-    {
-        tracing::warn!("bus session shutdown timeout exceeded");
-    }
-
-    if let Some(driver) = agent_service_driver {
-        driver
-            .shutdown(Duration::from_secs(config.server.shutdown_timeout_seconds))
-            .await;
-    }
-
-    // Wait for pending audit tasks to complete (with configurable timeout).
-    let shutdown_timeout = Duration::from_secs(config.server.shutdown_timeout_seconds);
-    info!(
-        timeout_secs = config.server.shutdown_timeout_seconds,
-        "waiting for pending audit tasks..."
-    );
-    let gw = gateway.as_ref();
-    if tokio::time::timeout(shutdown_timeout, gw.shutdown())
+    // No new HTTP work can create audit tasks after the transport has drained.
+    if tokio::time::timeout_at(shutdown.deadline(), gateway.shutdown())
         .await
         .is_err()
     {
-        tracing::warn!(
-            timeout_secs = config.server.shutdown_timeout_seconds,
-            "shutdown timeout exceeded, some audit tasks may be lost"
-        );
+        warn!("audit tasks exceeded shared shutdown deadline");
     }
-
-    // Flush pending OpenTelemetry spans before exit.
-    telemetry_guard.shutdown();
+    telemetry_guard.shutdown_with_timeout(shutdown.remaining());
+    server_result?;
 
     info!("acteon-server shut down");
     Ok(())
@@ -3238,72 +3228,7 @@ fn run_encrypt() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Wait for SIGINT (Ctrl+C) or SIGTERM, then return to trigger graceful shutdown.
-/// Serve HTTPS connections using `tokio-rustls` with graceful shutdown.
-async fn serve_tls(
-    listener: tokio::net::TcpListener,
-    app: axum::Router,
-    tls_config: std::sync::Arc<rustls::ServerConfig>,
-    shutdown: impl std::future::Future<Output = ()>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use tower::ServiceExt;
-
-    let tls_acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
-
-    tokio::pin!(shutdown);
-
-    loop {
-        tokio::select! {
-            result = listener.accept() => {
-                let (tcp_stream, remote_addr) = result?;
-                let acceptor = tls_acceptor.clone();
-                let app = app.clone();
-
-                tokio::spawn(async move {
-                    let tls_stream = match acceptor.accept(tcp_stream).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::debug!(
-                                addr = %remote_addr,
-                                error = %e,
-                                "TLS handshake failed"
-                            );
-                            return;
-                        }
-                    };
-
-                    let io = hyper_util::rt::TokioIo::new(tls_stream);
-                    let tower_service = app;
-                    let hyper_service = hyper::service::service_fn(
-                        move |request: hyper::Request<hyper::body::Incoming>| {
-                            tower_service.clone().oneshot(request)
-                        },
-                    );
-
-                    if let Err(e) = hyper_util::server::conn::auto::Builder::new(
-                        hyper_util::rt::TokioExecutor::new(),
-                    )
-                    .serve_connection(io, hyper_service)
-                    .await
-                    {
-                        tracing::debug!(
-                            addr = %remote_addr,
-                            error = %e,
-                            "connection error"
-                        );
-                    }
-                });
-            }
-            () = &mut shutdown => {
-                tracing::info!("TLS server shutting down");
-                break;
-            }
-        }
-    }
-
-    Ok(())
-}
-
+/// Wait for SIGINT (Ctrl+C) or SIGTERM to start the shared shutdown budget.
 async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()

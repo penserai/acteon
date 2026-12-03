@@ -23,9 +23,9 @@ pub struct ServerConfig {
     pub port: u16,
     /// Graceful shutdown timeout in seconds.
     ///
-    /// This is the maximum time to wait for in-flight requests and pending
-    /// audit tasks to complete during shutdown. Should be longer than any
-    /// individual audit backend connection timeout.
+    /// One overall budget shared by HTTP/HTTPS connections, background work,
+    /// pending audit records and telemetry flushing. SSE streams close when
+    /// shutdown starts. Should exceed individual backend connection timeouts.
     #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout_seconds: u64,
     /// External URL for building approval links (e.g. `https://acteon.example.com`).

@@ -19,6 +19,7 @@ pub mod provider_factory;
 mod quota_operations;
 pub mod quotas_loader;
 pub mod ratelimit;
+pub mod serving;
 pub mod state_factory;
 pub mod telemetry;
 pub mod templates_loader;

@@ -15,7 +15,7 @@ the integrated validation gates below are satisfied.
 | H03 | Quota canonical records and discovery converge after interrupted mutation | Pending | Fault injection at create/delete/index boundaries; no enabled but undiscoverable policy; bounded durable repair |
 | H04 | Concurrent template/profile mutations preserve uniqueness and references | Pending | Concurrent create, update/delete, and cross-replica reference tests with version-fenced mutation ownership |
 | H05 | Configuration snapshots cannot replace newer accepted changes | Pending | Barrier-controlled scan/mutation races; templates and profiles installed as one revision |
-| H06 | HTTP and HTTPS share bounded graceful shutdown | Pending | Active request, SSE, TLS handshake and worker shutdown tests under one overall deadline |
+| H06 | HTTP and HTTPS share bounded graceful shutdown | Complete | Active request, SSE, TLS handshake and worker shutdown tests under one overall deadline |
 | H07 | DLQ supports recoverable inspection, claim/ack, replay and discard | Pending | Scoped API/SDK/UI contracts; no payload loss on response loss/decryption/storage failure; stable entry identity and retention |
 | H08 | Webhook logs and transport errors never expose URL secrets | Complete | Captured-log and failure-response tests with path/query secrets across execute, multipart, and health |
 | H09 | Health checks have bounded concurrency/deadlines and cached freshness | Complete | Slow/hung provider and concurrent-reader tests; explicit freshness contract in API and UI |
@@ -74,3 +74,17 @@ shared state conformance suite, then repair every backend's literal matching.
 - H01, H08, H09, H10, H12 and S03 satisfy their local acceptance criteria. The
   remaining nine items keep the overall goal active. Next: configuration
   publication/index recovery and one bounded HTTP/HTTPS shutdown lifecycle.
+
+### Bounded shutdown batch
+
+- H06: HTTP and HTTPS now use one tracked connection lifecycle and one overall
+  shutdown deadline. Active requests drain, SSE responses close, incomplete TLS
+  handshakes cancel, and overdue connections and tracked workers are aborted and
+  reaped. Bus and agent admission stop before the drains begin.
+- Five transport/worker tests cover HTTP/1 and HTTP/2, with and without TLS,
+  including stalled requests and cancellation cleanup. A real binary test sends
+  SIGTERM with an active subscriber and background workers over HTTP and HTTPS.
+- Required validation passes: formatting, workspace Clippy, 4,121 workspace tests
+  (54 environment-gated tests ignored), all-target compilation, and UI lint/build.
+  The bus feature compiles and all three bus session tests pass.
+- Eight findings/improvements remain pending; the overall goal remains active.
