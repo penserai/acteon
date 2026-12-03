@@ -616,7 +616,7 @@ impl GatewayBuilder {
     /// path can rely on the invariants.
     fn validate_and_wrap_quota_policies(
         policies: Vec<acteon_core::QuotaPolicy>,
-    ) -> Result<HashMap<String, crate::gateway::CachedPolicy>, GatewayError> {
+    ) -> Result<HashMap<String, crate::sync_state::CachedPolicy>, GatewayError> {
         type DedupeKey = (String, String, Option<String>, Option<String>, bool);
         for policy in &policies {
             let label = format!(
@@ -664,13 +664,13 @@ impl GatewayBuilder {
         }
 
         let now = Utc::now();
-        let mut buckets: HashMap<String, crate::gateway::CachedPolicy> = HashMap::new();
+        let mut buckets: HashMap<String, crate::sync_state::CachedPolicy> = HashMap::new();
         for policy in policies {
             let key = format!("{}:{}", policy.namespace, policy.tenant);
             let bucket =
                 buckets
                     .entry(key.clone())
-                    .or_insert_with(|| crate::gateway::CachedPolicy {
+                    .or_insert_with(|| crate::sync_state::CachedPolicy {
                         policies: Vec::new(),
                         cached_at: now,
                     });
@@ -926,7 +926,6 @@ impl GatewayBuilder {
             default_timezone,
             circuit_breakers,
             stream_tx,
-            quota_policies: parking_lot::RwLock::new(quota_policies),
             retention_policies: parking_lot::RwLock::new(self.retention_policies),
             payload_encryptor: self.payload_encryptor,
             provider_metrics: Arc::new(crate::metrics::ProviderMetrics::default()),
@@ -936,6 +935,7 @@ impl GatewayBuilder {
             enrichments: self.enrichments,
             resource_lookups: self.resource_lookups,
             configuration: crate::sync_state::ConfigurationCaches {
+                quotas: crate::sync_state::QuotaCache::new(quota_policies),
                 templates: crate::sync_state::Revisioned::new(
                     acteon_state::SyncDomain::Templates,
                     crate::sync_state::TemplateCatalog {

@@ -9,7 +9,7 @@ use tracing::{info, instrument, warn};
 use acteon_core::{Action, ActionOutcome};
 
 use crate::error::GatewayError;
-use crate::gateway::{CachedPolicy, Gateway};
+use crate::gateway::Gateway;
 
 /// Per-policy state tracked during a single `check_quota` call so
 /// that the winner can be picked after every counter has been
@@ -73,61 +73,22 @@ impl Gateway {
         principal: Option<&str>,
         only_provider_scoped: bool,
     ) -> Result<Option<ActionOutcome>, GatewayError> {
-        const CACHE_TTL_SECS: i64 = 60;
-
         // Internal re-dispatch accounting is selected by a trusted gateway
         // entry point. Caller-controlled payload fields cannot bypass quotas.
 
-        let bucket_key = format!("{}:{}", action.namespace, action.tenant);
         let now = self.clock.now();
-
-        // 1. Check in-memory cache with a 60-second TTL to ensure we eventually
-        //    see updates made on other instances.
-        let cached = {
-            let map = self.quota_policies.read();
-            map.get(&bucket_key).cloned()
-        };
-
-        let bucket_policies: Vec<acteon_core::QuotaPolicy> = if let Some(c) = cached
-            && (now - c.cached_at).num_seconds() < CACHE_TTL_SECS
+        let bucket_policies = match self
+            .configuration
+            .quotas
+            .load(self.state.as_ref(), &action.namespace, &action.tenant, now)
+            .await
         {
-            c.policies
-        } else {
-            // Cold path: fetch from state store. We fail-open if the store
-            // is down to protect system availability.
-            let found = match self
-                .load_quota_from_state_store(&action.namespace, &action.tenant)
-                .await
-            {
-                Ok(f) => f,
-                Err(error @ GatewayError::Configuration(_)) => return Err(error),
-                Err(e) => {
-                    warn!(error = %e, "quota policy lookup failed (fail-open)");
-                    return Ok(None);
-                }
-            };
-
-            if found.is_empty() {
-                // Empty cache entry — still mark as warmed so we don't
-                // hammer the state store for every dispatch.
-                self.quota_policies.write().insert(
-                    bucket_key.clone(),
-                    CachedPolicy {
-                        policies: Vec::new(),
-                        cached_at: now,
-                    },
-                );
+            Ok(policies) => policies,
+            Err(acteon_state::quotas::QuotaMutationError::Store(error)) => {
+                warn!(error = %error, "quota policy lookup failed (fail-open)");
                 return Ok(None);
             }
-
-            let cached = CachedPolicy {
-                policies: found.clone(),
-                cached_at: now,
-            };
-            self.quota_policies
-                .write()
-                .insert(bucket_key.clone(), cached);
-            found
+            Err(error) => return Err(GatewayError::Configuration(error.to_string())),
         };
 
         // Filter to policies that actually apply to this dispatch.
@@ -437,30 +398,5 @@ impl Gateway {
                 None
             }
         }
-    }
-
-    /// Load every quota policy registered for `namespace:tenant`
-    /// from the state store.
-    ///
-    /// Cold-path fallback used by [`check_quota`](Self::check_quota)
-    /// when no in-memory policies are found, enabling cross-instance
-    /// visibility without requiring a restart.
-    ///
-    /// The index key `idx:{namespace}:{tenant}` stores a JSON array
-    /// of policy IDs. Two versioned index reads fence up to 32 parallel
-    /// policy reads without scanning the store. For backward compatibility with
-    /// pre-Phase-3 records, a bare (non-JSON) UUID is also accepted
-    /// and treated as a single-element array.
-    async fn load_quota_from_state_store(
-        &self,
-        namespace: &str,
-        tenant: &str,
-    ) -> Result<Vec<acteon_core::QuotaPolicy>, GatewayError> {
-        acteon_state::quotas::load_scope(self.state.as_ref(), namespace, tenant)
-            .await
-            .map_err(|error| match error {
-                acteon_state::quotas::QuotaMutationError::Store(error) => GatewayError::from(error),
-                error => GatewayError::Configuration(error.to_string()),
-            })
     }
 }

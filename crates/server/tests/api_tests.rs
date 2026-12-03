@@ -1059,6 +1059,49 @@ async fn static_reload_and_api_create_share_one_versioned_quota_index() {
 }
 
 #[tokio::test]
+async fn quota_creation_on_a_cold_replica_keeps_existing_enforcement() {
+    let state = build_test_state(vec![]);
+    let gateway = state.gateway.clone();
+    let store = gateway.state_store().clone();
+    let app = build_app(state);
+    let now = Utc::now();
+    let generic = acteon_core::QuotaPolicy {
+        id: "existing-generic".into(),
+        namespace: "default".into(),
+        tenant: "default".into(),
+        provider: None,
+        principal: None,
+        per_principal: false,
+        max_actions: 1,
+        window: acteon_core::QuotaWindow::Daily,
+        overage_behavior: acteon_core::OverageBehavior::Block,
+        enabled: true,
+        created_at: now,
+        updated_at: now,
+        description: None,
+        labels: Default::default(),
+    };
+    acteon_state::quotas::create(store.as_ref(), &generic)
+        .await
+        .unwrap();
+    let response = app.oneshot(Request::builder().method("POST").uri("/v1/quotas")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"provider":"email","max_actions":20,"window":"hourly","overage_behavior":"warn"}"#)).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let action = || Action::new("default", "default", "email", "send", serde_json::json!({}));
+    assert!(matches!(
+        gateway.dispatch(action(), None).await.unwrap(),
+        acteon_core::ActionOutcome::Executed(_)
+    ));
+    assert!(matches!(
+        gateway.dispatch(action(), None).await.unwrap(),
+        acteon_core::ActionOutcome::QuotaExceeded { .. }
+    ));
+    assert_eq!(gateway.quota_policies().len(), 2);
+}
+
+#[tokio::test]
 async fn static_quota_reload_scope_conflict_leaves_no_orphan_policy() {
     let state = build_test_state(vec![]);
     let gateway = Arc::clone(&state.gateway);

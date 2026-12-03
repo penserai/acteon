@@ -386,6 +386,12 @@ Empty indexes retain their version. A lost response can leave the complete
 operation committed; inspect the policy before retrying. A multi-policy static
 file reload remains a separate reconciliation operation.
 
+Static files are validated in full before reconciliation starts. Invalid windows,
+duplicate IDs/scopes, too many policies in a bucket, and unknown TOML fields reject
+the complete file; entries are never silently skipped. Use `quotas = []` to
+explicitly remove the file-managed set. The legacy `skipped` report field remains
+present for compatibility and is zero for successful reloads.
+
 The background cleanup worker performs bounded repair of legacy canonical rows
 left outside their indexes by older writers. Repairs survive restart because the
 canonical records remain durable. Upgrade every replica to atomic writers and
@@ -399,6 +405,14 @@ Cold reads verify the index revision again after loading policies and reject
 foreign-scope references or invalid/blocked indexes. These configuration errors
 fail closed. Transient storage lookup failures retain the existing fail-open
 availability behavior. Redis atomic mutation support requires Redis 7 or newer.
+
+The server warms quota buckets lazily, including after startup. Successful API
+mutations invalidate the complete local bucket and fence older reads already in
+flight; adding one policy cannot hide another policy this replica has not yet
+loaded. Cache publication and local edits share a generation check. Peers still
+discover changes through the 60-second TTL. The embedded gateway's explicit
+`set_quota_policy` method remains an in-process configuration operation; durable
+writers use `invalidate_quota_scope` after committing their complete mutation.
 
 **Response (200):** Updated `QuotaPolicy` object.
 

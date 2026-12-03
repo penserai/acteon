@@ -250,17 +250,6 @@ pub struct ApprovalStatus {
     pub message: Option<String>,
 }
 
-/// Internal wrapper for all quota policies cached in memory for a
-/// single `(namespace, tenant)` pair. A bucket may hold one generic
-/// policy (`provider: None`) plus any number of provider-scoped
-/// policies — all of them are evaluated together per dispatch, and
-/// the strictest applicable verdict wins.
-#[derive(Debug, Clone)]
-pub(crate) struct CachedPolicy {
-    pub(crate) policies: Vec<acteon_core::QuotaPolicy>,
-    pub(crate) cached_at: chrono::DateTime<Utc>,
-}
-
 /// Holds the per-dispatch distributed lock and guarantees it is released on
 /// every exit path of the dispatch pipeline.
 ///
@@ -344,12 +333,6 @@ pub struct Gateway {
     pub(crate) circuit_breakers: Option<crate::circuit_breaker::CircuitBreakerRegistry>,
     /// Broadcast channel for real-time SSE event streaming.
     pub(crate) stream_tx: tokio::sync::broadcast::Sender<StreamEvent>,
-    /// Quota policies indexed by `"namespace:tenant"`.
-    ///
-    /// Wrapped in a `RwLock` so that [`check_quota`](Self::check_quota) can
-    /// lazily cache policies discovered from the state store (hot-reload
-    /// visibility across distributed instances).
-    pub(crate) quota_policies: parking_lot::RwLock<HashMap<String, CachedPolicy>>,
     /// Optional payload encryptor for encrypting action payloads at rest.
     pub(crate) payload_encryptor: Option<Arc<acteon_crypto::PayloadEncryptor>>,
     /// Data retention policies indexed by `"namespace:tenant"`.
@@ -1538,11 +1521,7 @@ impl Gateway {
     /// multiple policies (one generic + several provider-scoped), so
     /// this returns every policy across every bucket.
     pub fn quota_policies(&self) -> Vec<acteon_core::QuotaPolicy> {
-        self.quota_policies
-            .read()
-            .values()
-            .flat_map(|bucket| bucket.policies.clone())
-            .collect()
+        self.configuration.quotas.all()
     }
 
     /// Add or replace a quota policy. Policies are bucketed by
@@ -1551,19 +1530,13 @@ impl Gateway {
     /// appended, allowing generic and per-provider policies to
     /// coexist for the same tenant.
     pub fn set_quota_policy(&self, policy: acteon_core::QuotaPolicy) {
-        let key = format!("{}:{}", policy.namespace, policy.tenant);
-        let now = self.clock.now();
-        let mut map = self.quota_policies.write();
-        let bucket = map.entry(key).or_insert_with(|| CachedPolicy {
-            policies: Vec::new(),
-            cached_at: now,
-        });
-        bucket.cached_at = now;
-        if let Some(slot) = bucket.policies.iter_mut().find(|p| p.id == policy.id) {
-            *slot = policy;
-        } else {
-            bucket.policies.push(policy);
-        }
+        self.configuration.quotas.set(policy, self.clock.now());
+    }
+
+    /// Invalidate a scope after a durable mutation, including any cold reads
+    /// already in flight. The next dispatch reloads the complete policy bucket.
+    pub fn invalidate_quota_scope(&self, namespace: &str, tenant: &str) {
+        self.configuration.quotas.invalidate(namespace, tenant);
     }
 
     /// Remove a single quota policy from its `(namespace, tenant)`
@@ -1576,15 +1549,7 @@ impl Gateway {
         tenant: &str,
         id: &str,
     ) -> Option<acteon_core::QuotaPolicy> {
-        let key = format!("{namespace}:{tenant}");
-        let mut map = self.quota_policies.write();
-        let bucket = map.get_mut(&key)?;
-        let pos = bucket.policies.iter().position(|p| p.id == id)?;
-        let removed = bucket.policies.remove(pos);
-        if bucket.policies.is_empty() {
-            map.remove(&key);
-        }
-        Some(removed)
+        self.configuration.quotas.remove(namespace, tenant, id)
     }
 
     /// Return a snapshot of the current in-memory retention policies.

@@ -11,7 +11,7 @@ the integrated validation gates below are satisfied.
 | ID | Required outcome | Status | Acceptance evidence required |
 | --- | --- | --- | --- |
 | H01 | Literal, exact scope matching for every state scan API | Complete | Memory, Redis, PostgreSQL, DynamoDB conformance for SQL/glob metacharacters in scope, kind, and prefix; real HTTP isolation regression |
-| H02 | Invalid or interrupted static quota reload preserves a coherent configuration | Pending | Invalid-entry regression; complete validation before writes; recoverable revision publication and interrupted-reload tests |
+| H02 | Invalid or interrupted static quota reload preserves a coherent configuration | In progress | Invalid-entry regression; complete validation before writes; recoverable revision publication and interrupted-reload tests |
 | H03 | Quota canonical records and discovery converge after interrupted mutation | Complete | Fault injection at create/delete/index boundaries; no enabled but undiscoverable policy; bounded durable repair |
 | H04 | Concurrent template/profile mutations preserve uniqueness and references | Pending | Concurrent create, update/delete, and cross-replica reference tests with version-fenced mutation ownership |
 | H05 | Configuration snapshots cannot replace newer accepted changes | Complete | Barrier-controlled scan/mutation races; templates and profiles installed as one revision |
@@ -133,3 +133,26 @@ shared state conformance suite, then repair every backend's literal matching.
 - Six items remain: H02, H04, H07, H11, S01 and S02. Per-policy atomicity does not
   yet make a complete static quota file reload atomic, or fence the local quota
   cache against concurrent edits; those remain explicit follow-up work.
+
+### Quota cache ownership and file preflight
+
+- S01: the common configuration owner now holds quotas behind a narrow cache
+  interface. A publication generation fences successful and failed cold reads
+  against accepted edits, deletion and invalidation. Durable API mutations
+  invalidate complete buckets instead of warming a single policy and hiding
+  other policies a cold replica has not loaded. Startup uses the same validated
+  scope loader as dispatch, avoiding a separate global hydration path.
+- Five controlled cache tests cover empty/stale reads, update/delete after the
+  final durable revision check, obsolete failures, complete bucket loading and
+  TTL/overlapping refreshes. An HTTP regression proves creating a provider quota
+  on a cold replica preserves its existing tenant-wide enforcement.
+- H02 preflight now validates every entry before writing, including duplicate
+  identities/scopes, bucket limits, maximum window duration and unknown TOML
+  fields. Three regressions cover invalid windows, `[[quota]]`/field typos,
+  duplicate/oversized manifests and deliberate empty-file deletion while
+  retaining API policies. Successful reports retain `skipped: 0` for compatibility.
+- H02 remains in progress until full-file publication is atomic; S01 still needs
+  narrow durable mutation ownership for the remaining configuration domains.
+- Required validation passes: formatting, workspace Clippy, 4,145 workspace
+  tests (54 environment-gated tests ignored), all-target compilation and frontend
+  lint/build. Quota JSON/API contracts remain unchanged.

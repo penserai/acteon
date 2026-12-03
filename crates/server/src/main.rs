@@ -1878,26 +1878,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
     }
 
-    // Load quota policies from state store on startup.
-    if config.quotas.enabled {
-        match store.scan_keys_by_kind(acteon_state::KeyKind::Quota).await {
-            Ok(entries) => {
-                let mut count = 0usize;
-                for (_key, value) in entries {
-                    if let Ok(policy) = serde_json::from_str::<acteon_core::QuotaPolicy>(&value) {
-                        gateway.set_quota_policy(policy);
-                        count += 1;
-                    }
-                }
-                if count > 0 {
-                    info!(count, "loaded quota policies from state store");
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to load quota policies from state store");
-            }
-        }
-    }
+    // Quotas warm lazily through validated, revision-fenced scope reads. A
+    // global canonical scan could bypass a blocked discovery bucket and would
+    // expose partial configuration while warming individual records.
 
     // Load retention policies from state store on startup.
     match store

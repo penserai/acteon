@@ -463,9 +463,10 @@ pub async fn create_quota(
         return error_response(status, &error.to_string());
     }
 
-    // Register in gateway (uses interior mutability via RwLock).
+    // Reload the whole scope on the next dispatch, including policies that
+    // this replica has not warmed yet. Fence any older lookup in flight.
     let gw = state.gateway.as_ref();
-    gw.set_quota_policy(policy.clone());
+    gw.invalidate_quota_scope(&policy.namespace, &policy.tenant);
 
     let resp = policy_to_response(&policy, None);
     (StatusCode::CREATED, Json(serde_json::json!(resp))).into_response()
@@ -702,7 +703,7 @@ pub async fn update_quota(
 
     // Update gateway (uses interior mutability via RwLock).
     let gw = state.gateway.as_ref();
-    gw.set_quota_policy(policy.clone());
+    gw.invalidate_quota_scope(&policy.namespace, &policy.tenant);
 
     let resp = policy_to_response(&policy, None);
     (StatusCode::OK, Json(serde_json::json!(resp))).into_response()
@@ -775,7 +776,7 @@ pub async fn delete_quota(
 
     // Canonical record and index membership were removed atomically; retain the
     // empty index's version and remove the runtime projection.
-    gw.remove_quota_policy_by_id(&deleted.namespace, &deleted.tenant, &id);
+    gw.invalidate_quota_scope(&deleted.namespace, &deleted.tenant);
 
     StatusCode::NO_CONTENT.into_response()
 }

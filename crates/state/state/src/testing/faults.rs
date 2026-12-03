@@ -153,13 +153,25 @@ impl FaultStore {
         operation: ReadOperation,
         timing: FaultTiming,
     ) -> Result<(oneshot::Receiver<()>, oneshot::Sender<()>), StateError> {
+        self.pause_read_after_matches(kind, operation, timing, 0)
+    }
+
+    /// Pause a later read boundary, for example the final revision check after
+    /// a scan or a sequence of canonical reads.
+    pub fn pause_read_after_matches(
+        &self,
+        kind: KeyKind,
+        operation: ReadOperation,
+        timing: FaultTiming,
+        matches_before_interrupt: usize,
+    ) -> Result<(oneshot::Receiver<()>, oneshot::Sender<()>), StateError> {
         let (reached_tx, reached_rx) = oneshot::channel();
         let (resume_tx, resume_rx) = oneshot::channel();
         self.arm(ArmedFault {
             kind,
             operation: operation.into(),
             timing,
-            matches_before_interrupt: 0,
+            matches_before_interrupt,
             interruption: Interruption::ReadPause {
                 reached: reached_tx,
                 resume: resume_rx,

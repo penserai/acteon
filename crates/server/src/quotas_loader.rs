@@ -57,6 +57,7 @@ pub struct StaticQuotasHandle {
 
 /// One `[[quotas]]` entry as parsed from the TOML file.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticQuotaEntry {
     pub namespace: String,
     pub tenant: String,
@@ -112,6 +113,7 @@ impl WindowSpec {
 
 /// Top-level TOML structure: `[[quotas]]` array at the file root.
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StaticQuotaFile {
     #[serde(default)]
     pub quotas: Vec<StaticQuotaEntry>,
@@ -186,23 +188,27 @@ pub async fn reload_from_file(
 ) -> Result<ReconcileReport, String> {
     let contents =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let parsed: StaticQuotaFile =
-        toml::from_str(&contents).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    reload_contents(&contents, gateway, state)
+        .await
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
 
-    let mut policies: Vec<QuotaPolicy> = Vec::with_capacity(parsed.quotas.len());
-    let mut skipped = 0usize;
-    for entry in parsed.quotas {
-        match entry_to_policy(entry) {
-            Ok(p) => policies.push(p),
-            Err(e) => {
-                warn!(error = %e, "skipping invalid static quota entry");
-                skipped += 1;
-            }
-        }
-    }
-    let mut report = reconcile(policies, gateway, state).await?;
-    report.skipped += skipped;
-    Ok(report)
+async fn reload_contents(
+    contents: &str,
+    gateway: &Arc<Gateway>,
+    state: &Arc<dyn StateStore>,
+) -> Result<ReconcileReport, String> {
+    let parsed: StaticQuotaFile = toml::from_str(contents).map_err(|e| format!("parse: {e}"))?;
+
+    let policies = parsed
+        .quotas
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            entry_to_policy(entry).map_err(|error| format!("quota entry {}: {error}", index + 1))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    reconcile(policies, gateway, state).await
 }
 
 /// Reconcile the given set of TOML-derived policies against the
@@ -213,6 +219,7 @@ pub async fn reconcile(
     gateway: &Arc<Gateway>,
     state: &Arc<dyn StateStore>,
 ) -> Result<ReconcileReport, String> {
+    validate_manifest(&desired)?;
     let desired_ids: HashSet<String> = desired.iter().map(|p| p.id.clone()).collect();
 
     // Snapshot existing TOML-tagged records before mutating, so the
@@ -227,7 +234,7 @@ pub async fn reconcile(
     for policy in desired {
         write_policy(state.as_ref(), &policy).await?;
         let gw = gateway.as_ref();
-        gw.set_quota_policy(policy);
+        gw.invalidate_quota_scope(&policy.namespace, &policy.tenant);
 
         upserted += 1;
     }
@@ -240,7 +247,7 @@ pub async fn reconcile(
         if !desired_ids.contains(&existing.id) {
             delete_policy(state.as_ref(), &existing).await?;
             let gw = gateway.as_ref();
-            gw.remove_quota_policy_by_id(&existing.namespace, &existing.tenant, &existing.id);
+            gw.invalidate_quota_scope(&existing.namespace, &existing.tenant);
 
             deleted += 1;
         }
@@ -251,6 +258,55 @@ pub async fn reconcile(
         deleted,
         skipped: 0,
     })
+}
+
+/// Complete file validation must precede every persistence or cache effect.
+/// A malformed entry is not a request to delete its previous policy.
+fn validate_manifest(policies: &[QuotaPolicy]) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    let mut scopes = HashSet::new();
+    let mut buckets = HashMap::<_, usize>::new();
+    for policy in policies {
+        policy.validate_scope()?;
+        if policy.window.duration_seconds() > acteon_core::quota::MAX_WINDOW_SECONDS {
+            return Err(format!(
+                "quota {} window exceeds the supported duration",
+                policy.id
+            ));
+        }
+        if policy.labels.get(SOURCE_LABEL_KEY).map(String::as_str) != Some(SOURCE_LABEL_TOML) {
+            return Err(format!(
+                "quota {} is not owned by static configuration",
+                policy.id
+            ));
+        }
+        if !ids.insert(&policy.id) {
+            return Err(format!("duplicate static quota ID: {}", policy.id));
+        }
+        if !scopes.insert((
+            &policy.namespace,
+            &policy.tenant,
+            &policy.provider,
+            &policy.principal,
+            policy.per_principal,
+        )) {
+            return Err(format!(
+                "duplicate static quota enforcement scope for {}",
+                policy.id
+            ));
+        }
+        let count = buckets
+            .entry((&policy.namespace, &policy.tenant))
+            .or_default();
+        *count += 1;
+        if *count > acteon_core::MAX_POLICIES_PER_BUCKET {
+            return Err(format!(
+                "static quota bucket exceeds the {} policy cap",
+                acteon_core::MAX_POLICIES_PER_BUCKET
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Minimal projection of an existing record used by the reconcile
@@ -424,6 +480,112 @@ fn is_relevant_event(kind: EventKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn runtime() -> (Arc<Gateway>, Arc<dyn StateStore>) {
+        let store: Arc<dyn StateStore> = Arc::new(acteon_state_memory::MemoryStateStore::new());
+        let gateway = acteon_gateway::GatewayBuilder::new()
+            .state(store.clone())
+            .lock(Arc::new(acteon_state_memory::MemoryDistributedLock::new()))
+            .build()
+            .unwrap();
+        (Arc::new(gateway), store)
+    }
+
+    const VALID_FILE: &str = r#"
+        [[quotas]]
+        namespace = "ns"
+        tenant = "tenant"
+        max_actions = 10
+        window = "daily"
+        overage_behavior = "block"
+    "#;
+
+    async fn snapshot(store: &dyn StateStore) -> Vec<(String, String)> {
+        let mut rows = store.scan_keys_by_kind(KeyKind::Quota).await.unwrap();
+        rows.sort();
+        rows
+    }
+
+    #[tokio::test]
+    async fn invalid_file_entries_preserve_every_previously_accepted_policy() {
+        let (gateway, store) = runtime();
+        reload_contents(VALID_FILE, &gateway, &store).await.unwrap();
+        let before = snapshot(store.as_ref()).await;
+        for window in ["\"daliy\"", "0", "18446744073709551615"] {
+            let changed = format!(
+                r#"{}
+                [[quotas]]
+                namespace = "ns"
+                tenant = "other"
+                max_actions = 2
+                window = {window}
+                overage_behavior = "block"
+            "#,
+                VALID_FILE.replace("10", "99")
+            );
+            assert!(reload_contents(&changed, &gateway, &store).await.is_err());
+            assert_eq!(snapshot(store.as_ref()).await, before);
+        }
+        for malformed in [
+            VALID_FILE.replace("[[quotas]]", "[[quota]]"),
+            format!("{VALID_FILE}\nenabeld = false"),
+        ] {
+            assert!(reload_contents(&malformed, &gateway, &store).await.is_err());
+            assert_eq!(snapshot(store.as_ref()).await, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_and_oversized_manifests_are_rejected_before_mutation() {
+        let (gateway, store) = runtime();
+        reload_contents(VALID_FILE, &gateway, &store).await.unwrap();
+        let before = snapshot(store.as_ref()).await;
+        let parsed: StaticQuotaFile = toml::from_str(VALID_FILE).unwrap();
+        let mut changed = entry_to_policy(parsed.quotas[0].clone()).unwrap();
+        changed.max_actions = 99;
+        let mut same_scope = changed.clone();
+        same_scope.id = "different-id".into();
+        let oversized = (0..=acteon_core::MAX_POLICIES_PER_BUCKET)
+            .map(|i| {
+                let mut policy = changed.clone();
+                policy.id = format!("policy-{i}");
+                policy.provider = Some(format!("provider-{i}"));
+                policy
+            })
+            .collect();
+        for manifest in [
+            vec![changed.clone(), changed.clone()],
+            vec![changed, same_scope],
+            oversized,
+        ] {
+            assert!(reconcile(manifest, &gateway, &store).await.is_err());
+            assert_eq!(snapshot(store.as_ref()).await, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_empty_file_removes_only_static_policies() {
+        let (gateway, store) = runtime();
+        reload_contents(VALID_FILE, &gateway, &store).await.unwrap();
+        let parsed: StaticQuotaFile = toml::from_str(VALID_FILE).unwrap();
+        let mut api_policy = entry_to_policy(parsed.quotas[0].clone()).unwrap();
+        api_policy.id = "api-policy".into();
+        api_policy.provider = Some("email".into());
+        api_policy.labels.clear();
+        acteon_state::quotas::create(store.as_ref(), &api_policy)
+            .await
+            .unwrap();
+        let report = reload_contents("quotas = []", &gateway, &store)
+            .await
+            .unwrap();
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.skipped, 0);
+        let policies = acteon_state::quotas::load_scope(store.as_ref(), "ns", "tenant")
+            .await
+            .unwrap();
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].id, "api-policy");
+    }
 
     #[test]
     fn derive_id_is_deterministic() {
