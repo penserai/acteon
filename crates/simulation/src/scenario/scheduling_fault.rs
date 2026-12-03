@@ -25,6 +25,43 @@ impl CompletionFault {
 }
 #[async_trait::async_trait]
 impl StateStore for CompletionFault {
+    async fn scan_keys_page_bounded(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        kind: KeyKind,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::BoundedStateScanPage, StateError> {
+        self.inner
+            .scan_keys_page_bounded(namespace, tenant, kind, prefix, after, limit)
+            .await
+    }
+
+    async fn scan_keys_by_kind_page_bounded(
+        &self,
+        kind: KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::BoundedStateScanPage, StateError> {
+        self.inner
+            .scan_keys_by_kind_page_bounded(kind, after, limit)
+            .await
+    }
+
+    async fn scan_due_page_bounded(
+        &self,
+        index: acteon_state::DueIndex,
+        now_ms: i64,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::BoundedStateScanPage, StateError> {
+        self.inner
+            .scan_due_page_bounded(index, now_ms, after, limit)
+            .await
+    }
+
     async fn compare_and_delete(
         &self,
         key: &StateKey,

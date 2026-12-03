@@ -1990,6 +1990,59 @@ macOS linker emitted its existing compact-unwind size warning for the server tes
 binary; it did not fail compilation or execution. Python SDK validation used the
 project's required Python 3.11 runtime rather than the system Python 3.9.
 
+## CI follow-up after the structural implementation
+
+The first GitHub runs for `b3c86323` exposed gaps beyond the original local
+validation: older/newer Clippy diagnostics, feature-gated simulation adapters,
+Python formatting, and newly published dependency/container advisories. The
+follow-up branch repairs the failures without relaxing lint, test, or security
+gates:
+
+- Rename ambiguous scan bindings for Rust 1.88 and simplify the transport
+  predicate for current stable Clippy.
+- Forward bounded scans through the scheduling fault adapter and pause the
+  chain-fencing scenario at the receipt-backed deletion now used in production.
+  Both scenarios retain their unsafe-mutation rejection assertions.
+- Format the Python quota contract fixture and refresh the UI/Node lockfiles.
+- Update affected Rust dependencies, including Ed25519 and Wasmtime. A published
+  RFC 8032 vector checks the signing wire format across the Ed25519 upgrade;
+  generated keys still use OS randomness and the temporary seed is zeroized.
+- Run dependency security on hosted Linux runners so the required audit can
+  execute independently of the unavailable self-hosted runner.
+- Match the distroless runtime to Debian 12 and overlay Debian's patched
+  OpenSSL package with its real package metadata. Keep the HIGH/CRITICAL gate,
+  including unfixed findings, enabled. See [container evidence](../container-evidence.md)
+  for the update/removal procedure.
+
+Local evidence: Clippy passes on Rust 1.88 and current stable; the
+workspace suite passes 4,105 tests with 53 explicit backend skips, and all-target
+compilation passes. The `swarm,redis,postgres` simulation suite passes all 89
+tests, including both previously failing scenarios; the AWS `full` suite passes
+all 90 tests. UI lint,
+build, audit, and 263 browser cases pass (one pre-existing skip); Node lint,
+types, 237 tests, build, package installation, and audit pass, including Node 20
+compatibility; Python lint, formatting, types, and 293 tests pass. Rust security,
+license/source, and secret checks pass with no new advisory exceptions. The
+patched runtime has zero HIGH/CRITICAL findings and serves health/UI endpoints
+using the prior CI server binary. The original Java job passed on rerun after
+Maven Central's temporary HTTP 429 response.
+
+The follow-up is published in [PR #499](https://github.com/penserai/acteon/pull/499).
+Its check results record the fresh Linux toolchain matrix, rebuilt container,
+and backend integration evidence. The client matrix (Python 3.11–3.14,
+Node 20/22/24, Go, Java) and restored hosted security job have passed.
+
+The first complete backend scenario run then exposed a Redis-only fencing
+harness assumption: one retention tick cannot always complete bounded index
+discovery. The scenario now drives successive bounded turns until the same
+receipt-deletion barrier is reached, preserving the ten-second timeout and all
+unsafe-mutation assertions. Keeping that future local also cancels the reaper
+when the barrier fails. The published Redis manifest reproduced three failed
+trials before the repair and three passing trials afterward. The complete
+`scripts/ci/scenarios.sh memory redis postgres` run now passes all 58 scenario
+executions/replays locally. The PostgreSQL CI health probe also names the
+configured `acteon_test` database, avoiding misleading missing-database logs.
+
 ## Goal completion
 
 - [x] M01 through M10 are complete with implementation and validation evidence.

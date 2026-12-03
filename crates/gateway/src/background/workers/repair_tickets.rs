@@ -38,7 +38,7 @@ impl BackgroundProcessor {
             if duration.is_zero() || self.shutdown.is_cancelled() {
                 break;
             }
-            let row = tokio::select! {
+            let entry = tokio::select! {
                 biased;
                 () = self.shutdown.cancelled() => break,
                 result = catalog.next(|after, limit| {
@@ -46,7 +46,7 @@ impl BackgroundProcessor {
                     async move { CHAIN_REPAIR_QUEUE.scopes_page(gateway.state.as_ref(), after.as_deref(), limit).await }
                 }) => result?,
             };
-            let Some((key, raw)) = row else {
+            let Some((key, raw)) = entry else {
                 break;
             };
             scopes += 1;
@@ -164,7 +164,7 @@ async fn process_scope(
     let mut max_lag_ms = 0i64;
     let mut error = None;
     loop {
-        let row = tokio::select! {
+        let entry = tokio::select! {
             biased;
             () = stop.cancelled() => break,
             result = tick.next(|after, limit| async move {
@@ -174,7 +174,7 @@ async fn process_scope(
                 Err(failure) => { error.get_or_insert(failure.into()); break; }
             },
         };
-        let Some((key, _)) = row else {
+        let Some((key, _)) = entry else {
             break;
         };
         match process_ticket(gateway, scope, &key).await {
@@ -236,14 +236,14 @@ async fn audit_tickets(
     let mut tick = progress.tick(budget)?;
     let mut first_error = None;
     loop {
-        let row = tokio::select! {
+        let entry = tokio::select! {
             biased;
             () = stop.cancelled() => break,
             result = tick.next(|after, limit| async move {
                 CHAIN_REPAIR_QUEUE.audit_page(gateway.state.as_ref(), after.as_deref(), limit).await
             }) => result?,
         };
-        let Some((key, raw)) = row else {
+        let Some((key, raw)) = entry else {
             break;
         };
         if let Err(error) = CHAIN_REPAIR_QUEUE

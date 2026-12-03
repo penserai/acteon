@@ -222,7 +222,7 @@ impl Gateway {
             let mut tick = progress.chain_scan.tick(budget)?;
             let mut abort = None;
             loop {
-                let row = tokio::select! {
+                let entry = tokio::select! {
                     biased;
                     () = stop.cancelled() => break,
                     result = tick.next(|after, limit| async move {
@@ -235,7 +235,7 @@ impl Gateway {
                             .await
                     }) => result?,
                 };
-                let Some((key, raw)) = row else { break };
+                let Some((key, raw)) = entry else { break };
                 let parts: Vec<&str> = key.splitn(4, ':').collect();
                 if parts.len() < 4 {
                     continue;
@@ -286,7 +286,7 @@ impl Gateway {
         let mut deleted = 0usize;
         let mut tick = progress.pin_scan.tick(budget)?;
         loop {
-            let row = tokio::select! {
+            let entry = tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
                 result = tick.next(|after, limit| async move {
@@ -299,7 +299,7 @@ impl Gateway {
                         .await
                 }) => result?,
             };
-            let Some((key, _)) = row else { break };
+            let Some((key, _)) = entry else { break };
             let parts: Vec<&str> = key.splitn(4, ':').collect();
             if parts.len() < 4 {
                 continue;

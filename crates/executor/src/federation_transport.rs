@@ -1485,14 +1485,10 @@ impl DurableFederationTransport {
     }
 
     fn valid_record(&self, record: &DeliveryRecord) -> bool {
-        if record.adapter_revision != self.adapter.revision()
-            || record.binding_digest != self.adapter.binding_digest()
-            || record.exact_replay_idempotent != self.adapter.exact_replay_idempotent()
-            || !valid_evidence_record(record)
-        {
-            return false;
-        }
-        true
+        record.adapter_revision == self.adapter.revision()
+            && record.binding_digest == self.adapter.binding_digest()
+            && record.exact_replay_idempotent == self.adapter.exact_replay_idempotent()
+            && valid_evidence_record(record)
     }
 
     fn receipt(record: &DeliveryRecord) -> FederationDeliveryReceipt {

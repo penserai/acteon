@@ -200,7 +200,7 @@ impl ExecutionAuthorityRuntime {
                 .map(|runtime| (runtime.binding_digest(), runtime))
                 .collect();
             loop {
-                let row = tokio::select! {
+                let entry = tokio::select! {
                     biased;
                     () = stop.cancelled() => break,
                     result = tick.next(|after, limit| async move {
@@ -223,7 +223,7 @@ impl ExecutionAuthorityRuntime {
                         },
                     },
                 };
-                let Some((key, raw)) = row else {
+                let Some((key, raw)) = entry else {
                     break;
                 };
                 let work = tokio::select! {

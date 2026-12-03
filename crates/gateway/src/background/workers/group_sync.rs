@@ -11,14 +11,14 @@ impl BackgroundProcessor {
         let encryptor = self.payload_encryptor.as_deref();
         let mut tick = self.group_sync_scan.tick(self.config.recovery_budget)?;
         loop {
-            let row = tokio::select! {
+            let entry = tokio::select! {
                 biased;
                 () = self.shutdown.cancelled() => break,
                 result = tick.next(|after, limit| async move {
                     state.scan_keys_by_kind_page_bounded(KeyKind::Group, after.as_deref(), limit).await
                 }) => result?,
             };
-            let Some((key, raw)) = row else { break };
+            let Some((key, raw)) = entry else { break };
             if let Some(group) = manager.decode_sync_record(&key, raw, encryptor) {
                 self.group_sync_snapshot
                     .insert(group.group_key.clone(), group);
