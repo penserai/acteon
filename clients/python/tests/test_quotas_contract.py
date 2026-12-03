@@ -5,9 +5,7 @@ from pathlib import Path
 
 from acteon_client.models import CreateQuotaRequest, QuotaPolicy, UpdateQuotaRequest
 
-FIXTURE = json.loads(
-    (Path(__file__).parent / "../../contract-fixtures/quotas.json").read_text()
-)
+FIXTURE = json.loads((Path(__file__).parent / "../../contract-fixtures/quotas.json").read_text())
 
 
 def test_false_flags_and_empty_replacements_survive_serialization():

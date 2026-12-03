@@ -84,14 +84,14 @@ impl BackgroundProcessor {
         let progress = &mut self.retention_progress;
         let mut tick = progress.policies.tick(self.config.recovery_budget)?;
         loop {
-            let row = tokio::select! {
+            let entry = tokio::select! {
                 biased;
                 () = self.shutdown.cancelled() => break,
                 result = tick.next(|after, limit| async move {
                     state.scan_keys_by_kind_page_bounded(KeyKind::Retention, after.as_deref(), limit).await
                 }) => result?,
             };
-            let Some((canonical, raw)) = row else {
+            let Some((canonical, raw)) = entry else {
                 break;
             };
             let Some(key) = canonical_key(&canonical, KeyKind::Retention) else {
@@ -174,7 +174,7 @@ impl RetentionContext<'_> {
         let mut skipped = 0;
         let mut errors = 0;
         loop {
-            let row = tokio::select! {
+            let entry = tokio::select! {
                 biased;
                 () = self.shutdown.cancelled() => break,
                 result = tick.next(|after, limit| {
@@ -182,7 +182,7 @@ impl RetentionContext<'_> {
                     async move { self.state.scan_keys_by_kind_page_bounded(kind, after.as_deref(), limit).await }
                 }) => result?,
             };
-            let Some((canonical, _)) = row else {
+            let Some((canonical, _)) = entry else {
                 break;
             };
             match self.reap_record(&canonical, kind.clone()).await {

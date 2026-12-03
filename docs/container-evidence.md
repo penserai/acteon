@@ -46,10 +46,18 @@ for statically linked or bundled dependencies.
 
 ## Runtime image and compatibility
 
-The runtime uses `gcr.io/distroless/cc-debian13:nonroot`, pinned by digest.
+The runtime uses `gcr.io/distroless/cc-debian12:nonroot`, pinned by digest,
+matching the Rust builder's Debian release. Until that base includes Debian's
+OpenSSL security update, a separate Debian stage extracts the pinned
+`libssl3=3.0.22-1~deb12u2` package into the runtime. Its control and checksum
+metadata replace the corresponding distroless package records so SBOM and
+vulnerability scans identify the installed version. No package manager or shell
+is copied into the runtime. Remove the overlay when a scanned base digest
+contains this fix; validate the replacement with the same smoke and security
+gates.
 It supplies glibc, OpenSSL, the C/C++ runtime libraries, and CA certificates;
-the server is still compiled with Rust 1.88 on Debian 12. Linux CI exercises
-the resulting binary in the newer runtime to catch missing shared libraries.
+the server is compiled with Rust 1.88 on Debian 12. Linux CI exercises
+the resulting binary in the patched runtime to catch missing shared libraries.
 The server, UI location, port, and CLI arguments are unchanged. The entrypoint
 is an absolute executable path because the runtime has no shell.
 

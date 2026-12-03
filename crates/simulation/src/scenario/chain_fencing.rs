@@ -341,7 +341,7 @@ async fn run_with(report: &mut ScenarioReport, mutation: Mutation) -> Result<(),
         .fault
         .pause_next(
             KeyKind::Chain,
-            WriteOperation::CompareAndDelete,
+            WriteOperation::DeleteWithReceipt,
             FaultTiming::Before,
         )
         .map_err(error)?;
