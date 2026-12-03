@@ -345,14 +345,30 @@ async fn run_with(report: &mut ScenarioReport, mutation: Mutation) -> Result<(),
             FaultTiming::Before,
         )
         .map_err(error)?;
-    let reaper = tokio::spawn(async move { worker.tick(BackgroundJob::Retention).await });
-    f.reached(4).await?;
+    // Bounded discovery may spend an entire turn migrating an index or reading
+    // an empty page. Drive the same worker across turns until the deletion
+    // boundary is reached, retaining its cursors and the existing timeout.
+    // Keep the future local so a failed barrier cannot leave a detached reaper.
+    let mut reaper = Box::pin(async {
+        while f.fault.consumed() < 4 {
+            worker.tick(BackgroundJob::Retention).await.map_err(error)?;
+            tokio::task::yield_now().await;
+        }
+        Ok::<(), SimulationError>(())
+    });
+    tokio::select! {
+        result = &mut reaper => {
+            result?;
+            return Err(error("retention reaper exited before the deletion boundary"));
+        }
+        result = f.reached(4) => result?,
+    }
     f.gateway
         .reset_execution("fencing", "alice", &id, "nap", None)
         .await
         .map_err(error)?;
     resume.send(()).map_err(|()| error("reaper pause lost"))?;
-    reaper.await.map_err(error)?.map_err(error)?;
+    reaper.await?;
     if mutation == Mutation::StaleDelete {
         f.state.delete(&Fixture::key(&id)).await.map_err(error)?;
     }

@@ -2032,6 +2032,17 @@ Its check results record the fresh Linux toolchain matrix, rebuilt container,
 and backend integration evidence. The client matrix (Python 3.11–3.14,
 Node 20/22/24, Go, Java) and restored hosted security job have passed.
 
+The first complete backend scenario run then exposed a Redis-only fencing
+harness assumption: one retention tick cannot always complete bounded index
+discovery. The scenario now drives successive bounded turns until the same
+receipt-deletion barrier is reached, preserving the ten-second timeout and all
+unsafe-mutation assertions. Keeping that future local also cancels the reaper
+when the barrier fails. The published Redis manifest reproduced three failed
+trials before the repair and three passing trials afterward. The complete
+`scripts/ci/scenarios.sh memory redis postgres` run now passes all 58 scenario
+executions/replays locally. The PostgreSQL CI health probe also names the
+configured `acteon_test` database, avoiding misleading missing-database logs.
+
 ## Goal completion
 
 - [x] M01 through M10 are complete with implementation and validation evidence.
