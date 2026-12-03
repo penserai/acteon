@@ -2014,9 +2014,11 @@ gates:
   including unfixed findings, enabled. See [container evidence](../container-evidence.md)
   for the update/removal procedure.
 
-Local evidence so far: Clippy passes on Rust 1.88 and current stable; the
+Local evidence: Clippy passes on Rust 1.88 and current stable; the
 workspace suite passes 4,105 tests with 53 explicit backend skips, and all-target
-compilation passes. UI lint,
+compilation passes. The `swarm,redis,postgres` simulation suite passes all 89
+tests, including both previously failing scenarios; the AWS `full` suite passes
+all 90 tests. UI lint,
 build, audit, and 263 browser cases pass (one pre-existing skip); Node lint,
 types, 237 tests, build, package installation, and audit pass, including Node 20
 compatibility; Python lint, formatting, types, and 293 tests pass. Rust security,
@@ -2025,9 +2027,10 @@ patched runtime has zero HIGH/CRITICAL findings and serves health/UI endpoints
 using the prior CI server binary. The original Java job passed on rerun after
 Maven Central's temporary HTTP 429 response.
 
-Remaining delivery validation: the affected Rust feature suites and fresh
-GitHub checks against the follow-up PR, including
-the rebuilt container and backend integration jobs.
+The follow-up is published in [PR #499](https://github.com/penserai/acteon/pull/499).
+Its check results record the fresh Linux toolchain matrix, rebuilt container,
+and backend integration evidence. The client matrix (Python 3.11–3.14,
+Node 20/22/24, Go, Java) and restored hosted security job have passed.
 
 ## Goal completion
 
