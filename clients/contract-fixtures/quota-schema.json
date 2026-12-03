@@ -254,11 +254,11 @@
         "usage": {
           "oneOf": [
             {
-              "type": "null"
-            },
-            {
               "$ref": "#/components/schemas/QuotaUsageResponse",
               "description": "Current usage (populated on single-get requests)."
+            },
+            {
+              "type": "null"
             }
           ]
         },
@@ -416,11 +416,11 @@
         "overage_behavior": {
           "oneOf": [
             {
-              "type": "null"
-            },
-            {
               "$ref": "#/components/schemas/OverageBehavior",
               "description": "Updated overage behavior."
+            },
+            {
+              "type": "null"
             }
           ]
         },
