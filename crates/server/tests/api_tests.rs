@@ -310,17 +310,36 @@ async fn literal_event_scope_contract(store: Arc<dyn StateStore>) {
             let server = tokio::spawn(async move {
                 axum::serve(listener, build_app(state)).await.unwrap();
             });
-            let response = reqwest::Client::new()
-                .get(format!("http://{address}/v1/events"))
-                .bearer_auth("test-raw-key")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let body: serde_json::Value = response.json().await.unwrap();
+            let client = reqwest::Client::new();
+            let mut events = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut last_body = serde_json::Value::Null;
+            for _ in 0..16 {
+                let mut req = client
+                    .get(format!("http://{address}/v1/events"))
+                    .bearer_auth("test-raw-key");
+                if let Some(ref c) = cursor {
+                    req = req.query(&[("cursor", c.as_str())]);
+                }
+                let response = req.send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body: serde_json::Value = response.json().await.unwrap();
+                if let Some(arr) = body["events"].as_array() {
+                    events.extend(arr.iter().cloned());
+                }
+                cursor = body["next_cursor"].as_str().map(ToOwned::to_owned);
+                last_body = body;
+                if cursor.is_none() {
+                    break;
+                }
+            }
             server.abort();
-            assert_eq!(body["count"], 1, "scope {namespace}/{tenant}: {body}");
-            assert_eq!(body["events"][0]["fingerprint"], "own");
+            assert_eq!(
+                events.len(),
+                1,
+                "scope {namespace}/{tenant}: events={events:?} last_body={last_body}"
+            );
+            assert_eq!(events[0]["fingerprint"], "own");
             for key in [&own, &foreign, &foreign_kind] {
                 store.delete(key).await.unwrap();
             }
