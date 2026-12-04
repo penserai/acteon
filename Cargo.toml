@@ -271,7 +271,7 @@ utoipa-axum = "0.2"
 notify = "8"
 
 # Configuration
-toml = "0.8"
+toml = "1.1"
 clap = { version = "4", features = ["derive"] }
 
 # Auth
