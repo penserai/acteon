@@ -335,9 +335,8 @@ pub struct Gateway {
     pub(crate) stream_tx: tokio::sync::broadcast::Sender<StreamEvent>,
     /// Optional payload encryptor for encrypting action payloads at rest.
     pub(crate) payload_encryptor: Option<Arc<acteon_crypto::PayloadEncryptor>>,
-    /// Data retention policies indexed by `"namespace:tenant"`.
-    pub(crate) retention_policies:
-        parking_lot::RwLock<HashMap<String, acteon_core::RetentionPolicy>>,
+    /// Explicit embedded policy ownership; persisted policies are read live.
+    pub(crate) retention: crate::retention_authority::LocalRetention,
     /// Revisioned configuration; templates and profiles share one snapshot.
     pub(crate) configuration: crate::sync_state::ConfigurationCaches,
     /// Per-provider execution metrics (latency, success/failure counters).
@@ -536,7 +535,8 @@ impl Gateway {
                 action,
                 &RuleVerdict::Allow(None),
                 self.clock.now(),
-                self.effective_audit_ttl(&action.namespace, &action.tenant),
+                self.effective_audit_ttl(&action.namespace, &action.tenant)
+                    .await,
                 self.audit_store_payload,
                 caller,
             );
@@ -825,7 +825,8 @@ impl Gateway {
                         &outcome,
                         dispatched_at,
                         self.clock.monotonic().saturating_sub(start),
-                        self.effective_audit_ttl(&action.namespace, &action.tenant),
+                        self.effective_audit_ttl(&action.namespace, &action.tenant)
+                            .await,
                         self.audit_store_payload,
                         caller,
                     );
@@ -963,7 +964,8 @@ impl Gateway {
                     &outcome,
                     dispatched_at,
                     self.clock.monotonic().saturating_sub(start),
-                    self.effective_audit_ttl(&action.namespace, &action.tenant),
+                    self.effective_audit_ttl(&action.namespace, &action.tenant)
+                        .await,
                     self.audit_store_payload,
                     caller,
                 );
@@ -1024,7 +1026,8 @@ impl Gateway {
                     &outcome,
                     dispatched_at,
                     self.clock.monotonic().saturating_sub(start),
-                    self.effective_audit_ttl(&action.namespace, &action.tenant),
+                    self.effective_audit_ttl(&action.namespace, &action.tenant)
+                        .await,
                     self.audit_store_payload,
                     caller,
                 );
@@ -1072,7 +1075,8 @@ impl Gateway {
                 &action,
                 &verdict,
                 dispatched_at,
-                self.effective_audit_ttl(&action.namespace, &action.tenant),
+                self.effective_audit_ttl(&action.namespace, &action.tenant)
+                    .await,
                 self.audit_store_payload,
                 caller,
             );
@@ -1201,7 +1205,8 @@ impl Gateway {
                 &outcome,
                 dispatched_at,
                 self.clock.monotonic().saturating_sub(start),
-                self.effective_audit_ttl(&action.namespace, &action.tenant),
+                self.effective_audit_ttl(&action.namespace, &action.tenant)
+                    .await,
                 self.audit_store_payload,
                 caller,
             );
@@ -1595,50 +1600,6 @@ impl Gateway {
         id: &str,
     ) -> Option<acteon_core::QuotaPolicy> {
         self.configuration.quotas.remove(namespace, tenant, id)
-    }
-
-    /// Return a snapshot of the current in-memory retention policies.
-    pub fn retention_policies(&self) -> HashMap<String, acteon_core::RetentionPolicy> {
-        self.retention_policies.read().clone()
-    }
-
-    /// Add or replace a retention policy. Keyed by `"namespace:tenant"`.
-    pub fn set_retention_policy(&self, policy: acteon_core::RetentionPolicy) {
-        let key = format!("{}:{}", policy.namespace, policy.tenant);
-        self.retention_policies.write().insert(key, policy);
-    }
-
-    /// Remove a retention policy by its lookup key (`"namespace:tenant"`).
-    pub fn remove_retention_policy(
-        &self,
-        namespace: &str,
-        tenant: &str,
-    ) -> Option<acteon_core::RetentionPolicy> {
-        let key = format!("{namespace}:{tenant}");
-        self.retention_policies.write().remove(&key)
-    }
-
-    // -- Template management methods moved to template_management.rs ----------
-
-    /// Compute the effective audit TTL for a given namespace and tenant.
-    ///
-    /// Resolution order (most specific wins):
-    /// 1. Per-tenant retention policy with `compliance_hold` → `None` (never expires)
-    /// 2. Per-tenant retention policy with `audit_ttl_seconds` → that value
-    /// 3. Gateway-wide `audit_ttl_seconds` → the global default
-    fn effective_audit_ttl(&self, namespace: &str, tenant: &str) -> Option<u64> {
-        let key = format!("{namespace}:{tenant}");
-        if let Some(policy) = self.retention_policies.read().get(&key)
-            && policy.enabled
-        {
-            if policy.compliance_hold {
-                return None; // Never expires
-            }
-            if let Some(ttl) = policy.audit_ttl_seconds {
-                return Some(ttl);
-            }
-        }
-        self.audit_ttl_seconds
     }
 
     /// Rule Playground where users test actions against the current rule set.
@@ -7418,6 +7379,7 @@ impl Gateway {
             #[allow(clippy::cast_possible_wrap)]
             let expires_at = self
                 .effective_audit_ttl(&chain_state.namespace, &chain_state.tenant)
+                .await
                 .map(|secs| dispatched_at + chrono::Duration::seconds(secs as i64));
 
             let action_payload = if self.audit_store_payload {
@@ -7582,6 +7544,7 @@ impl Gateway {
             #[allow(clippy::cast_possible_wrap)]
             let expires_at = self
                 .effective_audit_ttl(&chain_state.namespace, &chain_state.tenant)
+                .await
                 .map(|secs| chain_state.started_at + chrono::Duration::seconds(secs as i64));
 
             let action_payload = if self.audit_store_payload {
@@ -8076,7 +8039,8 @@ impl Gateway {
                 action,
                 &verdict,
                 dispatched_at,
-                self.effective_audit_ttl(&action.namespace, &action.tenant),
+                self.effective_audit_ttl(&action.namespace, &action.tenant)
+                    .await,
                 self.audit_store_payload,
                 None,
             );
@@ -8157,7 +8121,8 @@ impl Gateway {
                 &outcome,
                 dispatched_at,
                 self.clock.monotonic().saturating_sub(exec_start),
-                self.effective_audit_ttl(&action.namespace, &action.tenant),
+                self.effective_audit_ttl(&action.namespace, &action.tenant)
+                    .await,
                 self.audit_store_payload,
                 None,
             );

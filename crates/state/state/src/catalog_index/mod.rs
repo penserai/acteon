@@ -3,8 +3,7 @@
 //! Canonical records remain authoritative. Writers commit their discovery hints
 //! in the same conditional batch. Legacy discovery advances one bounded page at
 //! a time, with a durable checkpoint; no partial index is reported as complete.
-//! Upgrade every writer before enabling consumers of this index. Retention
-//! policies are deliberately unsupported until their writers use atomic batches.
+//! Upgrade every writer before enabling consumers of this index.
 use crate::{KeyKind, StateKey};
 use acteon_core::TenantContext;
 use serde::Deserialize;
@@ -19,6 +18,7 @@ fn system_tenant(kind: &KeyKind) -> Option<&'static str> {
     match kind {
         KeyKind::Quota => Some("_quotas"),
         KeyKind::Template | KeyKind::TemplateProfile => Some("_templates"),
+        KeyKind::Retention => Some("_retention"),
         KeyKind::Silence => Some("_silences"),
         KeyKind::TimeInterval => Some("_time_intervals"),
         _ => None,

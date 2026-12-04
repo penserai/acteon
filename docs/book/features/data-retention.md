@@ -54,6 +54,9 @@ let gateway = GatewayBuilder::new()
         audit_ttl_seconds: Some(2_592_000),  // 30 days
         state_ttl_seconds: Some(604_800),     // 7 days
         event_ttl_seconds: Some(259_200),     // 3 days
+        timeline_ttl_seconds: None,
+        cdc_ledger_ttl_seconds: None,
+        cdc_archive_ttl_seconds: None,
         compliance_hold: false,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -66,6 +69,49 @@ let gateway = GatewayBuilder::new()
 ### Via the REST API
 
 Create, read, update, and delete retention policies through the `/v1/retention` endpoints. See the [API Reference](#api-reference) below.
+
+Persisted policies, their namespace/tenant pointer, and scoped discovery entry
+commit atomically. Concurrent creates for the same scope return one success and
+one `409 Conflict`; a failed commit cannot leave an unindexed new policy. Updates
+and deletes check the exact record read during authorization. A conflicting
+mutation reloads and reauthorizes before retrying, up to eight attempts, then
+returns `409` if contention continues.
+
+Legacy records remain readable. Updating an orphan repairs a missing scope
+pointer. If the pointer belongs to another policy, the update returns `409` so
+operators can inspect and reconcile the duplicate. Deleting that orphan preserves
+the surviving policy's pointer. New namespaces and tenants must
+be nonempty and cannot contain `:` or control characters; existing legacy scopes
+remain editable through their observed records. All replicas must use the atomic
+writers before relying on these guarantees.
+
+A storage error after commit can mean the response was lost even though the
+mutation succeeded. Read the policy or list the scope before retrying creation.
+
+Audit expiry uses bounded, revision-fenced reads of persisted scope authority.
+The revision survives deletion/recreation, and legacy canonical orphans are
+included through scoped discovery. Requests do not install persisted records in
+a local cache, so a delayed response or lost write acknowledgement cannot restore
+an old policy, and another replica's completed changes are visible on its next
+authority read. These decisions apply to newly written audit records; changing a
+policy does not rewrite expiry timestamps already persisted on older records.
+
+A scope lookup makes at most two attempts, each with at most two pages of 32
+candidates plus native lookahead, under a two-second overall deadline. Redis index migration
+retains its documented SCAN work-hint semantics. Migration progress is durable
+across requests, including internal lookups without a client cursor. Incomplete
+migration, duplicate policies, malformed discovered records, timeouts, or storage failures
+leave the new audit record **without expiry**, rather than choosing a shorter
+fallback. Subsequent reads retry as migration progresses or the store recovers.
+
+`GatewayBuilder::retention_policy` and `Gateway::set_retention_policy` define
+explicit embedded overrides. They take precedence over durable policies and
+survive remote mutations. `Gateway::retention_policies()` lists those definitions,
+not a cached copy of REST-managed policies. Removing an embedded override reveals
+the durable policy again. Local configuration changes also fence an in-flight
+durable lookup. Upgrade every replica to revisioned writers before relying on
+cross-replica fencing.
+
 
 ### Via TOML Configuration
 
@@ -216,13 +262,14 @@ Update an existing retention policy. Only provided fields are changed.
 }
 ```
 
-Updatable fields: `enabled`, `audit_ttl_seconds`, `state_ttl_seconds`, `event_ttl_seconds`, `compliance_hold`, `description`, `labels`.
+Updatable fields: `enabled`, `audit_ttl_seconds`, `state_ttl_seconds`, `event_ttl_seconds`, `timeline_ttl_seconds`, `cdc_ledger_ttl_seconds`, `cdc_archive_ttl_seconds`, `compliance_hold`, `description`, `labels`.
 
 **Response (200):** Updated `RetentionPolicy` object.
 
 ### `DELETE /v1/retention/{id}` -- Delete
 
-Permanently delete a retention policy. The tenant reverts to the gateway default TTL.
+Permanently delete a retention policy. Deleting the indexed policy removes its
+scope pointer; deleting a legacy duplicate preserves the surviving pointer.
 
 **Response (204):** No content.
 

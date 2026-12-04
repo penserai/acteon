@@ -452,7 +452,8 @@ impl GatewayBuilder {
         self
     }
 
-    /// Register a data retention policy for a tenant.
+    /// Register an explicit embedded retention override for a tenant.
+    /// Persisted policies remain authoritative when no local override exists.
     ///
     /// The policy is keyed by `"namespace:tenant"`. Multiple policies for the
     /// same tenant replace the previous one.
@@ -914,7 +915,7 @@ impl GatewayBuilder {
             default_timezone,
             circuit_breakers,
             stream_tx,
-            retention_policies: parking_lot::RwLock::new(self.retention_policies),
+            retention: crate::retention_authority::LocalRetention::new(self.retention_policies),
             payload_encryptor: self.payload_encryptor,
             provider_metrics: Arc::new(crate::metrics::ProviderMetrics::default()),
             wasm_runtime: self.wasm_runtime,

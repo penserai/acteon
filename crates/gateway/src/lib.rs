@@ -16,6 +16,7 @@ pub mod metrics;
 mod planned_chain;
 mod quota_enforcement;
 pub mod recurring_overlap;
+mod retention_authority;
 mod rule_configuration;
 mod scheduled;
 mod silence_enforcement;

@@ -14,7 +14,7 @@ the integrated validation gates below are satisfied.
 | H02 | Invalid or interrupted static quota reload preserves a coherent configuration | Complete | Invalid-entry regression; complete validation before writes; recoverable revision publication and interrupted-reload tests |
 | H03 | Quota canonical records and discovery converge after interrupted mutation | Complete | Fault injection at create/delete/index boundaries; no enabled but undiscoverable policy; bounded durable repair |
 | H04 | Concurrent template/profile mutations preserve uniqueness and references | Complete | Concurrent create, update/delete, and cross-replica reference tests with version-fenced mutation ownership |
-| H05 | Configuration snapshots cannot replace newer accepted changes | Complete | Barrier-controlled scan/mutation races; templates and profiles installed as one revision |
+| H05 | Configuration snapshots cannot replace newer accepted changes | Complete | Earlier revisioned snapshot proofs plus retention scope-revision fencing, current cross-replica audit reads, and emitted-audit regressions |
 | H06 | HTTP and HTTPS share bounded graceful shutdown | Complete | Active request, SSE, TLS handshake and worker shutdown tests under one overall deadline |
 | H07 | DLQ supports recoverable inspection, claim/ack, replay and discard | Complete | Scoped API/SDK/UI contracts; no payload loss on response loss/decryption/storage failure; stable entry identity and retention |
 | H08 | Webhook logs and transport errors never expose URL secrets | Complete | Captured-log and failure-response tests with path/query secrets across execute, multipart, and health |
@@ -389,16 +389,16 @@ shared state conformance suite, then repair every backend's literal matching.
   an empty migration page carries a continuation instead of implying completion.
   Native Redis migration retains its documented work-hint semantics.
 - Every writer must be upgraded before enabling the new query in a mixed-version
-  deployment. Retention is explicitly unsupported until its raw mutations are
-  converted to atomic ownership. No HTTP list switches to this index in this
-  foundation change.
+  deployment. The initial foundation excluded retention; the following batch
+  adds its atomic mutation owner. HTTP lists still require the cursor/API work
+  described below.
 - Validation passes: all 4,222 workspace tests (56 environment-gated tests
   ignored), formatting, workspace Clippy, all-target compilation, UI lint/build,
   strict documentation, and all three real Redis/PostgreSQL/DynamoDB store
   conformance suites. Six new fault/cursor tests and publication capacity tests
   cover the discovery foundation. Shared backend assertions inspect writer
   hints directly so migration cannot hide a missing atomic writer.
-- Remaining H11 work includes retention mutation ownership, scoped HTTP cursors
+- Remaining H11 work includes scoped HTTP cursors
   bound to filters and authorization, SDK/UI continuation support, and the full
   foreground scan inventory (events, recurring actions, chains, approvals,
   groups, worker task queues, bus and A2A collections). S02 also remains pending.
@@ -409,7 +409,7 @@ shared state conformance suite, then repair every backend's literal matching.
 | Owner | Remaining query work |
 | --- | --- |
 | `server/api/quotas.rs`, `server/api/templates.rs` | Switch administrative lists from global scans to the scoped catalog; bind cursors to filters and caller scope. Preserve discovery of oversized legacy quota buckets. |
-| `server/api/retention.rs` | Replace separate canonical/index writes with atomic, observed-value mutations before enabling scoped discovery and paging. |
+| `server/api/retention.rs` | Atomic observed-value mutations and scoped discovery are implemented; connect filter-bound HTTP paging and SDK/UI continuations. |
 | `server/api/events.rs`, `server/api/recurring.rs` | Replace scoped full scans with candidate pages; replace recurring admission's full count with a concurrency-safe bounded mechanism. |
 | `gateway/gateway.rs`, `gateway/group_manager.rs`, `gateway/task_engine.rs` | Bound chain, approval, group and task list candidates while preserving their filters and documented ordering. |
 | `gateway/task_queue.rs` | Bound both administrative task lists and worker polling; continuation must preserve fairness and eventual expired-lease recovery. A result limit alone does not bound the poll scan. |
@@ -423,3 +423,71 @@ budgets, and executable Rust/Python/Node/Go/Java/UI consumers where exposed.
 A traversal is not a snapshot: newly inserted records before an already consumed
 cursor require a fresh traversal. Global maintenance scans are tracked separately
 and must not be counted as resolved foreground queries.
+
+
+### Retention mutation ownership (H11 in progress)
+
+- Retention create/update/delete now use an observed-value state service.
+  Canonical records, scope pointers and scoped discovery hints commit together;
+  competing creates cannot leave a second unindexed record.
+- HTTP patches reload and reauthorize after conflicts, preserving independent
+  concurrent fields and rejecting a recreated foreign-tenant identity. Deleting
+  a legacy orphan preserves another policy's pointer and local cache entry.
+  A missing legacy pointer can be repaired by updating its canonical record;
+  a conflicting pointer requires explicit duplicate reconciliation.
+- Storage/API validation passes: five mutation/fault tests, four HTTP regressions,
+  all 4,231 workspace tests (56 environment-gated tests ignored), workspace
+  Clippy, all-target compilation, UI lint/build, strict docs, and the real
+  Redis/PostgreSQL/DynamoDB conformance suites. The separate cache probe below
+  fails and is explicitly outside this completed storage proof.
+- Scoped catalog discovery now supports retention. The HTTP list is still on
+  its legacy path until filter-bound cursors and SDK/UI continuation support
+  land. The foreground inventory above and S02 remain required.
+
+
+### Newly reproduced retention cache gap (H05 reopened)
+
+The durable retention mutation owner does not yet make the gateway audit-TTL
+cache coherent. A controlled store pause after an older PUT commits allows a
+newer PUT to enable `compliance_hold`; when the older response resumes, its
+unconditional cache setter restores the older policy. The durable record still
+has the hold enabled. The probe failed its assertion that the cached hold must
+remain enabled. This also exposes the need to distinguish embedded retention
+configuration from distributed observations; the current local map has no
+cross-replica freshness check.
+
+Required follow-up: fence retention cache publication, invalidate observations
+on uncertain commits, check durable authority for audit-TTL decisions across
+replicas, and preserve explicit embedded configuration ownership. Add controlled
+late-result, deletion/recreation, failed-read and cross-replica tests. Do not close
+H05 on the earlier quota/template/schedule proofs alone. H05, H11 and S02 remain
+unfinished; the other twelve plan items retain their recorded evidence.
+
+
+### Retention authority reads (H05 closed again)
+
+- The reproduced late-response race is fixed by removing persisted-policy copies
+  from the gateway's embedded configuration map. REST writes and startup no
+  longer install durable observations as local overrides. Every gateway audit
+  expiry decision, including chain/intent paths, awaits a bounded scope read.
+- Retention mutations advance a per-scope revision in their atomic batch. That
+  revision survives deletion/recreation and fences canonical discovery reads.
+  Legacy orphans are included; duplicate/incomplete discovery, invalid discovered
+  records, failures and timeouts produce no expiry for new audit records.
+- Explicit embedded definitions remain separate and take precedence. Their local
+  generation fences in-flight reads and obsolete errors. Removing an override
+  reveals durable authority; remote writes cannot overwrite embedded ownership.
+- Each state lookup has a two-second deadline and at most two attempts of two
+  32-candidate pages (plus native lookahead; Redis migration remains a work hint).
+  Internal migration cursors persist across requests and are removed when native
+  discovery completes, preventing endless cold-start restarts.
+- Six controlled gateway tests cover cross-replica updates, deletion/recreation,
+  lost acknowledgements, local changes, failures/deadlines and legacy duplicates.
+  HTTP tests reproduce the original delayed response and verify actual emitted
+  audit expiry, plus remote mutations and lost responses. All four state backends
+  pass cold internal lookup conformance without pre-warmed indexes or external
+  cursors.
+- Required validation passes: 4,239 workspace tests (56 environment-gated tests
+  ignored), formatting, workspace Clippy, all-target compilation, UI lint/build,
+  strict documentation and inventory checks. H05 is complete again. H11 and S02
+  remain unfinished; thirteen of the fifteen plan items have acceptance evidence.

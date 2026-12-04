@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use acteon_core::RetentionPolicy;
-use acteon_state::{KeyKind, StateKey};
+use acteon_state::{KeyKind, retention};
 
 use super::AppState;
 use super::schemas::ErrorResponse;
@@ -199,48 +199,23 @@ fn policy_to_response(policy: &RetentionPolicy) -> RetentionResponse {
     }
 }
 
-/// Well-known namespace used for retention policy storage keys.
-const RETENTION_STORE_NS: &str = "_system";
-/// Well-known tenant used for retention policy storage keys.
-const RETENTION_STORE_TENANT: &str = "_retention";
-
-/// Build a [`StateKey`] for a retention policy by its ID.
-fn retention_state_key(id: &str) -> StateKey {
-    StateKey::new(
-        RETENTION_STORE_NS,
-        RETENTION_STORE_TENANT,
-        KeyKind::Retention,
-        id,
-    )
-}
-
-/// Build a [`StateKey`] for the `namespace:tenant` → policy-ID index.
-fn retention_index_key(namespace: &str, tenant: &str) -> StateKey {
-    let suffix = format!("idx:{namespace}:{tenant}");
-    StateKey::new(
-        RETENTION_STORE_NS,
-        RETENTION_STORE_TENANT,
-        KeyKind::Retention,
-        &suffix,
-    )
-}
-
-/// Load a [`RetentionPolicy`] from the state store by ID.
 async fn load_retention(
     state_store: &dyn acteon_state::StateStore,
     id: &str,
 ) -> Result<Option<RetentionPolicy>, String> {
-    let key = retention_state_key(id);
-    let value = state_store.get(&key).await.map_err(|e| e.to_string())?;
+    retention::load(state_store, id)
+        .await
+        .map(|observed| observed.map(|record| record.value().clone()))
+        .map_err(|error| error.to_string())
+}
 
-    match value {
-        Some(data) => {
-            let policy =
-                serde_json::from_str::<RetentionPolicy>(&data).map_err(|e| e.to_string())?;
-            Ok(Some(policy))
-        }
-        None => Ok(None),
-    }
+fn mutation_error(error: &retention::RetentionError) -> axum::response::Response {
+    let status = match error {
+        retention::RetentionError::Conflict(_) => StatusCode::CONFLICT,
+        retention::RetentionError::Invalid(_) => StatusCode::BAD_REQUEST,
+        retention::RetentionError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    error_response(status, &error.to_string())
 }
 
 /// Build a JSON error response with the given status code.
@@ -276,6 +251,7 @@ fn tenant_forbidden(namespace: &str, tenant: &str) -> axum::response::Response {
     request_body(content = CreateRetentionRequest, description = "Retention policy definition"),
     responses(
         (status = 201, description = "Retention policy created", body = RetentionResponse),
+        (status = 400, description = "Invalid retention scope or duration", body = ErrorResponse),
         (status = 409, description = "A retention policy already exists for this namespace:tenant", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
@@ -288,40 +264,8 @@ pub async fn create_retention(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    if [
-        req.timeline_ttl_seconds,
-        req.cdc_ledger_ttl_seconds,
-        req.cdc_archive_ttl_seconds,
-    ]
-    .into_iter()
-    .flatten()
-    .any(|ttl| ttl == 0 || ttl > 315_576_000)
-    {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "timeline retention must be between one second and ten years",
-        );
-    }
     let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
-
-    // Check for duplicate: only one retention policy per namespace:tenant.
-    let idx_key = retention_index_key(&req.namespace, &req.tenant);
-    match state_store.get(&idx_key).await {
-        Ok(Some(_)) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                &format!(
-                    "a retention policy already exists for namespace={} tenant={}",
-                    req.namespace, req.tenant
-                ),
-            );
-        }
-        Err(e) => {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
-        Ok(None) => {} // No existing policy — proceed.
-    }
 
     let now = Utc::now();
     let id = uuid::Uuid::new_v4().to_string();
@@ -344,29 +288,9 @@ pub async fn create_retention(
         labels: req.labels,
     };
 
-    // Persist policy to state store.
-    let key = retention_state_key(&id);
-    let data = match serde_json::to_string(&policy) {
-        Ok(d) => d,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("serialization error: {e}"),
-            );
-        }
-    };
-    if let Err(e) = state_store.set(&key, &data, None).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    if let Err(error) = retention::create(state_store.as_ref(), &policy).await {
+        return mutation_error(&error);
     }
-
-    // Write the namespace:tenant → policy-ID index key.
-    if let Err(e) = state_store.set(&idx_key, &id, None).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-
-    // Register in gateway (uses interior mutability via RwLock).
-    let gw = state.gateway.as_ref();
-    gw.set_retention_policy(policy.clone());
 
     let resp = policy_to_response(&policy);
     (StatusCode::CREATED, Json(serde_json::json!(resp))).into_response()
@@ -501,7 +425,9 @@ pub async fn get_retention(
     request_body(content = UpdateRetentionRequest, description = "Fields to update"),
     responses(
         (status = 200, description = "Updated retention policy", body = RetentionResponse),
+        (status = 400, description = "Invalid retention duration", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
+        (status = 409, description = "Concurrent mutation or conflicting legacy scope", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
@@ -511,93 +437,77 @@ pub async fn update_retention(
     Path(id): Path<String>,
     Json(req): Json<UpdateRetentionRequest>,
 ) -> impl IntoResponse {
-    if [
-        req.timeline_ttl_seconds,
-        req.cdc_ledger_ttl_seconds,
-        req.cdc_archive_ttl_seconds,
-    ]
-    .into_iter()
-    .flatten()
-    .any(|ttl| ttl == 0 || ttl > 315_576_000)
-    {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "timeline retention must be between one second and ten years",
-        );
-    }
     let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
-    let mut policy = match load_retention(state_store.as_ref(), &id).await {
-        Ok(Some(p)) => p,
-        Ok(None) => {
-            return error_response(
-                StatusCode::NOT_FOUND,
-                &format!("retention policy not found: {id}"),
-            );
+    for _ in 0..8 {
+        let observed = match retention::load(state_store.as_ref(), &id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    &format!("retention policy not found: {id}"),
+                );
+            }
+            Err(error) => return mutation_error(&error),
+        };
+        let mut policy = observed.value().clone();
+        if !identity.can_manage_scope(&policy.tenant, &policy.namespace) {
+            return tenant_forbidden(&policy.namespace, &policy.tenant);
         }
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    };
-
-    if !identity.can_manage_scope(&policy.tenant, &policy.namespace) {
-        return tenant_forbidden(&policy.namespace, &policy.tenant);
-    }
-
-    // Apply updates.
-    if let Some(enabled) = req.enabled {
-        policy.enabled = enabled;
-    }
-    if req.audit_ttl_seconds.is_some() {
-        policy.audit_ttl_seconds = req.audit_ttl_seconds;
-    }
-    if req.state_ttl_seconds.is_some() {
-        policy.state_ttl_seconds = req.state_ttl_seconds;
-    }
-    if req.timeline_ttl_seconds.is_some() {
-        policy.timeline_ttl_seconds = req.timeline_ttl_seconds;
-    }
-    if req.cdc_ledger_ttl_seconds.is_some() {
-        policy.cdc_ledger_ttl_seconds = req.cdc_ledger_ttl_seconds;
-    }
-    if req.cdc_archive_ttl_seconds.is_some() {
-        policy.cdc_archive_ttl_seconds = req.cdc_archive_ttl_seconds;
-    }
-    if req.event_ttl_seconds.is_some() {
-        policy.event_ttl_seconds = req.event_ttl_seconds;
-    }
-    if let Some(hold) = req.compliance_hold {
-        policy.compliance_hold = hold;
-    }
-    if let Some(desc) = req.description {
-        policy.description = Some(desc);
-    }
-    if let Some(labels) = req.labels {
-        policy.labels = labels;
-    }
-
-    policy.updated_at = Utc::now();
-
-    // Persist.
-    let key = retention_state_key(&id);
-    let data = match serde_json::to_string(&policy) {
-        Ok(d) => d,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("serialization error: {e}"),
-            );
+        req.apply(&mut policy);
+        match retention::replace_observed(state_store.as_ref(), &observed, &policy).await {
+            Ok(true) => {
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!(policy_to_response(&policy))),
+                )
+                    .into_response();
+            }
+            Ok(false) => {}
+            Err(error) => return mutation_error(&error),
         }
-    };
-    if let Err(e) = state_store.set(&key, &data, None).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
+    error_response(
+        StatusCode::CONFLICT,
+        "retention policy changed repeatedly; retry the request",
+    )
+}
 
-    // Update gateway.
-    let gw = state.gateway.as_ref();
-    gw.set_retention_policy(policy.clone());
-
-    let resp = policy_to_response(&policy);
-    (StatusCode::OK, Json(serde_json::json!(resp))).into_response()
+impl UpdateRetentionRequest {
+    fn apply(&self, policy: &mut RetentionPolicy) {
+        if let Some(enabled) = self.enabled {
+            policy.enabled = enabled;
+        }
+        if self.audit_ttl_seconds.is_some() {
+            policy.audit_ttl_seconds = self.audit_ttl_seconds;
+        }
+        if self.state_ttl_seconds.is_some() {
+            policy.state_ttl_seconds = self.state_ttl_seconds;
+        }
+        if self.timeline_ttl_seconds.is_some() {
+            policy.timeline_ttl_seconds = self.timeline_ttl_seconds;
+        }
+        if self.cdc_ledger_ttl_seconds.is_some() {
+            policy.cdc_ledger_ttl_seconds = self.cdc_ledger_ttl_seconds;
+        }
+        if self.cdc_archive_ttl_seconds.is_some() {
+            policy.cdc_archive_ttl_seconds = self.cdc_archive_ttl_seconds;
+        }
+        if self.event_ttl_seconds.is_some() {
+            policy.event_ttl_seconds = self.event_ttl_seconds;
+        }
+        if let Some(hold) = self.compliance_hold {
+            policy.compliance_hold = hold;
+        }
+        if let Some(desc) = &self.description {
+            policy.description = Some(desc.clone());
+        }
+        if let Some(labels) = &self.labels {
+            policy.labels.clone_from(labels);
+        }
+        policy.updated_at = Utc::now();
+    }
 }
 
 /// `DELETE /v1/retention/{id}` -- delete a retention policy.
@@ -611,6 +521,7 @@ pub async fn update_retention(
     responses(
         (status = 204, description = "Retention policy deleted"),
         (status = 404, description = "Not found", body = ErrorResponse),
+        (status = 409, description = "Concurrent mutation or conflicting legacy scope", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
@@ -622,36 +533,33 @@ pub async fn delete_retention(
     let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
 
-    let policy = match load_retention(state_store.as_ref(), &id).await {
-        Ok(Some(p)) => p,
-        Ok(None) => {
-            return error_response(
-                StatusCode::NOT_FOUND,
-                &format!("retention policy not found: {id}"),
-            );
+    for _ in 0..8 {
+        let observed = match retention::load(state_store.as_ref(), &id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    &format!("retention policy not found: {id}"),
+                );
+            }
+            Err(error) => return mutation_error(&error),
+        };
+        let policy = observed.value();
+        if !identity.can_manage_scope(&policy.tenant, &policy.namespace) {
+            return tenant_forbidden(&policy.namespace, &policy.tenant);
         }
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    };
-
-    if !identity.can_manage_scope(&policy.tenant, &policy.namespace) {
-        return tenant_forbidden(&policy.namespace, &policy.tenant);
+        match retention::delete_observed(state_store.as_ref(), &observed).await {
+            Ok(true) => {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            Ok(false) => {}
+            Err(error) => return mutation_error(&error),
+        }
     }
-
-    // Remove from state store.
-    let key = retention_state_key(&id);
-    if let Err(e) = state_store.delete(&key).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-
-    // Remove the namespace:tenant → policy-ID index key.
-    let idx_key = retention_index_key(&policy.namespace, &policy.tenant);
-    let _ = state_store.delete(&idx_key).await;
-
-    // Remove from gateway.
-    let gw = state.gateway.as_ref();
-    gw.remove_retention_policy(&policy.namespace, &policy.tenant);
-
-    StatusCode::NO_CONTENT.into_response()
+    error_response(
+        StatusCode::CONFLICT,
+        "retention policy changed repeatedly; retry the request",
+    )
 }
 
 crate::auth::context::scoped_body!(CreateRetentionRequest);
