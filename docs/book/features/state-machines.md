@@ -170,12 +170,51 @@ sequenceDiagram
 ### List Events
 
 ```bash
-# All events
-curl http://localhost:8080/v1/events
+# One bounded page in the authenticated credential context
+curl "http://localhost:8080/v1/events?limit=25"
 
-# Filter by status
-curl "http://localhost:8080/v1/events?status=firing"
+# Filter by state; keep both parameters unchanged when following a cursor
+curl "http://localhost:8080/v1/events?status=firing&limit=25"
 ```
+
+The response contains `events`, a page-local `count`, `next_cursor`, `examined`
+and `index_migration`. `limit` accepts 1 through 100, defaulting to 100. To
+continue, URL-encode `next_cursor` as the `cursor` query parameter and preserve
+`status` and `limit`. Stop only when `next_cursor` is null, even after an empty
+page or a repeated migration cursor.
+
+Each request reads one scoped candidate page under a two-second storage deadline.
+Filtering, expired records and backend index migration can produce empty pages
+with continuation. There is no refill loop or full scoped scan. `examined`
+reports actual candidate work, including native lookahead; Redis legacy index
+migration uses SCAN's work hint and may examine more candidates than `limit`.
+`count` is not the total number of matching events.
+
+Continuation is bound to the credential, current grants, scope, status and limit.
+Changed queries or invalid cursors return 400; inaccessible scopes return 403;
+unavailable discovery returns 503. Deleting a previously returned row does not
+break its continuation. Traversal is not a snapshot: restart to see inserts
+before the cursor. Plaintext legacy event states remain readable, and fingerprints
+containing colons are returned intact.
+
+All SDKs expose cursor input on their event query and continuation metadata on
+the response. Existing first-page calls remain available; follow continuation
+when complete discovery is needed. Rust uses `EventQuery.cursor`, Python and Go
+use `EventQuery`, Node uses `listEvents({status, limit, cursor})`, and Java uses
+`EventQuery.setCursor(...)`. CLI `events list` accepts `--status`, `--limit` and
+`--cursor`; MCP `list_events` accepts the equivalent fields. The MCP events
+resource is the first 50-row page; follow its continuation through `list_events`
+with limit 50 and no status filter.
+
+The Events UI and Alerting dashboard provide previous/next/restart controls.
+The dashboard's active-event count describes only its current 20-candidate page.
+Credential changes reset discovery. The Events UI supports status filtering and
+restarts after a successful manual transition.
+
+Run `cargo run -p acteon-simulation --example event_pagination` against a running
+server, optionally setting `ACTEON_URL`, `ACTEON_API_KEY`, `ACTEON_EVENT_STATUS`
+and `ACTEON_EVENT_CURSOR`. The example follows empty pages and stops after 100
+requests, printing a cursor if more work remains.
 
 ### Get Event State
 

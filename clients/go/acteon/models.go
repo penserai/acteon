@@ -610,6 +610,7 @@ type AuditPage struct {
 type EventQuery struct {
 	Status string
 	Limit  int
+	Cursor *string
 }
 
 // EventState represents the current state of an event.
@@ -622,8 +623,11 @@ type EventState struct {
 
 // EventListResponse represents the response from listing events.
 type EventListResponse struct {
-	Events []EventState `json:"events"`
-	Count  int          `json:"count"`
+	Events         []EventState `json:"events"`
+	Count          int          `json:"count"`
+	NextCursor     *string      `json:"next_cursor,omitempty"`
+	Examined       int          `json:"examined"`
+	IndexMigration bool         `json:"index_migration"`
 }
 
 // TransitionResponse represents the response from transitioning an event.

@@ -411,7 +411,9 @@ shared state conformance suite, then repair every backend's literal matching.
 | `server/api/quotas.rs` | Completed: scoped bounded HTTP paging, query/credential-bound continuation, oversized legacy bucket discovery and SDK/CLI/MCP/UI consumers. |
 | `server/api/templates.rs` | Completed: scoped bounded template/profile pages and SDK/CLI/MCP/UI continuation, including paged playground suggestions with preserved selections. |
 | `server/api/retention.rs` | Completed: atomic observed-value mutations, authoritative audit reads and bounded credential/query-bound HTTP pages, with SDK/CLI/MCP/UI continuations. |
-| `server/api/events.rs`, `server/api/recurring.rs` | Replace scoped full scans with candidate pages; replace recurring admission's full count with a concurrency-safe bounded mechanism. |
+| `server/api/events.rs` | Completed: bounded scoped event pages, filter/credential-bound continuation and SDK/CLI/MCP/UI consumers, including the Alerting dashboard. |
+| `server/api/silences.rs`, `server/api/time_intervals.rs` | Page discovery through the scoped catalog rather than cloning and filtering the entire cached configuration list; retain expired/scope filters and connect clients/UI. |
+| `server/api/recurring.rs` | Replace scoped full scans with candidate pages; replace recurring admission's full count with a concurrency-safe bounded mechanism. Transient `:claim` records share the recurring key kind and must not count as definitions. |
 | `gateway/gateway.rs`, `gateway/group_manager.rs`, `gateway/task_engine.rs` | Bound chain, approval, group and task list candidates while preserving their filters and documented ordering. |
 | `gateway/task_queue.rs` | Bound both administrative task lists and worker polling; continuation must preserve fairness and eventual expired-lease recovery. A result limit alone does not bound the poll scan. |
 | `server/api/bus.rs` | Cover topic, subscription, schema/version, binding, agent, conversation and approval discovery, including fallback scans used by individual operations. |
@@ -616,3 +618,49 @@ unfinished; the other twelve plan items retain their recorded evidence.
   and the installed Node package smoke check pass. All 12 desktop/mobile
   template/profile pagination cases pass. The existing shared storage pager
   remains unchanged from its four-backend conformance validation in #526.
+
+
+### Bounded event discovery (H11 in progress)
+
+- The HTTP paging owner now supports both legacy configuration catalogs and
+  native scoped ranges, sharing authorization, cursor binding, offset/filter
+  handling, budget checks and explicit errors. Native reads have a two-second
+  storage deadline. Existing retention cursor encoding remains unchanged.
+- Event lists fetch exactly one bounded candidate page, expose continuation and
+  examined/migration metadata, preserve legacy plaintext values, and return
+  complete fingerprints instead of splitting at the last colon. Sparse status
+  filters never refill internally. SDKs, CLI and MCP expose the cursor; the MCP
+  resource explicitly documents its first-page behavior and tool continuation.
+- Events and Alerting consume the full page envelope. Both expose navigation,
+  errors and credential-scoped caches; the dashboard labels page-local active
+  counts. The shared pagination UI moved into `components/ui/CursorPagination`
+  for reuse by events, templates, profiles and the playground. Manual event
+  transitions now use the server's PUT method and invalidate list/detail caches.
+- Shared fixture transports cover all five SDKs. HTTP tests assert bounded sparse
+  work without full scans, deletion continuation, status/query/scope binding,
+  legacy plaintext values and colon-containing fingerprints. Browser coverage
+  includes events, dashboard counts/errors and the existing template consumers.
+- Recurring admission remains open: it scans all `RecurringAction` keys,
+  including temporary `:claim` records, then separately writes the definition and
+  pending index. A proper fix must atomically own capacity and definition
+  creation/deletion, cover migration of legacy records, and prevent other writers
+  from resurrecting deleted definitions. The post-dispatch consumer in `main.rs`
+  also needs to stop falling back to plaintext when encryption fails. A bounded
+  list alone will not close this ownership boundary.
+- H11 also still includes cached silence/interval list traversal, gateway/queue,
+  bus/A2A and foreground refresh/recovery.
+  S02 still needs the full executable operation/DTO denominator; 22 fixture
+  families are supporting evidence, not completion. The goal remains active.
+
+- PR #524 merged as `e7dda40c` after all 25 checks passed on exact head
+  `bc6f0491`. PRs #525–#527 were rebased in an isolated worktree, with identical
+  trees verified before exact-lease pushes. PR #525 now targets `main`; its
+  push triggers the full workflow set. The event branch is stacked above #527.
+
+- Validation: formatting, workspace Clippy, 4,260 Rust tests (56 ignored),
+  all-target compilation including the example, UI lint/build and strict docs
+  pass. Shared store and bounded-scan conformance passes on memory, DynamoDB,
+  PostgreSQL and Redis. Full SDK suites pass (Python 307 plus 16 subtests,
+  Node 245, Go/Java), with Python/Node lint/type checks, Python formatting and
+  the installed Node package smoke check. All 22 desktop/mobile event/template
+  pagination cases pass. There are still 13/15 completed plan requirements.

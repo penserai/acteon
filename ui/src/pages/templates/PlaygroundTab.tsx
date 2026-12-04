@@ -1,4 +1,4 @@
-import { CatalogPagination } from './CatalogPagination'
+import { CursorPagination } from '../../components/ui/CursorPagination'
 import { useState, useCallback } from 'react'
 import { Play, AlertTriangle } from 'lucide-react'
 import {
@@ -94,7 +94,7 @@ export function PlaygroundTab() {
               {!profilesError && availableProfiles.map(p => <option key={p.id} value={p.name}>{p.description ?? p.name}</option>)}
             </datalist>
             <p>Enter a profile name or browse suggestions. Your selection is kept while paging.</p>
-            <CatalogPagination label="Profiles" history={history} setHistory={setHistory} page={profilesData} error={profilesError} fetching={isFetching} restart={() => { setHistory([]); void refetch() }} />
+            <CursorPagination label="Profiles" history={history} setHistory={setHistory} page={profilesData} error={profilesError} fetching={isFetching} restart={() => { setHistory([]); void refetch() }} />
           </div>
 
           <div>

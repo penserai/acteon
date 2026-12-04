@@ -389,6 +389,8 @@ pub struct ListEventsParams {
     /// Maximum number of events to return.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Opaque continuation; preserve status and limit, even on empty pages.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1116,7 +1118,7 @@ impl ActeonMcpServer {
     /// List stateful events in the authenticated context, optionally
     /// filtered by state.
     #[tool(
-        description = "List stateful events (open incidents, acknowledged alerts) in the authenticated context."
+        description = "List one bounded page of stateful events in the authenticated context. Follow next_cursor even on empty pages, preserving status and limit."
     )]
     async fn list_events(
         &self,
@@ -1125,6 +1127,7 @@ impl ActeonMcpServer {
         let query = EventQuery {
             status: p.status,
             limit: p.limit,
+            cursor: p.cursor,
         };
 
         match self.ops.list_events(query).await {

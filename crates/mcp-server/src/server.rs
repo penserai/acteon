@@ -88,7 +88,7 @@ impl ServerHandler for ActeonMcpServer {
                 .with_description("The active rule set in the authenticated context")
                 .with_mime_type("application/json"),
             ResourceTemplate::new("acteon://events", "Stateful events")
-                .with_description("Open stateful events in the authenticated context")
+                .with_description("First bounded event page in the authenticated context. Follow next_cursor with list_events using limit 50 and no status filter, even when the page is empty.")
                 .with_mime_type("application/json"),
         ])))
     }

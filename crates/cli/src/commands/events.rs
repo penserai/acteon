@@ -18,6 +18,12 @@ pub enum EventsCommand {
         /// Filter by state.
         #[arg(long)]
         status: Option<String>,
+        /// Maximum results per page (1..=100).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Continue an empty or partial page, preserving status and limit.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Transition an event to a new state.
     Transition {
@@ -31,10 +37,15 @@ pub enum EventsCommand {
 
 pub async fn run(ops: &OpsClient, args: &EventsArgs, format: &OutputFormat) -> anyhow::Result<()> {
     match &args.command {
-        EventsCommand::List { status } => {
+        EventsCommand::List {
+            status,
+            limit,
+            cursor,
+        } => {
             let query = EventQuery {
                 status: status.clone(),
-                limit: Some(50),
+                limit: Some(*limit),
+                cursor: cursor.clone(),
             };
             let resp = ops.client().list_events(&query).await?;
             match format {
@@ -42,7 +53,15 @@ pub async fn run(ops: &OpsClient, args: &EventsArgs, format: &OutputFormat) -> a
                     info!("{}", serde_json::to_string_pretty(&resp)?);
                 }
                 OutputFormat::Text => {
-                    info!(count = resp.count, "Events");
+                    info!(
+                        count = resp.count,
+                        examined = resp.examined,
+                        index_migration = resp.index_migration,
+                        "Events page"
+                    );
+                    if let Some(cursor) = &resp.next_cursor {
+                        info!(cursor = %cursor, "Continue with --cursor, preserving --status and --limit");
+                    }
                     for event in &resp.events {
                         let updated = event.updated_at.as_deref().unwrap_or("?");
                         info!(

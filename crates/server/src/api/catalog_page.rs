@@ -51,12 +51,102 @@ fn invalid(message: &str) -> Response {
     error_response(StatusCode::BAD_REQUEST, message)
 }
 
-// HTTP rejections are returned directly, as in the scoped request extractors.
+/// Decode catalog records after scoped discovery.
+// Preserve Axum rejection responses, matching the scoped request extractors.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn page<T: DeserializeOwned>(
     store: &dyn StateStore,
     identity: &CallerIdentity,
     params: CatalogQuery<'_>,
+    include: impl Fn(&T) -> bool,
+) -> Result<CatalogPage<T>, Response> {
+    decoded_page(
+        store,
+        identity,
+        params,
+        Source::Catalog,
+        |_, raw| serde_json::from_str(raw).map_err(|e| StateError::Serialization(e.to_string())),
+        include,
+    )
+    .await
+}
+
+/// Read a native scoped key range, with the same authorization, continuation
+/// and filtering budget as catalog discovery. No internal refill or full scan.
+// Preserve Axum rejection responses, matching the scoped request extractors.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn scoped_page<T>(
+    store: &dyn StateStore,
+    identity: &CallerIdentity,
+    params: CatalogQuery<'_>,
+    decode: impl Fn(&str, &str) -> Result<T, StateError>,
+    include: impl Fn(&T) -> bool,
+) -> Result<CatalogPage<T>, Response> {
+    decoded_page(store, identity, params, Source::Scoped, decode, include).await
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Catalog,
+    Scoped,
+}
+
+async fn read_page(
+    store: &dyn StateStore,
+    identity: &CallerIdentity,
+    params: &CatalogQuery<'_>,
+    after: Option<&str>,
+    source: Source,
+) -> Result<catalog_index::CatalogPage, StateError> {
+    match source {
+        Source::Catalog => {
+            catalog_index::page(
+                store,
+                &identity.scope,
+                params.kind.clone(),
+                after,
+                params.limit,
+            )
+            .await
+        }
+        Source::Scoped => {
+            let deadline = std::time::Duration::from_secs(2);
+            let page = tokio::time::timeout(
+                deadline,
+                store.scan_keys_page_bounded(
+                    &identity.scope.namespace,
+                    &identity.scope.tenant,
+                    params.kind.clone(),
+                    None,
+                    after,
+                    params.limit,
+                ),
+            )
+            .await
+            .map_err(|_| StateError::Timeout(deadline))??;
+            if page.entries.len() > params.limit {
+                return Err(StateError::Backend(
+                    "scoped backend exceeded row budget".into(),
+                ));
+            }
+            Ok(catalog_index::CatalogPage {
+                entries: page.entries,
+                next_cursor: page.next_cursor,
+                examined: page.examined,
+                index_migration: page.index_migration,
+            })
+        }
+    }
+}
+
+// HTTP rejections are returned directly, as in the scoped request extractors.
+#[allow(clippy::result_large_err)]
+async fn decoded_page<T>(
+    store: &dyn StateStore,
+    identity: &CallerIdentity,
+    params: CatalogQuery<'_>,
+    source: Source,
+    decode: impl Fn(&str, &str) -> Result<T, StateError>,
     include: impl Fn(&T) -> bool,
 ) -> Result<CatalogPage<T>, Response> {
     if !(1..=100).contains(&params.limit) {
@@ -85,7 +175,7 @@ pub(crate) async fn page<T: DeserializeOwned>(
         context
             .as_array_mut()
             .expect("context is an array")
-            .push(params.filters);
+            .push(params.filters.clone());
     }
     let binding = format!("{:x}", Sha256::digest(context.to_string()));
     let mut cursor = match params.cursor {
@@ -114,12 +204,12 @@ pub(crate) async fn page<T: DeserializeOwned>(
             after: String::new(),
         },
     };
-    let page = catalog_index::page(
+    let page = read_page(
         store,
-        &identity.scope,
-        params.kind,
+        identity,
+        &params,
         params.cursor.map(|_| cursor.after.as_str()),
-        params.limit,
+        source,
     )
     .await
     .map_err(|error| match &error {
@@ -127,8 +217,8 @@ pub(crate) async fn page<T: DeserializeOwned>(
         _ => error_response(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()),
     })?;
     let mut entries = Vec::new();
-    for (_, raw) in page.entries {
-        let record: T = serde_json::from_str(&raw)
+    for (key, raw) in page.entries {
+        let record = decode(&key, &raw)
             .map_err(|error| error_response(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()))?;
         if !include(&record) {
             continue;
