@@ -54,12 +54,21 @@ pub struct SilenceResponse {
 pub struct ListSilencesResponse {
     pub silences: Vec<SilenceResponse>,
     pub count: usize,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub examined: usize,
+    #[serde(default)]
+    pub index_migration: bool,
 }
 
 /// Query parameters for listing silences.
 #[derive(Debug, Clone, Default)]
 pub struct ListSilencesQuery {
     pub include_expired: bool,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub cursor: Option<String>,
 }
 
 impl ActeonClient {
@@ -120,6 +129,15 @@ impl ActeonClient {
         let mut req = self.add_auth(self.client.get(&url));
         if query.include_expired {
             req = req.query(&[("include_expired", "true")]);
+        }
+        if let Some(limit) = query.limit {
+            req = req.query(&[("limit", limit.to_string())]);
+        }
+        if let Some(offset) = query.offset {
+            req = req.query(&[("offset", offset.to_string())]);
+        }
+        if let Some(ref cursor) = query.cursor {
+            req = req.query(&[("cursor", cursor.as_str())]);
         }
 
         let response = req

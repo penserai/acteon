@@ -943,6 +943,7 @@ impl GatewayBuilder {
             },
             max_inline_bytes: self.max_inline_bytes,
             max_attachments_per_action: self.max_attachments_per_action,
+            queue_poll_cursors: parking_lot::Mutex::new(HashMap::new()),
         })
     }
 }

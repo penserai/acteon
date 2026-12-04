@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react'
 import { createDataTableColumnHelper } from '../components/ui/tableFeatures'
 import { Plus, Trash2 } from 'lucide-react'
+import { useIdentity } from '../api/hooks/useIdentity'
 import {
   useTimeIntervals,
   useCreateTimeInterval,
   useDeleteTimeInterval,
 } from '../api/hooks/useTimeIntervals'
+import { CursorPagination } from '../components/ui/CursorPagination'
 import { PageHeader } from '../components/layout/PageHeader'
 import { DataTable } from '../components/ui/DataTable'
 import { Badge } from '../components/ui/Badge'
@@ -43,11 +45,20 @@ function summarizeRanges(ranges: TimeRange[]): string {
 }
 
 export function TimeIntervals() {
+  const { data: identity } = useIdentity()
+  return <TimeIntervalsContent key={JSON.stringify(identity)} />
+}
+
+function TimeIntervalsContent() {
   const { toast } = useToast()
+  const [history, setHistory] = useState<string[]>([])
   const [showCreate, setShowCreate] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<TimeInterval | null>(null)
 
-  const { data: intervals, isLoading } = useTimeIntervals()
+  const { data: page, isLoading, isFetching, error, refetch } = useTimeIntervals(
+    { cursor: history.at(-1) },
+    history.length,
+  )
 
   const createMutation = useCreateTimeInterval()
   const deleteMutation = useDeleteTimeInterval()
@@ -60,6 +71,7 @@ export function TimeIntervals() {
       },
       {
         onSuccess: () => {
+          setHistory([])
           toast('success', 'Time interval deleted')
           setDeleteTarget(null)
         },
@@ -145,13 +157,28 @@ export function TimeIntervals() {
       <div className={styles.filterRow}>
       </div>
 
-      <DataTable
-        data={intervals ?? []}
-        columns={columns}
-        loading={isLoading}
-        emptyTitle="No time intervals"
-        emptyDescription="Create a time interval and reference it from a rule via mute_time_intervals or active_time_intervals to gate dispatch by wall-clock time."
+      <CursorPagination
+        label="Time intervals"
+        history={history}
+        setHistory={setHistory}
+        page={page}
+        error={error}
+        fetching={isFetching}
+        restart={() => {
+          setHistory([])
+          void refetch()
+        }}
       />
+
+      {!error && (
+        <DataTable
+          data={page?.time_intervals ?? []}
+          columns={columns}
+          loading={isLoading}
+          emptyTitle="No time intervals"
+          emptyDescription="Create a time interval and reference it from a rule via mute_time_intervals or active_time_intervals to gate dispatch by wall-clock time."
+        />
+      )}
 
       <TimeIntervalCreateModal
         open={showCreate}
@@ -160,6 +187,7 @@ export function TimeIntervals() {
         onSubmit={(req) =>
           createMutation.mutate(req, {
             onSuccess: (res) => {
+              setHistory([])
               toast('success', 'Time interval created', res.name)
               setShowCreate(false)
             },

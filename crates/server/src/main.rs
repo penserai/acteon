@@ -2515,8 +2515,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         acteon_state::KeyKind::RecurringAction,
                         &event.recurring_id,
                     );
-                    if let Ok(Some(raw_str)) = recurring_store.get(&rec_key).await
-                        && let Ok(data_str) = gw.decrypt_state_value(&raw_str)
+                    if let Ok(Some((obs_val, obs_ver))) = recurring_store.get_versioned(&rec_key).await
+                        && let Ok(data_str) = gw.decrypt_state_value(&obs_val)
                         && let Ok(mut rec) =
                             serde_json::from_str::<acteon_core::RecurringAction>(&data_str)
                     {
@@ -2529,8 +2529,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .and_then(|tz| acteon_core::next_occurrence(&cron, tz, &now))
                             });
                         if let Ok(json) = serde_json::to_string(&rec) {
-                            let encrypted = gw.encrypt_state_value(&json).unwrap_or(json);
-                            let _ = recurring_store.set(&rec_key, &encrypted, None).await;
+                            match gw.encrypt_state_value(&json) {
+                                Ok(encrypted) => {
+                                    if let Err(e) = acteon_state::update_recurring_if_present(
+                                        recurring_store.as_ref(),
+                                        &rec_key,
+                                        obs_ver,
+                                        &obs_val,
+                                        &encrypted,
+                                    )
+                                    .await
+                                    {
+                                        tracing::warn!(
+                                            recurring_id = %event.recurring_id,
+                                            error = %e,
+                                            "failed to persist skipped recurring action state"
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        recurring_id = %event.recurring_id,
+                                        error = %e,
+                                        "refusing to persist plaintext recurring action after encryption failure"
+                                    );
+                                }
+                            }
                         }
                     }
                     continue;
@@ -2553,8 +2577,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             acteon_state::KeyKind::RecurringAction,
                             &event.recurring_id,
                         );
-                        if let Ok(Some(raw_str)) = recurring_store.get(&rec_key).await
-                            && let Ok(data_str) = gw.decrypt_state_value(&raw_str)
+                        if let Ok(Some((obs_val, obs_ver))) =
+                            recurring_store.get_versioned(&rec_key).await
+                            && let Ok(data_str) = gw.decrypt_state_value(&obs_val)
                             && let Ok(mut rec) =
                                 serde_json::from_str::<acteon_core::RecurringAction>(&data_str)
                         {
@@ -2590,36 +2615,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                             rec.next_execution_at = if still_active { next } else { None };
 
-                            if let Ok(json) = serde_json::to_string(&rec) {
-                                let encrypted = gw.encrypt_state_value(&json).unwrap_or(json);
-                                let _ = recurring_store.set(&rec_key, &encrypted, None).await;
-                            }
-
-                            // Re-index or remove from pending index.
-                            let pending_key = acteon_state::StateKey::new(
-                                event.namespace.as_str(),
-                                event.tenant.as_str(),
-                                acteon_state::KeyKind::PendingRecurring,
-                                &event.recurring_id,
-                            );
-
-                            // Route through the shared helpers so the durable
-                            // `recurring_active` counter stays in sync with the
-                            // index (issue #118). Best-effort: a failed counter
-                            // bump self-heals on the next reconciliation scan.
-                            if let Some(next_at) = rec.next_execution_at {
-                                let _ = acteon_state::set_pending_recurring(
-                                    recurring_store.as_ref(),
-                                    &pending_key,
-                                    next_at.timestamp_millis(),
-                                )
-                                .await;
+                            let persisted = if let Ok(json) = serde_json::to_string(&rec) {
+                                match gw.encrypt_state_value(&json) {
+                                    Ok(encrypted) => {
+                                        match acteon_state::update_recurring_if_present(
+                                            recurring_store.as_ref(),
+                                            &rec_key,
+                                            obs_ver,
+                                            &obs_val,
+                                            &encrypted,
+                                        )
+                                        .await
+                                        {
+                                            Ok(updated) => updated,
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    recurring_id = %event.recurring_id,
+                                                    error = %e,
+                                                    "failed to persist post-dispatch recurring action state"
+                                                );
+                                                false
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(
+                                            recurring_id = %event.recurring_id,
+                                            error = %e,
+                                            "refusing to persist plaintext recurring action after encryption failure"
+                                        );
+                                        false
+                                    }
+                                }
                             } else {
-                                let _ = acteon_state::remove_pending_recurring(
-                                    recurring_store.as_ref(),
-                                    &pending_key,
-                                )
-                                .await;
+                                false
+                            };
+
+                            // Only re-index if the definition still existed and
+                            // our version-fenced update succeeded, preventing
+                            // resurrection of a concurrently deleted definition.
+                            if persisted {
+                                let pending_key = acteon_state::StateKey::new(
+                                    event.namespace.as_str(),
+                                    event.tenant.as_str(),
+                                    acteon_state::KeyKind::PendingRecurring,
+                                    &event.recurring_id,
+                                );
+
+                                // Route through the shared helpers so the durable
+                                // `recurring_active` counter stays in sync with the
+                                // index (issue #118). Best-effort: a failed counter
+                                // bump self-heals on the next reconciliation scan.
+                                if let Some(next_at) = rec.next_execution_at {
+                                    let _ = acteon_state::set_pending_recurring(
+                                        recurring_store.as_ref(),
+                                        &pending_key,
+                                        next_at.timestamp_millis(),
+                                    )
+                                    .await;
+                                } else {
+                                    let _ = acteon_state::remove_pending_recurring(
+                                        recurring_store.as_ref(),
+                                        &pending_key,
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }

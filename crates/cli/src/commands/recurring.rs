@@ -18,6 +18,15 @@ pub enum RecurringCommand {
         /// Filter by status (active/paused).
         #[arg(long)]
         status: Option<String>,
+        /// Maximum number of results (1..=100).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Number of results to skip across pages.
+        #[arg(long)]
+        offset: Option<usize>,
+        /// Continuation cursor from the previous page.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Get a recurring action by ID.
     Get {
@@ -70,7 +79,22 @@ pub async fn run(
     format: &OutputFormat,
 ) -> anyhow::Result<()> {
     match &args.command {
-        RecurringCommand::List { status } => run_list(ops, status.as_ref(), format).await,
+        RecurringCommand::List {
+            status,
+            limit,
+            offset,
+            cursor,
+        } => {
+            run_list(
+                ops,
+                status.as_ref(),
+                *limit,
+                *offset,
+                cursor.as_ref(),
+                format,
+            )
+            .await
+        }
         RecurringCommand::Get { id } => run_get(ops, id, format).await,
         RecurringCommand::Create { data } => run_create(ops, data, format).await,
         RecurringCommand::Update { id, data } => run_update(ops, id, data, format).await,
@@ -87,11 +111,16 @@ pub async fn run(
 async fn run_list(
     ops: &OpsClient,
     status: Option<&String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    cursor: Option<&String>,
     format: &OutputFormat,
 ) -> anyhow::Result<()> {
     let filter = RecurringFilter {
         status: status.cloned(),
-        ..Default::default()
+        limit,
+        offset,
+        cursor: cursor.cloned(),
     };
     let resp = ops.list_recurring(&filter).await?;
     match format {
@@ -99,7 +128,12 @@ async fn run_list(
             info!("{}", serde_json::to_string_pretty(&resp)?);
         }
         OutputFormat::Text => {
-            info!(count = resp.count, "Recurring actions");
+            info!(
+                count = resp.count,
+                examined = resp.examined,
+                next_cursor = resp.next_cursor.as_deref().unwrap_or(""),
+                "Recurring actions"
+            );
             for r in &resp.recurring_actions {
                 let enabled = if r.enabled { "ON " } else { "OFF" };
                 info!(

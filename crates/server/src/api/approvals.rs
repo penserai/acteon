@@ -56,6 +56,10 @@ pub struct ApprovalStatusResponse {
     pub message: Option<String>,
 }
 
+const fn default_approval_limit() -> usize {
+    100
+}
+
 /// Query parameters for listing pending approvals.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ApprovalQueryParams {
@@ -65,6 +69,12 @@ pub struct ApprovalQueryParams {
     /// Filter by tenant.
     #[schema(ignore)]
     pub tenant: String,
+    /// Maximum number of candidate entries to examine (1..=100; default: 100).
+    #[serde(default = "default_approval_limit")]
+    pub limit: usize,
+    /// Opaque continuation cursor from the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// Response for listing pending approvals.
@@ -72,9 +82,18 @@ pub struct ApprovalQueryParams {
 pub struct ListApprovalsResponse {
     /// List of pending approvals.
     pub approvals: Vec<ApprovalStatusResponse>,
-    /// Total number of approvals returned.
+    /// Number of approvals returned in this page.
     #[schema(example = 3)]
     pub count: usize,
+    /// Continuation cursor for the next page, if more candidates may exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// Number of candidate rows examined within this request's budget.
+    #[serde(default)]
+    pub examined: usize,
+    /// Whether discovery is advancing legacy index migration.
+    #[serde(default)]
+    pub index_migration: bool,
 }
 
 /// Path parameters for approval endpoints.
@@ -270,14 +289,29 @@ pub async fn list_approvals(
         ));
     }
 
+    if !(1..=100).contains(&params.limit) {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!(ErrorResponse {
+                error: "limit must be between 1 and 100".into(),
+            })),
+        ));
+    }
+
     let gw = state.gateway.as_ref();
 
     match gw
-        .list_pending_approvals(&params.namespace, &params.tenant)
+        .list_pending_approvals_page(
+            &params.namespace,
+            &params.tenant,
+            params.cursor.as_deref(),
+            params.limit,
+        )
         .await
     {
-        Ok(statuses) => {
-            let approvals: Vec<ApprovalStatusResponse> = statuses
+        Ok(page) => {
+            let approvals: Vec<ApprovalStatusResponse> = page
+                .entries
                 .into_iter()
                 .map(|s| ApprovalStatusResponse {
                     token: s.token,
@@ -292,6 +326,9 @@ pub async fn list_approvals(
             let response = ListApprovalsResponse {
                 count: approvals.len(),
                 approvals,
+                next_cursor: page.next_cursor,
+                examined: page.examined,
+                index_migration: page.index_migration,
             };
             Ok((StatusCode::OK, Json(serde_json::json!(response))))
         }

@@ -1,5 +1,7 @@
 #[path = "api_tests/event_pagination.rs"]
 mod event_pagination;
+#[path = "api_tests/hardening_pagination.rs"]
+mod hardening_pagination;
 #[path = "api_tests/template_pagination.rs"]
 mod template_pagination;
 use std::sync::Arc;
@@ -4053,10 +4055,30 @@ async fn silence_list_returns_created_silence() {
         silence_crud_request(app.clone(), http::Method::POST, "/v1/silences", Some(body)).await;
     assert_eq!(status, StatusCode::CREATED);
 
-    // List.
-    let (status, json) = silence_crud_request(app, http::Method::GET, "/v1/silences", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json["count"].as_u64().unwrap(), 1);
+    // List (follow cursor continuation across any initial catalog index migration page).
+    let mut silences = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..5 {
+        let uri = match &cursor {
+            Some(c) => {
+                let q = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("cursor", c)
+                    .finish();
+                format!("/v1/silences?{q}")
+            }
+            None => "/v1/silences".to_owned(),
+        };
+        let (status, json) = silence_crud_request(app.clone(), http::Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        if let Some(arr) = json["silences"].as_array() {
+            silences.extend(arr.iter().cloned());
+        }
+        cursor = json["next_cursor"].as_str().map(ToOwned::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(silences.len(), 1);
 }
 
 #[tokio::test]
@@ -4249,21 +4271,40 @@ async fn silence_list_hides_silences_outside_caller_tenant_grants() {
     }
 
     // As the limited caller, list silences WITHOUT a tenant query
-    // parameter. Only tenant-a belongs to this credential, even though
+    // parameter (following cursor continuation across any initial migration
+    // page). Only tenant-a belongs to this credential, even though
     // its grants also permit tenant-b during credential provisioning.
-    let (status, json) = request_as(
-        app.clone(),
-        "limited-raw-key",
-        http::Method::GET,
-        "/v1/silences",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let mut returned_silences = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..5 {
+        let uri = match &cursor {
+            Some(c) => {
+                let q = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("cursor", c)
+                    .finish();
+                format!("/v1/silences?{q}")
+            }
+            None => "/v1/silences".to_owned(),
+        };
+        let (status, json) = request_as(
+            app.clone(),
+            "limited-raw-key",
+            http::Method::GET,
+            &uri,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        if let Some(arr) = json["silences"].as_array() {
+            returned_silences.extend(arr.iter().cloned());
+        }
+        cursor = json["next_cursor"].as_str().map(ToOwned::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
 
-    let returned_tenants: std::collections::BTreeSet<String> = json["silences"]
-        .as_array()
-        .expect("silences array in response")
+    let returned_tenants: std::collections::BTreeSet<String> = returned_silences
         .iter()
         .map(|s| {
             s["tenant"]
@@ -4280,7 +4321,7 @@ async fn silence_list_hides_silences_outside_caller_tenant_grants() {
             .collect::<std::collections::BTreeSet<_>>(),
         "limited caller saw silences from {returned_tenants:?}, expected only tenant-a"
     );
-    assert_eq!(json["count"].as_u64().unwrap(), 1);
+    assert_eq!(returned_silences.len(), 1);
 
     // Wildcard grants still expose only the administrator credential context.
     let (status, admin_json) = request_as(

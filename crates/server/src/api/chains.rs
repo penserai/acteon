@@ -26,6 +26,10 @@ fn tenant_forbidden(namespace: &str, tenant: &str) -> axum::response::Response {
         .into_response()
 }
 
+const fn default_chain_limit() -> usize {
+    100
+}
+
 /// Query parameters for listing chain executions.
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ChainQueryParams {
@@ -37,6 +41,12 @@ pub struct ChainQueryParams {
     pub tenant: String,
     /// Optional status filter: `"running"`, `"completed"`, `"failed"`, `"cancelled"`, `"timed_out"`, `"waiting_sub_chain"`.
     pub status: Option<String>,
+    /// Maximum number of candidate entries to examine (1..=100; default: 100).
+    #[serde(default = "default_chain_limit")]
+    pub limit: usize,
+    /// Opaque continuation cursor from the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// Namespace/tenant query for chain detail endpoints.
@@ -94,6 +104,13 @@ pub struct ChainSummary {
 pub struct ListChainsResponse {
     /// List of chain execution summaries.
     pub chains: Vec<ChainSummary>,
+    /// Continuation cursor for the next page, if more candidates may exist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// Number of candidate rows examined within this request's budget.
+    pub examined: usize,
+    /// Whether discovery is advancing legacy index migration.
+    pub index_migration: bool,
 }
 
 /// Detailed status of a single chain step.
@@ -228,15 +245,31 @@ pub async fn list_chains(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
+    if !(1..=100).contains(&params.limit) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "limit must be between 1 and 100".into(),
+            }),
+        )
+            .into_response();
+    }
     let gw = state.gateway.as_ref();
     let status_filter = params.status.as_deref().and_then(parse_status_filter);
 
     match gw
-        .list_chains(&params.namespace, &params.tenant, status_filter.as_ref())
+        .list_chains_page(
+            &params.namespace,
+            &params.tenant,
+            status_filter.as_ref(),
+            params.cursor.as_deref(),
+            params.limit,
+        )
         .await
     {
-        Ok(chains) => {
-            let summaries: Vec<ChainSummary> = chains
+        Ok(page) => {
+            let summaries: Vec<ChainSummary> = page
+                .entries
                 .iter()
                 .map(|c| ChainSummary {
                     chain_id: c.chain_id.clone(),
@@ -251,7 +284,12 @@ pub async fn list_chains(
                 .collect();
             (
                 StatusCode::OK,
-                Json(ListChainsResponse { chains: summaries }),
+                Json(ListChainsResponse {
+                    chains: summaries,
+                    next_cursor: page.next_cursor,
+                    examined: page.examined,
+                    index_migration: page.index_migration,
+                }),
             )
                 .into_response()
         }

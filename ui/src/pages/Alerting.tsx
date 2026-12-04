@@ -69,7 +69,7 @@ function AlertingContent() {
   const [history, setHistory] = useState<string[]>([])
   const { data: eventPage, error: eventError, isFetching, refetch } = useEvents({ limit: 20, cursor: history.at(-1) }, history.length)
   const { data: groups } = useGroups()
-  const { data: silences } = useSilences()
+  const { data: silencePage } = useSilences()
   const { data: providers } = useProviderHealth()
 
   const activeEvents = useMemo(
@@ -81,8 +81,8 @@ function AlertingContent() {
   )
 
   const activeSilences = useMemo(
-    () => (silences ?? []).filter((s) => s.active),
-    [silences],
+    () => (silencePage?.silences ?? []).filter((s) => s.active),
+    [silencePage],
   )
 
   const alertingProviders = useMemo(

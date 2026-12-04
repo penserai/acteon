@@ -227,27 +227,35 @@ impl Gateway {
         }
     }
 
-    /// List tasks on a queue, optionally filtered by status. Scans the task
-    /// records for the namespace/tenant (visibility helper, not a hot path).
-    pub async fn list_worker_tasks(
+    /// List one bounded page of tasks on a queue, optionally filtered by status.
+    pub async fn list_worker_tasks_page(
         &self,
         namespace: &str,
         tenant: &str,
         queue: Option<&str>,
         status: Option<WorkerTaskStatus>,
-    ) -> Result<Vec<WorkerTask>, GatewayError> {
-        let entries = self
-            .state
-            .scan_keys(
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::gateway::GatewayListPage<WorkerTask>, GatewayError> {
+        let bounded_limit = limit.clamp(1, 100);
+        let deadline = std::time::Duration::from_secs(2);
+        let page = tokio::time::timeout(
+            deadline,
+            self.state.scan_keys_page_bounded(
                 namespace,
                 tenant,
                 KeyKind::Custom(WORKER_TASK_KIND.into()),
                 None,
-            )
-            .await?;
+                after,
+                bounded_limit,
+            ),
+        )
+        .await
+        .map_err(|_| GatewayError::State(acteon_state::StateError::Timeout(deadline)))??;
+
         let mut tasks = Vec::new();
         let prefix = format!("{namespace}:{tenant}:{WORKER_TASK_KIND}:");
-        for (key, raw) in entries {
+        for (key, raw) in page.entries {
             let Some(id) = key.strip_prefix(&prefix) else {
                 continue;
             };
@@ -263,13 +271,47 @@ impl Gateway {
             tasks.push(task);
         }
         tasks.sort_by_key(|t| std::cmp::Reverse(t.created_at));
+        Ok(crate::gateway::GatewayListPage {
+            entries: tasks,
+            next_cursor: page.next_cursor,
+            examined: page.examined,
+            index_migration: page.index_migration,
+        })
+    }
+
+    /// List tasks on a queue, optionally filtered by status.
+    ///
+    /// Traverses bounded candidate pages (up to 10 pages / 1,000 candidates).
+    /// Callers requiring explicit continuation should use [`Self::list_worker_tasks_page`].
+    pub async fn list_worker_tasks(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        queue: Option<&str>,
+        status: Option<WorkerTaskStatus>,
+    ) -> Result<Vec<WorkerTask>, GatewayError> {
+        let mut tasks = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let page = self
+                .list_worker_tasks_page(namespace, tenant, queue, status, cursor.as_deref(), 100)
+                .await?;
+            tasks.extend(page.entries);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        tasks.sort_by_key(|t| std::cmp::Reverse(t.created_at));
         Ok(tasks)
     }
 
     /// Lease up to `max_tasks` pending tasks from a queue for a worker.
     ///
-    /// Reclaims expired leases while visiting active records, even after the
-    /// delivery limit is reached. Reclaimed tasks retain their retry backoff.
+    /// Uses a bounded candidate scan with a rotating per-queue cursor so every
+    /// poll does O(budget) work while preserving fairness and eventual
+    /// expired-lease recovery across large queues.
+    #[allow(clippy::too_many_lines)]
     pub async fn poll_worker_tasks(
         &self,
         namespace: &str,
@@ -283,90 +325,116 @@ impl Gateway {
         let lease_seconds = lease_seconds
             .unwrap_or(DEFAULT_TASK_LEASE_SECONDS)
             .clamp(1, MAX_TASK_LEASE_SECONDS);
-
-        let pending = self
-            .state
-            .scan_keys(
-                namespace,
-                tenant,
-                KeyKind::Custom(QUEUE_PENDING_KIND.into()),
-                Some(&format!("{queue}:")),
-            )
-            .await?;
+        let max_tasks = max_tasks.max(1);
+        let poll_budget = max_tasks.saturating_mul(8).clamp(32, 256);
+        let cursor_key = (namespace.to_owned(), tenant.to_owned(), queue.to_owned());
+        let initial_cursor = self.queue_poll_cursors.lock().get(&cursor_key).cloned();
+        let prefix_filter = format!("{queue}:");
+        let prefix = format!("{namespace}:{tenant}:{QUEUE_PENDING_KIND}:{queue}:");
 
         let mut leased = Vec::new();
-        let prefix = format!("{namespace}:{tenant}:{QUEUE_PENDING_KIND}:{queue}:");
-        for (index_key, _) in pending {
-            let Some(task_id) = index_key.strip_prefix(&prefix) else {
-                continue;
-            };
-            let key = task_key(namespace, tenant, task_id);
-            let Some((raw, version)) = self.state.get_versioned(&key).await? else {
-                let _ = self
-                    .state
-                    .delete(&pending_key(namespace, tenant, queue, task_id))
-                    .await;
-                continue;
-            };
-            let task = match self.decode_worker_task(&raw, namespace, tenant, task_id) {
-                Ok(task) => task,
-                Err(error) => {
-                    warn!(%error, task_id, "invalid queue record; retained for repair");
+        let mut current_cursor = initial_cursor.clone();
+        // At most two bounded pages: the current rotating window, plus one
+        // wrap-around from the start if the tail window yielded no tasks.
+        let max_passes = if initial_cursor.is_some() { 2 } else { 1 };
+
+        for pass in 0..max_passes {
+            let page = self
+                .state
+                .scan_keys_page_bounded(
+                    namespace,
+                    tenant,
+                    KeyKind::Custom(QUEUE_PENDING_KIND.into()),
+                    Some(&prefix_filter),
+                    current_cursor.as_deref(),
+                    poll_budget,
+                )
+                .await?;
+
+            for (index_key, _) in page.entries {
+                let Some(task_id) = index_key.strip_prefix(&prefix) else {
+                    continue;
+                };
+                let key = task_key(namespace, tenant, task_id);
+                let Some((raw, version)) = self.state.get_versioned(&key).await? else {
+                    let _ = self
+                        .state
+                        .delete(&pending_key(namespace, tenant, queue, task_id))
+                        .await;
+                    continue;
+                };
+                let task = match self.decode_worker_task(&raw, namespace, tenant, task_id) {
+                    Ok(task) => task,
+                    Err(error) => {
+                        warn!(%error, task_id, "invalid queue record; retained for repair");
+                        continue;
+                    }
+                };
+                if task.queue != queue {
+                    let _ = self
+                        .state
+                        .delete(&pending_key(namespace, tenant, queue, task_id))
+                        .await;
                     continue;
                 }
-            };
-            if task.queue != queue {
-                let _ = self
-                    .state
-                    .delete(&pending_key(namespace, tenant, queue, task_id))
-                    .await;
-                continue;
-            }
-            if !task.status.is_active() {
-                self.remove_worker_indexes(&task).await;
-                continue;
-            }
-            let now = self.clock.now();
-            if task.status == WorkerTaskStatus::Leased {
-                if task.lease_expires_at.is_none_or(|at| now >= at) {
-                    self.reclaim_worker_lease(task, version, now).await?;
+                if !task.status.is_active() {
+                    self.remove_worker_indexes(&task).await;
+                    continue;
                 }
-                continue;
-            }
-            if leased.len() >= max_tasks.max(1)
-                || !task.leasable(now)
-                || task.attempt >= task.max_attempts
-            {
-                continue;
-            }
-            let mut task = task;
+                let now = self.clock.now();
+                if task.status == WorkerTaskStatus::Leased {
+                    if task.lease_expires_at.is_none_or(|at| now >= at) {
+                        self.reclaim_worker_lease(task, version, now).await?;
+                    }
+                    continue;
+                }
+                if leased.len() >= max_tasks
+                    || !task.leasable(now)
+                    || task.attempt >= task.max_attempts
+                {
+                    continue;
+                }
+                let mut task = task;
 
-            if let Err(error) = self.verify_worker_workflow_context(&task).await {
-                warn!(%error, task_id, "workflow continuation retained without leasing; context verification failed");
-                continue;
+                if let Err(error) = self.verify_worker_workflow_context(&task).await {
+                    warn!(%error, task_id, "workflow continuation retained without leasing; context verification failed");
+                    continue;
+                }
+
+                task.status = WorkerTaskStatus::Leased;
+                task.attempt += 1;
+                task.lease_token = Some(uuid::Uuid::new_v4().to_string());
+                #[allow(clippy::cast_possible_wrap)]
+                let expires = now + chrono::Duration::seconds(lease_seconds as i64);
+                task.lease_expires_at = Some(expires);
+                task.worker_id = worker_id.map(ToOwned::to_owned);
+                task.not_before = None;
+                task.updated_at = now;
+
+                let json = self.encode_worker_task(&task)?;
+                if self
+                    .state
+                    .compare_and_swap(&key, version, &json, None)
+                    .await?
+                    == CasResult::Ok
+                {
+                    // Keep discovery for the entire active lifetime. A delayed
+                    // poll must never delete a later owner's retry entry.
+                    leased.push(task);
+                }
             }
 
-            task.status = WorkerTaskStatus::Leased;
-            task.attempt += 1;
-            task.lease_token = Some(uuid::Uuid::new_v4().to_string());
-            #[allow(clippy::cast_possible_wrap)]
-            let expires = now + chrono::Duration::seconds(lease_seconds as i64);
-            task.lease_expires_at = Some(expires);
-            task.worker_id = worker_id.map(ToOwned::to_owned);
-            task.not_before = None;
-            task.updated_at = now;
-
-            let json = self.encode_worker_task(&task)?;
-            if self
-                .state
-                .compare_and_swap(&key, version, &json, None)
-                .await?
-                == CasResult::Ok
-            {
-                // Keep discovery for the entire active lifetime. A delayed
-                // poll must never delete a later owner's retry entry.
-                leased.push(task);
+            if let Some(next) = page.next_cursor {
+                self.queue_poll_cursors
+                    .lock()
+                    .insert(cursor_key.clone(), next);
+                break;
             }
+            self.queue_poll_cursors.lock().remove(&cursor_key);
+            if !leased.is_empty() || pass + 1 >= max_passes {
+                break;
+            }
+            current_cursor = None;
         }
         Ok(leased)
     }

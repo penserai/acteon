@@ -284,7 +284,7 @@ impl Gateway {
         else {
             return Ok(self.silence_cache_size());
         };
-        let rows = self.state.scan_keys_by_kind(KeyKind::Silence).await?;
+        let rows = self.scan_kind_bounded_for_refresh(KeyKind::Silence).await?;
         self.install_silence_sync_snapshot(rows, ticket).await
     }
 

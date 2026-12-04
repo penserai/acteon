@@ -226,11 +226,7 @@ async fn scans_cannot_overwrite_local_edits_or_publish_changed_remote_versions()
                 refresh(gw.clone(), store.clone(), domain, false).await;
                 // Request another scan after warming the durable observation.
                 bump_sync_version(inner.as_ref(), domain).await.unwrap();
-                let operation = if bounded {
-                    ReadOperation::ScanByKindBounded
-                } else {
-                    ReadOperation::ScanByKind
-                };
+                let operation = ReadOperation::ScanByKindBounded;
                 let (reached, resume) = store
                     .pause_next_read(kind, operation, FaultTiming::After)
                     .unwrap();
@@ -318,11 +314,7 @@ async fn late_scans_cannot_resurrect_locally_deleted_configuration() {
             let key = StateKey::new("ns", "tenant", kind.clone(), "record");
             inner.set(&key, &value.to_string(), None).await.unwrap();
             edit_cache(&gw, domain, "old");
-            let operation = if bounded {
-                ReadOperation::ScanByKindBounded
-            } else {
-                ReadOperation::ScanByKind
-            };
+            let operation = ReadOperation::ScanByKindBounded;
             let (reached, resume) = store
                 .pause_next_read(kind, operation, FaultTiming::After)
                 .unwrap();

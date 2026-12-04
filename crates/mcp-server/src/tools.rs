@@ -413,6 +413,15 @@ pub struct ListRecurringParams {
     /// Optional status filter: "active" or "paused".
     #[serde(default)]
     pub status: Option<String>,
+    /// Maximum number of results (1..=100).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Number of results to skip across pages.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Continuation cursor from the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -584,6 +593,15 @@ pub struct ManageRecurringParams {
     /// Status filter for list (e.g. "active", "paused").
     #[serde(default)]
     pub status: Option<String>,
+    /// Maximum number of results (1..=100) for list.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Number of results to skip across pages for list.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Continuation cursor from the previous page for list.
+    #[serde(default)]
+    pub cursor: Option<String>,
     /// JSON data for create or update operations.
     #[serde(default)]
     pub data: Option<serde_json::Value>,
@@ -699,6 +717,15 @@ pub struct ManageSilencesParams {
     /// Include expired silences in list (defaults to false).
     #[serde(default)]
     pub include_expired: Option<bool>,
+    /// Maximum number of results (1..=100) for list.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Number of results to skip across pages for list.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Continuation cursor from the previous page for list.
+    #[serde(default)]
+    pub cursor: Option<String>,
     /// JSON data for create or update operations.
     #[serde(default)]
     pub data: Option<serde_json::Value>,
@@ -1344,7 +1371,9 @@ impl ActeonMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let filter = RecurringFilter {
             status: p.status,
-            ..Default::default()
+            limit: p.limit,
+            offset: p.offset,
+            cursor: p.cursor,
         };
 
         match self.ops.list_recurring(&filter).await {
@@ -1558,7 +1587,9 @@ impl ActeonMcpServer {
             "list" => {
                 let filter = RecurringFilter {
                     status: p.status,
-                    ..Default::default()
+                    limit: p.limit,
+                    offset: p.offset,
+                    cursor: p.cursor,
                 };
                 match self.ops.list_recurring(&filter).await {
                     Ok(resp) => {
@@ -2099,6 +2130,9 @@ impl ActeonMcpServer {
             "list" => {
                 let query = ListSilencesQuery {
                     include_expired: p.include_expired.unwrap_or(false),
+                    limit: p.limit,
+                    offset: p.offset,
+                    cursor: p.cursor.clone(),
                 };
                 match self.ops.list_silences(&query).await {
                     Ok(resp) => {

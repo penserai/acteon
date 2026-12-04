@@ -520,10 +520,15 @@ pub(crate) async fn resolve_tenant_card(
         let gw = state.gateway.as_ref();
         gw.state_store().clone()
     };
-    let entries = store
-        .scan_keys(namespace, tenant, KeyKind::BusAgentCard, None)
-        .await
-        .map_err(|e| e.to_string())?;
+    let deadline = std::time::Duration::from_secs(2);
+    let page = tokio::time::timeout(
+        deadline,
+        store.scan_keys_page_bounded(namespace, tenant, KeyKind::BusAgentCard, None, None, 100),
+    )
+    .await
+    .map_err(|_| "agent card discovery timed out".to_owned())?
+    .map_err(|e| e.to_string())?;
+    let entries = page.entries;
     let mut cards: Vec<AgentCard> = Vec::with_capacity(entries.len());
     for (_, raw) in entries {
         if let Ok(card) = serde_json::from_str::<AgentCard>(&raw) {

@@ -161,12 +161,15 @@ pub struct ListRecurringParams {
     /// Optional status filter: `"active"`, `"paused"`.
     #[serde(default)]
     pub status: Option<String>,
-    /// Maximum number of results (default: 100).
+    /// Maximum number of results (1..=100; default: 100).
     #[serde(default = "default_limit")]
     pub limit: usize,
-    /// Number of results to skip (default: 0).
+    /// Number of results to skip across pages (default: 0).
     #[serde(default)]
     pub offset: usize,
+    /// Opaque continuation; preserve the original filter, limit, and offset.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 fn default_limit() -> usize {
@@ -208,8 +211,14 @@ pub struct RecurringSummary {
 pub struct ListRecurringResponse {
     /// List of recurring action summaries.
     pub recurring_actions: Vec<RecurringSummary>,
-    /// Total count of results returned.
+    /// Number of results in this page.
     pub count: usize,
+    /// Continue even when this page is empty.
+    pub next_cursor: Option<String>,
+    /// Storage candidates examined within this request's bounded budget.
+    pub examined: usize,
+    /// Whether discovery is advancing legacy index migration.
+    pub index_migration: bool,
 }
 
 /// Full detail response for a single recurring action.
@@ -500,30 +509,6 @@ struct ValidatedCronInput {
     tz_str: String,
 }
 
-/// Validates the per-tenant recurring action limit. Returns an error response
-/// if the limit is reached or if the check itself fails.
-async fn check_tenant_limit(
-    state_store: &dyn acteon_state::StateStore,
-    namespace: &str,
-    tenant: &str,
-    max_actions: usize,
-) -> Result<(), Box<axum::response::Response>> {
-    match state_store
-        .scan_keys(namespace, tenant, KeyKind::RecurringAction, None)
-        .await
-    {
-        Ok(keys) if keys.len() >= max_actions => Err(Box::new(error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            &format!("recurring action limit reached for tenant ({max_actions})"),
-        ))),
-        Err(e) => Err(Box::new(error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("failed to check recurring action limit: {e}"),
-        ))),
-        _ => Ok(()),
-    }
-}
-
 /// Validates cron expression, timezone, and minimum interval. Returns the
 /// parsed cron and timezone on success.
 fn validate_cron_input(
@@ -565,6 +550,7 @@ fn validate_cron_input(
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
+#[allow(clippy::too_many_lines)]
 pub async fn create_recurring(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -576,19 +562,6 @@ pub async fn create_recurring(
     let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
-
-    // Enforce per-tenant limit.
-    let max_actions = state.config.background.max_recurring_actions_per_tenant;
-    if let Err(resp) = check_tenant_limit(
-        state_store.as_ref(),
-        &req.namespace,
-        &req.tenant,
-        max_actions,
-    )
-    .await
-    {
-        return *resp;
-    }
 
     // Validate cron, timezone, and minimum interval.
     let validated = match validate_cron_input(&req.cron_expression, req.timezone.as_deref()) {
@@ -627,12 +600,62 @@ pub async fn create_recurring(
         last_execution_id: None,
     };
 
-    // Save and index.
-    if let Err(e) = save_recurring(state_store.as_ref(), &recurring, enc).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e);
-    }
-    if let Err(e) = index_pending(state_store.as_ref(), &recurring).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    let json = match serde_json::to_string(&recurring) {
+        Ok(j) => j,
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("serialization failed: {e}"),
+            );
+        }
+    };
+    let encoded = if let Some(e) = enc {
+        match e.encrypt_str(&json) {
+            Ok(enc_str) => enc_str,
+            Err(err) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("encryption failed: {err}"),
+                );
+            }
+        }
+    } else {
+        json
+    };
+
+    // Atomically enforce per-tenant limit, persist definition, and index pending.
+    let max_actions = state.config.background.max_recurring_actions_per_tenant;
+    let next_ms = first_execution.map(|dt| dt.timestamp_millis());
+    match acteon_state::create_recurring_atomic(
+        state_store.as_ref(),
+        &recurring.namespace,
+        &recurring.tenant,
+        &recurring.id,
+        &encoded,
+        next_ms,
+        max_actions,
+    )
+    .await
+    {
+        Ok(acteon_state::CreateRecurringOutcome::Created) => {}
+        Ok(acteon_state::CreateRecurringOutcome::LimitReached) => {
+            return error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!("recurring action limit reached for tenant ({max_actions})"),
+            );
+        }
+        Ok(acteon_state::CreateRecurringOutcome::Conflict) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "concurrent recurring action mutation; retry request",
+            );
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("failed to persist recurring action: {e}"),
+            );
+        }
     }
 
     // Record audit event.
@@ -661,11 +684,13 @@ pub async fn create_recurring(
     path = "/v1/recurring",
     tag = "Recurring Actions",
     summary = "List recurring actions",
-    description = "Returns recurring actions filtered by namespace, tenant, and optional status.",
+    description = "Returns one bounded page of recurring actions in the authenticated scope, optionally filtered by status. Follow `next_cursor` even on empty pages, preserving filters, limit, and offset.",
     params(ListRecurringParams),
     responses(
         (status = 200, description = "Recurring action list", body = ListRecurringResponse),
-        (status = 500, description = "Internal server error", body = ErrorResponse),
+        (status = 400, description = "Invalid pagination query", body = ErrorResponse),
+        (status = 403, description = "Scope access denied", body = ErrorResponse),
+        (status = 503, description = "Discovery unavailable", body = ErrorResponse),
     )
 )]
 pub async fn list_recurring(
@@ -679,74 +704,67 @@ pub async fn list_recurring(
     let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
+    let status_filter = params.status.as_deref();
 
-    let results = match state_store
-        .scan_keys(
-            &params.namespace,
-            &params.tenant,
-            KeyKind::RecurringAction,
-            None,
-        )
-        .await
+    let page = match super::catalog_page::scoped_page(
+        state_store.as_ref(),
+        &identity,
+        super::catalog_page::CatalogQuery {
+            kind: KeyKind::RecurringAction,
+            limit: params.limit,
+            offset: params.offset,
+            cursor: params.cursor.as_deref(),
+            filters: serde_json::json!([params.status]),
+        },
+        |key, value| {
+            // Transient worker claim leases share KeyKind::RecurringAction;
+            // skip them cleanly without surfacing a 503.
+            if acteon_state::is_recurring_claim_key(key) {
+                return Ok(None);
+            }
+            let data = if let Some(e) = enc {
+                e.decrypt_str(value).map_err(|err| {
+                    acteon_state::StateError::Backend(format!(
+                        "failed to decrypt recurring action: {err}"
+                    ))
+                })?
+            } else {
+                value.to_owned()
+            };
+            let rec: RecurringAction = serde_json::from_str(&data)
+                .map_err(|err| acteon_state::StateError::Serialization(err.to_string()))?;
+            Ok(Some(rec))
+        },
+        |opt| {
+            opt.as_ref().is_some_and(|rec| match status_filter {
+                Some("active") => rec.enabled,
+                Some("paused") => !rec.enabled,
+                _ => true,
+            })
+        },
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!(ErrorResponse {
-                    error: e.to_string(),
-                })),
-            )
-                .into_response();
-        }
+        Ok(page) => page,
+        Err(response) => return response,
     };
 
-    let status_filter = params.status.as_deref();
-    let mut actions: Vec<RecurringSummary> = Vec::new();
-    let mut skipped = 0usize;
-
-    for (_key, value) in results {
-        let data = if let Some(e) = enc {
-            e.decrypt_str(&value).unwrap_or(value)
-        } else {
-            value
-        };
-        let Ok(rec) = serde_json::from_str::<RecurringAction>(&data) else {
-            continue;
-        };
-
-        // Apply status filter.
-        if let Some(filter) = status_filter {
-            let matches = match filter {
-                "active" => rec.enabled,
-                "paused" => !rec.enabled,
-                _ => true,
-            };
-            if !matches {
-                continue;
-            }
-        }
-
-        // Offset-based pagination.
-        if skipped < params.offset {
-            skipped += 1;
-            continue;
-        }
-
-        if actions.len() >= params.limit {
-            break;
-        }
-
-        actions.push(recurring_to_summary(&rec));
-    }
-
-    let count = actions.len();
+    let recurring_actions: Vec<RecurringSummary> = page
+        .entries
+        .iter()
+        .flatten()
+        .map(recurring_to_summary)
+        .collect();
+    let count = recurring_actions.len();
     (
         StatusCode::OK,
-        Json(serde_json::json!(ListRecurringResponse {
-            recurring_actions: actions,
+        Json(ListRecurringResponse {
+            recurring_actions,
             count,
-        })),
+            next_cursor: page.next_cursor,
+            examined: page.examined,
+            index_migration: page.index_migration,
+        }),
     )
         .into_response()
 }
@@ -1053,24 +1071,34 @@ pub async fn delete_recurring(
         }
     };
 
-    // Remove from timeout index.
-    let _ = remove_pending(state_store.as_ref(), &params.namespace, &params.tenant, &id).await;
-
-    // Remove from state store.
-    let key = StateKey::new(
-        params.namespace.as_str(),
-        params.tenant.as_str(),
-        KeyKind::RecurringAction,
+    // Atomically delete definition, decrement scope counter, and remove pending index.
+    match acteon_state::delete_recurring_atomic(
+        state_store.as_ref(),
+        &params.namespace,
+        &params.tenant,
         &id,
-    );
-    if let Err(e) = state_store.delete(&key).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!(ErrorResponse {
-                error: e.to_string(),
-            })),
-        )
-            .into_response();
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!(ErrorResponse {
+                    error: format!("recurring action not found: {id}"),
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!(ErrorResponse {
+                    error: e.to_string(),
+                })),
+            )
+                .into_response();
+        }
     }
 
     // Record audit event.

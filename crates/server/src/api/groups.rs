@@ -54,14 +54,32 @@ impl From<&EventGroup> for GroupSummary {
     }
 }
 
+const fn default_groups_limit() -> usize {
+    100
+}
+
+/// Query parameters for `GET /v1/groups`.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct ListGroupsParams {
+    /// Maximum number of groups to return (1..=100; default: 100).
+    #[serde(default = "default_groups_limit")]
+    pub limit: usize,
+    /// Continuation cursor (`group_key` of the last returned group).
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
 /// Response for listing groups.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ListGroupsResponse {
-    /// List of groups.
+    /// List of groups in this page.
     pub groups: Vec<GroupSummary>,
-    /// Total number of active groups.
+    /// Total number of visible active groups.
     #[schema(example = 10)]
     pub total: usize,
+    /// Continuation cursor for the next page, if more groups remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Response for getting a single group.
@@ -106,6 +124,7 @@ pub struct FlushGroupResponse {
 pub async fn list_groups(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
+    axum::extract::Query(params): axum::extract::Query<ListGroupsParams>,
 ) -> Result<impl IntoResponse, ServerError> {
     // Check role permission.
     if !identity.role.has_permission(Permission::AuditRead) {
@@ -113,6 +132,14 @@ pub async fn list_groups(
             StatusCode::FORBIDDEN,
             Json(serde_json::json!(ErrorResponse {
                 error: "insufficient permissions".into(),
+            })),
+        ));
+    }
+    if !(1..=100).contains(&params.limit) {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!(ErrorResponse {
+                error: "limit must be between 1 and 100".into(),
             })),
         ));
     }
@@ -125,7 +152,7 @@ pub async fn list_groups(
 
     // Tenant authorization: only surface groups the caller's grants cover
     // (hierarchical). Prevents cross-tenant enumeration of event groups.
-    let pending: Vec<_> = pending
+    let mut visible: Vec<_> = pending
         .into_iter()
         .filter(|g| identity.can_manage_scope(&g.tenant, &g.namespace))
         .collect();
@@ -134,12 +161,35 @@ pub async fn list_groups(
     let total = if identity.allowed_tenants().is_none() {
         active_total
     } else {
-        pending.len()
+        visible.len()
     };
 
-    let groups: Vec<GroupSummary> = pending.iter().map(GroupSummary::from).collect();
+    // Deterministic key ordering for cursor continuation.
+    visible.sort_by(|a, b| a.group_key.cmp(&b.group_key));
+    let filtered: Vec<_> = match params.cursor.as_deref() {
+        Some(after) => visible
+            .into_iter()
+            .filter(|g| g.group_key.as_str() > after)
+            .collect(),
+        None => visible,
+    };
+    let has_more = filtered.len() > params.limit;
+    let page: Vec<GroupSummary> = filtered
+        .iter()
+        .take(params.limit)
+        .map(GroupSummary::from)
+        .collect();
+    let next_cursor = if has_more {
+        page.last().map(|g| g.group_key.clone())
+    } else {
+        None
+    };
 
-    let response = ListGroupsResponse { groups, total };
+    let response = ListGroupsResponse {
+        groups: page,
+        total,
+        next_cursor,
+    };
 
     Ok((StatusCode::OK, Json(serde_json::json!(response))))
 }

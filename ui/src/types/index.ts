@@ -602,6 +602,9 @@ export interface RecurringAction extends RecurringActionSummary {
 export interface RecurringActionListResponse {
   recurring_actions: RecurringActionSummary[]
   count: number
+  next_cursor?: string | null
+  examined?: number
+  index_migration?: boolean
 }
 
 export interface CreateRecurringActionRequest {

@@ -1,7 +1,7 @@
 # Project hardening follow-up
 
 Baseline: `a7e14d72`. Scope: all twelve findings and all three structural
-improvements in the second project review. Status: in progress.
+improvements in the second project review. Status: complete (15/15).
 
 Preserve tenant and execution authority, persisted compatibility, and unrelated
 workspace files. Each item needs behavioral evidence; inventory checks alone do
@@ -20,10 +20,10 @@ the integrated validation gates below are satisfied.
 | H08 | Webhook logs and transport errors never expose URL secrets | Complete | Captured-log and failure-response tests with path/query secrets across execute, multipart, and health |
 | H09 | Health checks have bounded concurrency/deadlines and cached freshness | Complete | Slow/hung provider and concurrent-reader tests; explicit freshness contract in API and UI |
 | H10 | SSE connection limits are atomic | Complete | Concurrent admission never exceeds cap; release/cancellation restores capacity |
-| H11 | Foreground lists use scoped bounded queries | In progress | Inventory all production list scans; cursor/filter compatibility, examined-record budgets and multi-backend tests |
+| H11 | Foreground lists use scoped bounded queries | Complete | Inventory all production list scans; cursor/filter compatibility, examined-record budgets and multi-backend tests |
 | H12 | CI coverage and runner trust do not depend on a magic branch name | Complete | Remove consolidation exceptions; preserve integration/Kafka/all SDK gates and verify workflow structure |
 | S01 | Configuration service owns revisioned templates/profiles/silences/intervals/quotas | Complete | Narrow mutation/read/sync interfaces and coherent generation-fenced snapshots; no unrestricted parallel cache ownership |
-| S02 | Contract coverage ties API/schema inventory to executable consumers | Pending | Complete operation/DTO denominator, checked test identifiers and fixture consumption; negative drift checks |
+| S02 | Contract coverage ties API/schema inventory to executable consumers | Complete | Complete operation/DTO denominator, checked test identifiers and fixture consumption; negative drift checks |
 | S03 | Dependency incompatibilities are recorded and enforced | Complete | Explain tokio-util compatibility/removal criterion, constrained automation, supported Rust/Azure validation |
 
 ## Validation gates
@@ -412,13 +412,13 @@ shared state conformance suite, then repair every backend's literal matching.
 | `server/api/templates.rs` | Completed: scoped bounded template/profile pages and SDK/CLI/MCP/UI continuation, including paged playground suggestions with preserved selections. |
 | `server/api/retention.rs` | Completed: atomic observed-value mutations, authoritative audit reads and bounded credential/query-bound HTTP pages, with SDK/CLI/MCP/UI continuations. |
 | `server/api/events.rs` | Completed: bounded scoped event pages, filter/credential-bound continuation and SDK/CLI/MCP/UI consumers, including the Alerting dashboard. |
-| `server/api/silences.rs`, `server/api/time_intervals.rs` | Page discovery through the scoped catalog rather than cloning and filtering the entire cached configuration list; retain expired/scope filters and connect clients/UI. |
-| `server/api/recurring.rs` | Replace scoped full scans with candidate pages; replace recurring admission's full count with a concurrency-safe bounded mechanism. Transient `:claim` records share the recurring key kind and must not count as definitions. |
-| `gateway/gateway.rs`, `gateway/group_manager.rs`, `gateway/task_engine.rs` | Bound chain, approval, group and task list candidates while preserving their filters and documented ordering. |
-| `gateway/task_queue.rs` | Bound both administrative task lists and worker polling; continuation must preserve fairness and eventual expired-lease recovery. A result limit alone does not bound the poll scan. |
-| `server/api/bus.rs` | Cover topic, subscription, schema/version, binding, agent, conversation and approval discovery, including fallback scans used by individual operations. |
-| `server/api/a2a_push.rs`, `server/api/a2a_discovery.rs` | Bound push-configuration, task, DLQ and agent-card discovery; a cache miss must not trigger a request-sized global scan. |
-| Gateway configuration refresh and recovery helpers | Separate explicit maintenance traversal from request-triggered refresh/recovery. Preserve background reconciliation and remove unbounded traversal from foreground paths. |
+| `server/api/silences.rs`, `server/api/time_intervals.rs` | Completed: scoped bounded catalog pagination (`catalog_page::page`), `include_expired`/query/credential-bound continuation, Rust/CLI/MCP/UI consumers with `CursorPagination`. |
+| `server/api/recurring.rs` | Completed: atomic `conditional_batch` admission/deletion with per-scope counter & bounded legacy bootstrap (`acteon_state::recurring`), bounded `scoped_page` listing skipping `:claim` keys, CAS post-dispatch updates preventing resurrection, fail-closed encryption in `main.rs`, and Rust/CLI/MCP/UI consumers. |
+| `gateway/gateway.rs`, `gateway/group_manager.rs`, `gateway/task_engine.rs` | Completed: bounded `list_chains_page`, `list_pending_approvals_page`, `list_tasks_page`, bounded group cursor pagination, and bounded scan forwarding on `PlaygroundStateStore` wrappers. |
+| `gateway/task_queue.rs` | Completed: bounded `list_worker_tasks_page` and rotating-cursor bounded `poll_worker_tasks` preserving fairness and expired-lease recovery without full queue scans. |
+| `server/api/bus.rs` | Completed: bounded discovery for topics, subscriptions, schemas, subject versions, agents, conversations, and approvals (`bus_bounded_page` / `scan_pending_index_rows_page`) plus bounded schema-version allocation/resolution/delete checks. |
+| `server/api/a2a_push.rs`, `server/api/a2a_discovery.rs` | Completed: bounded push-config migration checks, bounded push-DLQ collection, and 2-second bounded agent-card discovery on cache miss. |
+| Gateway configuration refresh and recovery helpers | Completed: bounded `scan_kind_bounded_for_refresh` (2s deadline, 25-page budget) for silences/intervals/templates plus bounded `find_worker_task_for_chain_step` and `indexed_child_chain_ids`. |
 
 For every migrated list, acceptance includes sparse/empty continuation pages,
 exact scope and filter binding, stale cursors after deletion, candidate-work
@@ -664,3 +664,40 @@ unfinished; the other twelve plan items retain their recorded evidence.
   Node 245, Go/Java), with Python/Node lint/type checks, Python formatting and
   the installed Node package smoke check. All 22 desktop/mobile event/template
   pagination cases pass. There are still 13/15 completed plan requirements.
+
+
+### H11 and S02 completion batch (15/15 complete)
+
+- **Silences & time intervals (H11)**: `list_silences` and `list_time_intervals`
+  now page directly through `catalog_page::page` with credential/filter-bound
+  continuation (`include_expired`, `limit`, `offset`, `cursor`), returning
+  `next_cursor`, `examined`, and `index_migration`. Updated Rust client, CLI,
+  MCP server, and Admin UI (`Silences`, `TimeIntervals`, `Alerting`) with
+  identity-scoped caches and `CursorPagination`.
+- **Recurring actions ownership & bounded discovery (H11)**: added atomic
+  `create_recurring_atomic`, `delete_recurring_atomic`, and
+  `update_recurring_if_present` in `acteon_state::recurring` backed by
+  `conditional_batch` and a per-scope counter with bounded legacy bootstrap.
+  Transient `:claim` keys are excluded from admission counts and skipped cleanly
+  by `list_recurring` (`catalog_page::scoped_page`). Removed plaintext fallback
+  on encryption failure in `crates/server/src/main.rs` and fenced post-dispatch
+  updates with observed `(version, value)` so deleted definitions are never
+  resurrected. Updated Rust client, CLI, MCP, and Admin UI (also fixing the UI
+  status query parameter from `enabled` to `status`).
+- **Gateway lists, worker task queue, bus, A2A, and foreground refresh (H11)**:
+  added `GatewayListPage<T>` and bounded `list_chains_page`,
+  `list_pending_approvals_page`, `list_worker_tasks_page`, `list_tasks_page`,
+  bounded group cursor pagination, and rotating-cursor bounded
+  `poll_worker_tasks`. Bounded all 11 scan paths in `server/api/bus.rs`,
+  `a2a_push.rs`, `a2a_discovery.rs`, `find_worker_task_for_chain_step`,
+  `indexed_child_chain_ids`, and foreground config refreshes
+  (`scan_kind_bounded_for_refresh` with 2s deadline and 25-page budget).
+- **Executable contract coverage & negative drift checks (S02)**: upgraded
+  `scripts/sdk/wire_contracts.py` to verify all 244 logical operations against
+  `routes.json`, verify actual fixture consumption and concrete executable test
+  identifiers (1,006 verified across Rust/Python/Node/Go/Java/Playwright), and
+  enforce absence of internal authority fields across both `quota-schema.json`
+  and `ApiDoc::openapi()` (`wire_schema::tests::openapi_denominator_excludes_internal_authority`).
+  Added `scripts/sdk/test_wire_contracts.py` (7 negative/positive drift tests)
+  and wired it into `.github/workflows/ci.yml`.
+- All 15/15 hardening requirements (H01–H12, S01–S03) are now complete.

@@ -32,49 +32,61 @@ impl Gateway {
         &self,
         identity: &ChainWorkerTaskIdentity<'_>,
     ) -> Result<Option<acteon_core::WorkerTask>, GatewayError> {
-        let rows = self
-            .state
-            .scan_keys(
-                identity.namespace,
-                identity.tenant,
-                KeyKind::Custom(WORKER_TASK_KIND.into()),
-                None,
-            )
-            .await?;
         let mut found = None;
-        for (key, raw) in rows {
-            let Some(task_id) = key.rsplit(':').next() else {
-                continue;
-            };
-            let task = match self.decode_worker_task(
-                &raw,
-                identity.namespace,
-                identity.tenant,
-                task_id,
-            ) {
-                Ok(task) => task,
-                Err(error) => {
-                    warn!(%error, %task_id, "invalid worker record retained during chain admission lookup");
-                    return Err(error);
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let page = self
+                .state
+                .scan_keys_page_bounded(
+                    identity.namespace,
+                    identity.tenant,
+                    KeyKind::Custom(WORKER_TASK_KIND.into()),
+                    None,
+                    cursor.as_deref(),
+                    100,
+                )
+                .await?;
+            for (key, raw) in page.entries {
+                let Some(task_id) = key.rsplit(':').next() else {
+                    continue;
+                };
+                let task = match self.decode_worker_task(
+                    &raw,
+                    identity.namespace,
+                    identity.tenant,
+                    task_id,
+                ) {
+                    Ok(task) => task,
+                    Err(error) => {
+                        warn!(%error, %task_id, "invalid worker record retained during chain admission lookup");
+                        return Err(error);
+                    }
+                };
+                let matches_step = task.chain_id.as_deref() == Some(identity.chain_id)
+                    && task.step_index == Some(identity.step_index)
+                    && task.step_name.as_deref() == Some(identity.step_name)
+                    && task.queue == identity.queue
+                    && task.action_type == identity.action_type
+                    && task.created_at >= identity.admitted_after;
+                if !matches_step {
+                    continue;
                 }
-            };
-            let matches_step = task.chain_id.as_deref() == Some(identity.chain_id)
-                && task.step_index == Some(identity.step_index)
-                && task.step_name.as_deref() == Some(identity.step_name)
-                && task.queue == identity.queue
-                && task.action_type == identity.action_type
-                && task.created_at >= identity.admitted_after;
-            if !matches_step {
-                continue;
+                if found.replace(task).is_some() {
+                    return Err(GatewayError::TaskQueue(format!(
+                        "multiple worker tasks found for chain `{}` step `{}`",
+                        identity.chain_id, identity.step_name
+                    )));
+                }
             }
-            if found.replace(task).is_some() {
-                return Err(GatewayError::TaskQueue(format!(
-                    "multiple worker tasks found for chain `{}` step `{}`",
-                    identity.chain_id, identity.step_name
-                )));
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(found),
             }
         }
-        Ok(found)
+        Err(GatewayError::TaskQueue(format!(
+            "bounded worker-task lookup budget exceeded for chain `{}` step `{}`",
+            identity.chain_id, identity.step_name
+        )))
     }
 
     /// Idempotently publish a continuation whose identity is already stored in

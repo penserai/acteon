@@ -162,11 +162,20 @@ pub struct PollQueueRequest {
     pub worker_id: Option<String>,
 }
 
-/// Response for a queue poll.
+/// Response for a queue poll or bounded task listing.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PollQueueResponse {
-    /// Leased tasks (empty when the queue has no leasable tasks).
+    /// Leased or listed tasks.
     pub tasks: Vec<WorkerTaskDto>,
+    /// Continuation cursor for paginated task listings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// Candidate rows examined (populated on list queries).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub examined: Option<usize>,
+    /// Whether discovery is advancing legacy index migration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_migration: Option<bool>,
 }
 
 /// Request body for extending a task lease.
@@ -226,6 +235,10 @@ fn default_true() -> bool {
     true
 }
 
+const fn default_task_limit() -> usize {
+    100
+}
+
 /// Namespace/tenant (and optional status) query for task reads.
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct TaskQueryParams {
@@ -238,6 +251,12 @@ pub struct TaskQueryParams {
     /// Optional status filter (`pending`, `leased`, `completed`, `failed`,
     /// `cancelled`).
     pub status: Option<String>,
+    /// Maximum number of candidate entries to examine (1..=100; default: 100).
+    #[serde(default = "default_task_limit")]
+    pub limit: usize,
+    /// Opaque continuation cursor from the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// `POST /v1/queues/{queue}/tasks` -- enqueue a task.
@@ -325,6 +344,9 @@ pub async fn poll_queue(
             StatusCode::OK,
             Json(PollQueueResponse {
                 tasks: tasks.iter().map(WorkerTaskDto::from).collect(),
+                next_cursor: None,
+                examined: None,
+                index_migration: None,
             }),
         )
             .into_response(),
@@ -520,16 +542,35 @@ pub async fn list_tasks(
     if !identity.can_manage_scope(&params.tenant, &params.namespace) {
         return tenant_forbidden(&params.namespace, &params.tenant);
     }
+    if !(1..=100).contains(&params.limit) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "limit must be between 1 and 100".into(),
+            }),
+        )
+            .into_response();
+    }
     let status = params.status.as_deref().and_then(parse_status);
     let gw = state.gateway.as_ref();
     match gw
-        .list_worker_tasks(&params.namespace, &params.tenant, Some(&queue), status)
+        .list_worker_tasks_page(
+            &params.namespace,
+            &params.tenant,
+            Some(&queue),
+            status,
+            params.cursor.as_deref(),
+            params.limit,
+        )
         .await
     {
-        Ok(tasks) => (
+        Ok(page) => (
             StatusCode::OK,
             Json(PollQueueResponse {
-                tasks: tasks.iter().map(WorkerTaskDto::from).collect(),
+                tasks: page.entries.iter().map(WorkerTaskDto::from).collect(),
+                next_cursor: page.next_cursor,
+                examined: Some(page.examined),
+                index_migration: Some(page.index_migration),
             }),
         )
             .into_response(),

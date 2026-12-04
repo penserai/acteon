@@ -80,4 +80,35 @@ mod tests {
         assert!(!encoded.contains("history_retention"));
         assert!(!encoded.contains("CallerIdentity"));
     }
+
+    #[test]
+    fn openapi_denominator_excludes_internal_authority() {
+        let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI serializes");
+        let schemas = document["components"]["schemas"]
+            .as_object()
+            .expect("OpenAPI has component schemas");
+        assert!(
+            schemas.len() >= 200,
+            "expected complete OpenAPI DTO denominator (>=200 schemas), got {}",
+            schemas.len()
+        );
+        let paths = document["paths"].as_object().expect("OpenAPI has paths");
+        assert!(
+            paths.len() >= 150,
+            "expected OpenAPI path denominator (>=150 paths), got {}",
+            paths.len()
+        );
+        let encoded = serde_json::to_string(schemas).unwrap();
+        for forbidden in [
+            "history_retention",
+            "CallerIdentity",
+            "ApprovalKey",
+            "permit_secret",
+        ] {
+            assert!(
+                !encoded.contains(forbidden),
+                "internal authority `{forbidden}` leaked into OpenAPI component schemas"
+            );
+        }
+    }
 }
