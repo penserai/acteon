@@ -15,7 +15,7 @@ fn key(store: &DynamoStateStore, key: &StateKey) -> HashMap<String, AttributeVal
 }
 
 impl DynamoStateStore {
-    async fn observed_attribute(
+    pub(super) async fn observed_attribute(
         &self,
         row: ObservedValue<'_>,
     ) -> Result<Option<AttributeValue>, StateError> {
@@ -120,17 +120,7 @@ impl DynamoStateStore {
         let result = transaction.send().await;
         match result {
             Ok(_) => Ok(true),
-            Err(error) => {
-                let error = error.into_service_error();
-                if let aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::TransactionCanceledException(cancelled) = &error {
-                    let reasons = cancelled.cancellation_reasons();
-                    if reasons.iter().any(|reason| reason.code() == Some("ConditionalCheckFailed"))
-                        && reasons.iter().all(|reason| matches!(reason.code(), None | Some("None" | "ConditionalCheckFailed"))) {
-                        return Ok(false);
-                    }
-                }
-                Err(StateError::Backend(error.to_string()))
-            }
+            Err(error) => super::batch::transaction_error(&error.into_service_error()),
         }
     }
 }

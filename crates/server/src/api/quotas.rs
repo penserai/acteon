@@ -269,30 +269,6 @@ fn quota_state_key(id: &str) -> StateKey {
     crate::quota_operations::policy_key(id)
 }
 
-/// Build a [`StateKey`] for the `namespace:tenant` → policy-ID(s) index.
-///
-/// This secondary index enables O(1) lookups by `(namespace, tenant)` in
-/// both the API (for duplicate detection) and the gateway cold path.
-/// Since Phase 3, the value is a JSON array of policy IDs so that
-/// generic + per-provider policies for the same tenant can coexist.
-fn quota_index_key(namespace: &str, tenant: &str) -> StateKey {
-    crate::quota_operations::index_key(namespace, tenant)
-}
-
-/// Read the list of policy IDs stored at a quota index key.
-///
-/// Accepts both the current format (JSON array of IDs) and the
-/// pre-Phase-3 format (bare UUID string), returning an empty
-/// `Vec` when the index key is absent.
-async fn read_quota_index(
-    state_store: &dyn acteon_state::StateStore,
-    idx_key: &StateKey,
-) -> Result<Vec<String>, String> {
-    crate::quota_operations::read_index(state_store, idx_key)
-        .await
-        .map_err(|error| error.to_string())
-}
-
 /// Load a [`QuotaPolicy`] from the state store by ID via direct key lookup.
 async fn load_quota(
     state_store: &dyn acteon_state::StateStore,
@@ -301,33 +277,6 @@ async fn load_quota(
     crate::quota_operations::load(state_store, id)
         .await
         .map_err(|error| error.to_string())
-}
-
-/// Find another policy with the same enforcement scope.
-async fn find_duplicate_quota_scope(
-    state_store: &dyn acteon_state::StateStore,
-    policy: &QuotaPolicy,
-) -> Result<Option<String>, String> {
-    let ids = read_quota_index(
-        state_store,
-        &quota_index_key(&policy.namespace, &policy.tenant),
-    )
-    .await?;
-    for candidate_id in ids {
-        if candidate_id == policy.id {
-            continue;
-        }
-        let Some(candidate) = load_quota(state_store, &candidate_id).await? else {
-            continue;
-        };
-        if candidate.provider == policy.provider
-            && candidate.principal == policy.principal
-            && candidate.per_principal == policy.per_principal
-        {
-            return Ok(Some(candidate_id));
-        }
-    }
-    Ok(None)
 }
 
 fn apply_quota_update(policy: &mut QuotaPolicy, req: &UpdateQuotaRequest) -> Result<(), String> {
@@ -350,7 +299,18 @@ fn apply_quota_update(policy: &mut QuotaPolicy, req: &UpdateQuotaRequest) -> Res
         policy.description = Some(description.clone());
     }
     if let Some(ref labels) = req.labels {
+        let source_key = acteon_state::quotas::STATIC_SOURCE_LABEL_KEY;
+        let source = policy.labels.get(source_key).cloned();
+        if labels
+            .get(source_key)
+            .is_some_and(|value| Some(value) != source.as_ref())
+        {
+            return Err("the _source quota label is read-only".into());
+        }
         policy.labels.clone_from(labels);
+        if let Some(source) = source {
+            policy.labels.insert(source_key.into(), source);
+        }
     }
     policy.validate_scope()
 }
@@ -479,6 +439,15 @@ pub async fn create_quota(
             "max_actions must be greater than 0",
         );
     }
+    if req
+        .labels
+        .contains_key(acteon_state::quotas::STATIC_SOURCE_LABEL_KEY)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "the _source quota label is reserved for static configuration",
+        );
+    }
 
     let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
@@ -507,16 +476,17 @@ pub async fn create_quota(
         let status = match error {
             crate::quota_operations::QuotaMutationError::Conflict(_) => StatusCode::CONFLICT,
             crate::quota_operations::QuotaMutationError::Invalid(_) => StatusCode::BAD_REQUEST,
-            crate::quota_operations::QuotaMutationError::Internal(_) => {
+            crate::quota_operations::QuotaMutationError::Store(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
         return error_response(status, &error.to_string());
     }
 
-    // Register in gateway (uses interior mutability via RwLock).
+    // Reload the whole scope on the next dispatch, including policies that
+    // this replica has not warmed yet. Fence any older lookup in flight.
     let gw = state.gateway.as_ref();
-    gw.set_quota_policy(policy.clone());
+    gw.invalidate_quota_scope(&policy.namespace, &policy.tenant);
 
     let resp = policy_to_response(&policy, None);
     (StatusCode::CREATED, Json(serde_json::json!(resp))).into_response()
@@ -683,6 +653,7 @@ pub async fn get_quota(
         (status = 400, description = "Validation error", body = ErrorResponse),
         (status = 422, description = "Unknown or immutable update field"),
         (status = 404, description = "Not found", body = ErrorResponse),
+        (status = 409, description = "Concurrent mutation or enforcement scope conflict", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
@@ -722,32 +693,23 @@ pub async fn update_quota(
         if let Err(error) = apply_quota_update(&mut policy, &req) {
             return error_response(StatusCode::BAD_REQUEST, &error);
         }
-        match find_duplicate_quota_scope(state_store.as_ref(), &policy).await {
-            Ok(Some(existing_id)) => {
-                return error_response(
-                    StatusCode::CONFLICT,
-                    &format!("quota policy scope conflicts with existing policy {existing_id}"),
-                );
-            }
-            Ok(None) => {}
-            Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
-        }
         policy.updated_at = Utc::now();
-        let data = match serde_json::to_string(&policy) {
-            Ok(data) => data,
-            Err(error) => {
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
-            }
-        };
-        match state_store
-            .compare_and_swap(&key, version, &data, None)
-            .await
+        match crate::quota_operations::replace_observed(
+            state_store.as_ref(),
+            &policy,
+            &raw,
+            version,
+        )
+        .await
         {
-            Ok(acteon_state::CasResult::Ok) => {
+            Ok(true) => {
                 committed = Some(policy);
                 break;
             }
-            Ok(acteon_state::CasResult::Conflict { .. }) => {}
+            Ok(false) => {}
+            Err(crate::quota_operations::QuotaMutationError::Conflict(message)) => {
+                return error_response(StatusCode::CONFLICT, &message);
+            }
             Err(error) => {
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
             }
@@ -760,9 +722,9 @@ pub async fn update_quota(
         );
     };
 
-    // Update gateway (uses interior mutability via RwLock).
+    // Reload the complete bucket through the configuration owner.
     let gw = state.gateway.as_ref();
-    gw.set_quota_policy(policy.clone());
+    gw.invalidate_quota_scope(&policy.namespace, &policy.tenant);
 
     let resp = policy_to_response(&policy, None);
     (StatusCode::OK, Json(serde_json::json!(resp))).into_response()
@@ -833,9 +795,9 @@ pub async fn delete_quota(
         }
     };
 
-    // Canonical and secondary-index persistence are now gone, so remove the
-    // runtime projection.
-    gw.remove_quota_policy_by_id(&deleted.namespace, &deleted.tenant, &id);
+    // Canonical record and index membership were removed atomically; retain the
+    // empty index's version and remove the runtime projection.
+    gw.invalidate_quota_scope(&deleted.namespace, &deleted.tenant);
 
     StatusCode::NO_CONTENT.into_response()
 }

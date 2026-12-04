@@ -9,7 +9,7 @@ use tracing::{info, instrument, warn};
 use acteon_core::{Action, ActionOutcome};
 
 use crate::error::GatewayError;
-use crate::gateway::{CachedPolicy, Gateway};
+use crate::gateway::Gateway;
 
 /// Per-policy state tracked during a single `check_quota` call so
 /// that the winner can be picked after every counter has been
@@ -73,60 +73,22 @@ impl Gateway {
         principal: Option<&str>,
         only_provider_scoped: bool,
     ) -> Result<Option<ActionOutcome>, GatewayError> {
-        const CACHE_TTL_SECS: i64 = 60;
-
         // Internal re-dispatch accounting is selected by a trusted gateway
         // entry point. Caller-controlled payload fields cannot bypass quotas.
 
-        let bucket_key = format!("{}:{}", action.namespace, action.tenant);
         let now = self.clock.now();
-
-        // 1. Check in-memory cache with a 60-second TTL to ensure we eventually
-        //    see updates made on other instances.
-        let cached = {
-            let map = self.quota_policies.read();
-            map.get(&bucket_key).cloned()
-        };
-
-        let bucket_policies: Vec<acteon_core::QuotaPolicy> = if let Some(c) = cached
-            && (now - c.cached_at).num_seconds() < CACHE_TTL_SECS
+        let bucket_policies = match self
+            .configuration
+            .quotas
+            .load(self.state.as_ref(), &action.namespace, &action.tenant, now)
+            .await
         {
-            c.policies
-        } else {
-            // Cold path: fetch from state store. We fail-open if the store
-            // is down to protect system availability.
-            let found = match self
-                .load_quota_from_state_store(&action.namespace, &action.tenant)
-                .await
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    warn!(error = %e, "quota policy lookup failed (fail-open)");
-                    return Ok(None);
-                }
-            };
-
-            if found.is_empty() {
-                // Empty cache entry — still mark as warmed so we don't
-                // hammer the state store for every dispatch.
-                self.quota_policies.write().insert(
-                    bucket_key.clone(),
-                    CachedPolicy {
-                        policies: Vec::new(),
-                        cached_at: now,
-                    },
-                );
+            Ok(policies) => policies,
+            Err(acteon_state::quotas::QuotaMutationError::Store(error)) => {
+                warn!(error = %error, "quota policy lookup failed (fail-open)");
                 return Ok(None);
             }
-
-            let cached = CachedPolicy {
-                policies: found.clone(),
-                cached_at: now,
-            };
-            self.quota_policies
-                .write()
-                .insert(bucket_key.clone(), cached);
-            found
+            Err(error) => return Err(GatewayError::Configuration(error.to_string())),
         };
 
         // Filter to policies that actually apply to this dispatch.
@@ -436,90 +398,5 @@ impl Gateway {
                 None
             }
         }
-    }
-
-    /// Load every quota policy registered for `namespace:tenant`
-    /// from the state store.
-    ///
-    /// Cold-path fallback used by [`check_quota`](Self::check_quota)
-    /// when no in-memory policies are found, enabling cross-instance
-    /// visibility without requiring a restart.
-    ///
-    /// The index key `idx:{namespace}:{tenant}` stores a JSON array
-    /// of policy IDs so a single get + N gets loads the whole bucket
-    /// without scanning the store. For backward compatibility with
-    /// pre-Phase-3 records, a bare (non-JSON) UUID is also accepted
-    /// and treated as a single-element array.
-    async fn load_quota_from_state_store(
-        &self,
-        namespace: &str,
-        tenant: &str,
-    ) -> Result<Vec<acteon_core::QuotaPolicy>, GatewayError> {
-        let idx_suffix = format!("idx:{namespace}:{tenant}");
-        let idx_key = acteon_state::StateKey::new(
-            "_system",
-            "_quotas",
-            acteon_state::KeyKind::Quota,
-            &idx_suffix,
-        );
-        let Some(raw) = self.state.get(&idx_key).await? else {
-            return Ok(Vec::new());
-        };
-
-        let all_ids: Vec<String> = match serde_json::from_str::<Vec<String>>(&raw) {
-            Ok(ids) => ids,
-            Err(_) => vec![raw], // legacy: bare policy ID
-        };
-
-        // Cap the fan-out at MAX_POLICIES_PER_BUCKET *before* issuing
-        // any state-store gets. The API write path enforces the same
-        // cap, so reaching this branch implies a malicious or
-        // corrupted index — fetching every ID concurrently would turn
-        // an oversized index into an unbounded state-store burst.
-        let capped = all_ids.len() > acteon_core::MAX_POLICIES_PER_BUCKET;
-        let policy_ids: Vec<String> = all_ids
-            .into_iter()
-            .take(acteon_core::MAX_POLICIES_PER_BUCKET)
-            .collect();
-        if capped {
-            warn!(
-                namespace = %namespace,
-                tenant = %tenant,
-                cap = acteon_core::MAX_POLICIES_PER_BUCKET,
-                "quota index exceeds per-tenant policy cap; ignoring trailing IDs before fetch"
-            );
-        }
-
-        let mut fetch_futures = Vec::with_capacity(policy_ids.len());
-        for id in &policy_ids {
-            let policy_key =
-                acteon_state::StateKey::new("_system", "_quotas", acteon_state::KeyKind::Quota, id);
-            let state = self.state.clone();
-            fetch_futures.push(async move { (id.clone(), state.get(&policy_key).await) });
-        }
-
-        let results = futures::future::join_all(fetch_futures).await;
-        let mut policies = Vec::with_capacity(policy_ids.len());
-
-        for (id, res) in results {
-            let Some(data) = res? else {
-                continue;
-            };
-
-            let policy = serde_json::from_str::<acteon_core::QuotaPolicy>(&data)
-                .map_err(|e| GatewayError::Configuration(e.to_string()))?;
-
-            if let Err(e) = policy.validate_scope() {
-                warn!(
-                    policy_id = %id,
-                    error = %e,
-                    "skipping invalid quota policy loaded from state store"
-                );
-                continue;
-            }
-
-            policies.push(policy);
-        }
-        Ok(policies)
     }
 }

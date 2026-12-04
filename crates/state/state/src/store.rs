@@ -59,6 +59,22 @@ impl From<BoundedStateScanPage> for StateScanPage {
 /// Implementations must be `Send + Sync` and safe for concurrent access.
 #[async_trait]
 pub trait StateStore: Send + Sync {
+    /// Atomically apply a bounded set of exact-value predicates and mutations.
+    /// A failed predicate returns false with no effects. Successful puts also
+    /// maintain discovery indexes; due hints remain separate. A transport error
+    /// can mean the complete commit succeeded (lost acknowledgement), never a
+    /// partially applied batch. Callers resolve ambiguity by reading canonical
+    /// state or including a unique receipt in the batch. Custom backends must
+    /// implement true atomicity; sequential writes/rollback are not a fallback.
+    async fn conditional_batch(
+        &self,
+        _batch: &[crate::ConditionalMutation<'_>],
+    ) -> Result<bool, StateError> {
+        Err(StateError::Backend(
+            "atomic conditional batches are unsupported".into(),
+        ))
+    }
+
     /// Read currently indexed **derived hints** with bounded work. This may omit
     /// durable rows when a secondary index is missing or partially rebuilt. Use
     /// only for hint queues backed by an independent canonical repair/audit path;
@@ -218,6 +234,11 @@ pub trait StateStore: Send + Sync {
     /// Returns a list of (key, value) pairs where the key matches the given
     /// namespace, tenant, and kind. The `prefix` parameter filters keys that
     /// start with the given string after the kind prefix.
+    ///
+    /// Canonical reads must reflect writes committed before the read began.
+    /// This also applies to paginated and cross-scope scans: publication
+    /// revision fences cannot compensate for eventual-read lag. Concurrent
+    /// writes may still interleave across pages; this is not a snapshot API.
     ///
     /// This operation may be expensive on some backends. Use sparingly.
     async fn scan_keys(

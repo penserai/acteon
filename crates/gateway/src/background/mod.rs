@@ -317,6 +317,7 @@ pub struct BackgroundProcessor {
     pub(crate) group_sync_scan: ScanProgress,
     pub(crate) group_sync_snapshot: HashMap<String, EventGroup>,
     pub(crate) template_sync: workers::config_sync::TemplateSyncProgress,
+    pub(crate) quota_repair: acteon_state::quotas::QuotaRepairProgress,
     pub(crate) silence_sync: workers::config_sync::CacheSyncProgress,
     pub(crate) time_interval_sync: workers::config_sync::CacheSyncProgress,
     /// In-memory copy of retention policies for the reaper.
@@ -358,6 +359,7 @@ impl BackgroundProcessor {
             group_sync_scan: ScanProgress::default(),
             group_sync_snapshot: HashMap::new(),
             template_sync: workers::config_sync::TemplateSyncProgress::default(),
+            quota_repair: acteon_state::quotas::QuotaRepairProgress::default(),
             silence_sync: workers::config_sync::CacheSyncProgress::default(),
             time_interval_sync: workers::config_sync::CacheSyncProgress::default(),
             state_machines,

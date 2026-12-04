@@ -13,6 +13,9 @@ const SYNC_RECONCILE_EVERY_N_TICKS: u64 = 60;
 pub(crate) type ScopedTemplates = HashMap<String, acteon_core::Template>;
 type ScopedProfiles = HashMap<String, acteon_core::TemplateProfile>;
 
+mod quotas;
+pub(crate) use quotas::{CachedPolicy, QuotaCache};
+
 #[derive(Default)]
 pub(crate) struct TemplateCatalog {
     pub(crate) templates: HashMap<(String, String), ScopedTemplates>,
@@ -20,6 +23,7 @@ pub(crate) struct TemplateCatalog {
 }
 
 pub(crate) struct ConfigurationCaches {
+    pub(crate) quotas: QuotaCache,
     pub(crate) templates: Revisioned<TemplateCatalog>,
     pub(crate) silences:
         Revisioned<HashMap<String, Vec<crate::silence_enforcement::CachedSilence>>>,

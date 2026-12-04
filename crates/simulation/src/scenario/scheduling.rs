@@ -377,22 +377,12 @@ async fn scheduling(
         ledger: Mutex::new(Ledger::default()),
     });
     let gateway = scheduled_gateway(&clock, fault.clone(), effect.clone())?;
-    // Builder policies seed the cache; the server persists them separately.
+    // Persist the builder's cache seeds through the production mutation path.
     for policy in gateway.quota_policies() {
-        let key = StateKey::new("_system", "_quotas", KeyKind::Quota, &policy.id);
-        store
-            .set(&key, &serde_json::to_string(&policy).map_err(error)?, None)
+        acteon_state::quotas::create(store.as_ref(), &policy)
             .await
             .map_err(error)?;
     }
-    store
-        .set(
-            &StateKey::new("_system", "_quotas", KeyKind::Quota, "idx:durable:alice"),
-            &json!(["alice-budget"]).to_string(),
-            None,
-        )
-        .await
-        .map_err(error)?;
     let object = derived_seed(report.manifest.seed, 0, "tenant_scheduled_object") % 10_000;
     let action = Action::new(
         "durable",

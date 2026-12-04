@@ -21,6 +21,15 @@ impl BackgroundProcessor {
         };
         let queues = self.reconcile_worker_and_workflow_repairs().await;
         let chains = self.reconcile_chain_repairs().await;
+        let quotas = if self.gateway.is_some() {
+            tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => Ok(acteon_state::scan::ScanStats::default()),
+                result = self.quota_repair.tick(self.state.as_ref(), self.config.recovery_budget) => result,
+            }
+        } else {
+            Ok(acteon_state::scan::ScanStats::default())
+        };
         let history = if let Some(gateway) = &self.gateway {
             self.history_cleanup
                 .audit(gateway, self.config.recovery_budget, &self.shutdown)
@@ -55,6 +64,13 @@ impl BackgroundProcessor {
         chains?;
         task_terminal_audits?;
         history?;
+        let quota_stats = quotas?;
+        debug!(
+            examined = quota_stats.examined,
+            records = quota_stats.records,
+            complete = quota_stats.traversal_complete,
+            "cleanup: quota discovery repair"
+        );
         Ok(())
     }
 

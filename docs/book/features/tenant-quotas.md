@@ -380,11 +380,64 @@ Independent concurrent updates are reapplied to the latest policy version, and
 tenant index changes cannot overwrite a concurrent create or delete. A request
 returns HTTP 409 when contention remains beyond the bounded retry window.
 
+Each individual policy mutation commits the canonical record and its tenant
+index atomically, using both the observed version and raw value as a fence.
+Empty indexes retain their version. A lost response can leave the complete
+operation committed; inspect the policy before retrying.
+
+Static files are validated in full before reconciliation starts. Invalid windows,
+duplicate IDs/scopes, too many policies in a bucket, and unknown TOML fields reject
+the complete file; entries are never silently skipped. Use `quotas = []` to
+explicitly remove the file-managed set. The legacy `skipped` report field remains
+present for compatibility and is zero for successful reloads.
+
+A static reload publishes its entire replacement in one transaction, including
+canonical policies, affected tenant indexes and a shared catalog revision.
+Concurrent API changes and competing reloads invalidate the observed revision
+and retry the plan. API-managed policies remain in the resulting indexes.
+Unchanged static records preserve their timestamps, so retrying a lost reload
+response is safe. Upgrade all replicas to publication-aware writers before
+relying on complete static-set replacement during concurrent reloads.
+
+The portable transaction budget is **64 keys**: changed/deleted policy records,
+affected indexes, and one publication revision. A replacement exceeding this
+budget fails before any writes. This limits the size of a single change, not the
+total catalog: large existing catalogs still support small edits. For a large
+replacement, publish successive complete files, each retaining policies that
+are not being changed or removed in that step. For example, adding 31 policies
+in distinct new tenant scopes needs 63 keys; adding 32 needs 65 and is rejected.
+
+The `_source` label is reserved. API creation cannot assign it, and label updates
+preserve an existing static policy's source. Ordinary labels remain editable.
+
+The background cleanup worker performs bounded repair of legacy canonical rows
+left outside their indexes by older writers. Repairs survive restart because the
+canonical records remain durable. Upgrade every replica to atomic writers and
+keep background cleanup enabled while this migration converges. If a legacy
+bucket exceeds the 32-policy enforcement budget, repair persists a blocked
+marker. Delete excess policies through the API; only a complete, version-fenced
+audit clears the marker. Repair never disables an authoritative policy to fit
+the budget. Peer caches retain their existing 60-second TTL.
+
+Cold reads verify the index revision again after loading policies and reject
+foreign-scope references or invalid/blocked indexes. These configuration errors
+fail closed. Transient storage lookup failures retain the existing fail-open
+availability behavior. Redis atomic mutation support requires Redis 7 or newer.
+
+The server warms quota buckets lazily, including after startup. Successful API
+mutations invalidate the complete local bucket and fence older reads already in
+flight; adding one policy cannot hide another policy this replica has not yet
+loaded. Cache publication and local edits share a generation check. Peers still
+discover changes through the 60-second TTL. The embedded gateway's explicit
+`set_quota_policy` method remains an in-process configuration operation; durable
+writers use `invalidate_quota_scope` after committing their complete mutation.
+
 **Response (200):** Updated `QuotaPolicy` object.
 
 ### `DELETE /v1/quotas/{id}` -- Delete
 
-Permanently delete a quota policy. The usage counter is also cleaned up.
+Permanently delete a quota policy and its index membership. Shared usage counters
+remain until their window TTL expires.
 
 Namespace and tenant are derived from the authenticated credential. Do not supply
 caller-selected scope fields.
@@ -488,7 +541,7 @@ curl -X DELETE "http://localhost:8080/v1/quotas/q-001"
 
 - **Per-bucket policy cap**: Each `(namespace, tenant)` bucket may hold at most 32 policies (one generic + up to 31 per-provider caps). Creation attempts past that cap return `409 Conflict`.
 - **Identifier character set**: `namespace`, `tenant`, and `provider` identifiers must not contain `:` (the state-key separator) or ASCII control characters, and must be ≤128 bytes. This prevents cross-tenant counter-key collisions.
-- **Counter precision**: Counters are stored as strings in the state backend and incremented non-atomically (read + write). In extremely high-throughput scenarios, a small number of actions may slip through just above the limit.
+- **Counter updates**: Each counter increment is atomic in the state backend. Multi-policy rollback uses best-effort compensating decrements, as described below.
 - **Hot-key contention on the generic counter**: Every dispatch for a tenant hits the single `*` (generic) counter key. In very high-throughput scenarios this can become a bottleneck in the state backend. Sharded counters are a planned follow-up — open an issue if you hit this limit in practice.
 - **`list_quotas` full scan**: The list endpoint currently scans every quota record and filters in-memory. For deployments with thousands of policies, the endpoint will become slow or timeout. A secondary index for filtered lookups is planned.
 - **Ghost consumption on rollback failure**: When a Block outcome fires, the gateway rolls back every counter it just incremented using best-effort compensating decrements. If a decrement fails (state store blip), the counter stays slightly inflated — the tenant may be blocked marginally earlier than their actual usage warrants. Reconciliation is handled implicitly by window expiry.

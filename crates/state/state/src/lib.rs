@@ -2,6 +2,8 @@ pub mod deletion;
 pub mod error;
 pub mod key;
 pub mod lock;
+pub mod publication;
+pub mod quotas;
 pub mod recurring;
 pub mod repair;
 pub mod scan;
@@ -9,14 +11,17 @@ pub mod store;
 pub mod sync_version;
 pub mod testing;
 
+pub use batch::{BatchChange, BatchCondition, ConditionalMutation};
 pub use deletion::{DeleteWithReceipt, ObservedValue};
 pub use due::DueIndex;
 pub use error::StateError;
 pub use key::{KeyKind, StateKey};
 pub use lock::{DistributedLock, LockGuard};
+pub use publication::PublicationRevision;
 pub use recurring::{
     recurring_active_counter_key, remove_pending_recurring, set_pending_recurring,
 };
 pub use store::{BoundedStateScanPage, CasResult, StateScanPage, StateStore};
 pub use sync_version::{SyncDomain, bump_sync_version, read_sync_version, sync_version_key};
+pub mod batch;
 pub mod due;

@@ -8,6 +8,8 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 
 use crate::due::DueEntries;
+#[path = "batch.rs"]
+mod batch;
 use acteon_state::error::StateError;
 use acteon_state::key::{KeyKind, StateKey};
 use acteon_state::store::{BoundedStateScanPage, CasResult, StateScanPage, StateStore};
@@ -356,6 +358,13 @@ impl MemoryStateStore {
 
 #[async_trait]
 impl StateStore for MemoryStateStore {
+    async fn conditional_batch(
+        &self,
+        batch: &[acteon_state::ConditionalMutation<'_>],
+    ) -> Result<bool, StateError> {
+        self.commit_batch(batch)
+    }
+
     async fn delete_with_receipt(
         &self,
         request: acteon_state::DeleteWithReceipt<'_>,
