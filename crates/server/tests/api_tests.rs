@@ -1,3 +1,5 @@
+#[path = "api_tests/event_pagination.rs"]
+mod event_pagination;
 #[path = "api_tests/template_pagination.rs"]
 mod template_pagination;
 use std::sync::Arc;

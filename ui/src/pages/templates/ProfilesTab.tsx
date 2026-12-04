@@ -1,4 +1,4 @@
-import { CatalogPagination } from './CatalogPagination'
+import { CursorPagination } from '../../components/ui/CursorPagination'
 import { useState } from 'react'
 import { createDataTableColumnHelper } from '../../components/ui/tableFeatures'
 import { Plus, Pencil, Trash2, Link } from 'lucide-react'
@@ -136,7 +136,7 @@ export function ProfilesTab() {
         </Button>
       </div>
 
-      <CatalogPagination label="Profiles" history={history} setHistory={setHistory} page={data} error={error} fetching={isFetching} restart={() => { setHistory([]); void refetch() }} />
+      <CursorPagination label="Profiles" history={history} setHistory={setHistory} page={data} error={error} fetching={isFetching} restart={() => { setHistory([]); void refetch() }} />
       {!error && (
         <DataTable
           data={data?.profiles ?? []}

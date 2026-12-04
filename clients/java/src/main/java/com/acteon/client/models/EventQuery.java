@@ -5,6 +5,10 @@ package com.acteon.client.models;
  */
 public class EventQuery {
 
+    private String cursor;
+    public String getCursor() { return cursor; }
+    public EventQuery setCursor(String cursor) { this.cursor = cursor; return this; }
+
     private String status;
     private Integer limit;
 

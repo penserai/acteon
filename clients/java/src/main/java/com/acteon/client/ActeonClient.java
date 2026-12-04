@@ -1369,6 +1369,10 @@ public class ActeonClient implements AutoCloseable {
                 params.add("limit=" + query.getLimit());
             }
 
+            if (query.getCursor() != null) {
+                params.add("cursor=" + URLEncoder.encode(query.getCursor(), StandardCharsets.UTF_8));
+            }
+
             String path = "/v1/events?" + String.join("&", params);
             HttpRequest request = requestBuilder(path)
                 .GET()

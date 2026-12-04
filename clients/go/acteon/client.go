@@ -607,6 +607,9 @@ func (c *Client) ListEvents(ctx context.Context, query *EventQuery) (*EventListR
 	path := "/v1/events"
 	if query != nil {
 		params := url.Values{}
+		if query.Cursor != nil {
+			params.Set("cursor", *query.Cursor)
+		}
 
 		if query.Status != "" {
 			params.Set("status", query.Status)

@@ -12,6 +12,9 @@ pub struct EventQuery {
     /// Maximum number of results to return.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// Opaque continuation; preserve status and limit, including after empty pages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 /// Current state of an event.
@@ -34,6 +37,15 @@ pub struct EventListResponse {
     pub events: Vec<EventState>,
     /// Total number of events returned.
     pub count: usize,
+    /// Continuation, including after an empty page.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// Candidate records examined.
+    #[serde(default)]
+    pub examined: usize,
+    /// Whether backend index migration is advancing.
+    #[serde(default)]
+    pub index_migration: bool,
 }
 
 /// Response from transitioning an event.
@@ -62,6 +74,7 @@ impl ActeonClient {
     /// let query = EventQuery {
     ///     status: Some("open".to_string()),
     ///     limit: Some(50),
+    ///     ..Default::default()
     /// };
     /// let events = client.list_events(&query).await?;
     /// for event in events.events {

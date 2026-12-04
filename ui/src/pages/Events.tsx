@@ -1,3 +1,5 @@
+import { useIdentity } from '../api/hooks/useIdentity'
+import { CursorPagination } from '../components/ui/CursorPagination'
 import { useState } from 'react'
 import { createDataTableColumnHelper } from '../components/ui/tableFeatures'
 import { useEvents, useTransitionEvent } from '../api/hooks/useEvents'
@@ -16,7 +18,14 @@ import styles from './Events.module.css'
 const col = createDataTableColumnHelper<EventState>()
 
 export function Events() {
-  const { data: events, isLoading } = useEvents()
+  const { data: identity } = useIdentity()
+  return <EventsContent key={JSON.stringify(identity)} />
+}
+
+function EventsContent() {
+  const [status, setStatus] = useState('')
+  const [history, setHistory] = useState<string[]>([])
+  const { data, isLoading, isFetching, error, refetch } = useEvents({ status: status || undefined, cursor: history.at(-1) }, history.length)
   const transition = useTransitionEvent()
   const { toast } = useToast()
   const [selected, setSelected] = useState<EventState | null>(null)
@@ -27,7 +36,7 @@ export function Events() {
     transition.mutate(
       { fingerprint: selected.fingerprint, to: targetState },
       {
-        onSuccess: () => { toast('success', 'State transitioned'); setSelected(null) },
+        onSuccess: () => { setHistory([]); toast('success', 'State transitioned'); setSelected(null) },
         onError: (e) => toast('error', 'Transition failed', (e as Error).message),
       },
     )
@@ -53,14 +62,16 @@ export function Events() {
     <div>
       <PageHeader title="Events" />
 
-      <DataTable
-        data={events ?? []}
+      <Input aria-label="Filter by state" placeholder="Filter by state" value={status} onChange={event => { setStatus(event.target.value); setHistory([]) }} />
+      <CursorPagination label="Events" history={history} setHistory={setHistory} page={data} error={error} fetching={isFetching} restart={() => { setHistory([]); void refetch() }} />
+      {!error && <DataTable
+        data={data?.events ?? []}
         columns={columns}
         loading={isLoading}
         onRowClick={setSelected}
-        emptyTitle="No events"
+        emptyTitle="No events on this page"
         emptyDescription="Events tracked by state machines will appear here."
-      />
+      />}
 
       <Drawer open={!!selected} onClose={() => setSelected(null)} title={`Event: ${selected?.fingerprint ?? ''}`}>
         {selected && (

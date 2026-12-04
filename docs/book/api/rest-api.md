@@ -301,9 +301,13 @@ Get a specific audit record.
 
 ### `GET /v1/events`
 
-List events, optionally filtered by status.
+List one bounded page of events in the authenticated context.
 
-**Query Parameters:** `status`
+**Query Parameters:** `status`, `limit` (1–100, default 100), `cursor`.
+
+The response includes `events`, page-local `count`, `next_cursor`, `examined` and
+`index_migration`. Follow `next_cursor` even on empty pages, preserving status
+and limit. See [event pagination](../features/state-machines.md#list-events).
 
 ### `GET /v1/events/{fingerprint}`
 

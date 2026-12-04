@@ -1,5 +1,5 @@
 import type { Dispatch, SetStateAction } from 'react'
-import { Button } from '../../components/ui/Button'
+import { Button } from './Button'
 import shared from '../../styles/shared.module.css'
 
 interface Props {
@@ -12,7 +12,7 @@ interface Props {
   restart: () => void
 }
 
-export function CatalogPagination({ label, history, setHistory, page, error, fetching, restart }: Props) {
+export function CursorPagination({ label, history, setHistory, page, error, fetching, restart }: Props) {
   return (
     <div aria-label={`${label} pagination`}>
       {error ? <p role="alert">Unable to load {label.toLowerCase()}: {error.message}</p> : (

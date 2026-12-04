@@ -110,7 +110,7 @@ The MCP server exposes 46 specialized tools to connected agents, organized acros
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `list_events` | `status?`, `limit?` | List stateful events (open, acknowledged, resolved) |
+| `list_events` | `status?`, `limit?`, `cursor?` | Read a bounded event page; follow `next_cursor` even when empty, preserving status and limit |
 | `manage_event` | `fingerprint`, `action` | Transition event to new state (`acknowledged`, `resolved`, `investigating`) |
 | `list_groups` | None | List active consolidated notification batches |
 | `flush_group` | `group_key` | Force flush/close an active notification group |
@@ -188,7 +188,7 @@ The server exposes read-only resources for retrieving current state:
 |--------------|-------------|
 | `acteon://audit` | Recent audit records for a tenant |
 | `acteon://rules` | Active rule set for a tenant |
-| `acteon://events` | Open stateful events for a tenant |
+| `acteon://events` | First 50-candidate event page in the credential context; follow `next_cursor` through `list_events` with limit 50 and no status filter |
 
 ## Prompts
 

@@ -1,4 +1,6 @@
-import { useMemo } from 'react'
+import { useIdentity } from '../api/hooks/useIdentity'
+import { CursorPagination } from '../components/ui/CursorPagination'
+import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { BellOff, BellRing, Layers, Radio, ShieldCheck } from 'lucide-react'
 import { useEvents } from '../api/hooks/useEvents'
@@ -57,19 +59,25 @@ function providerHealthVariant(
 }
 
 export function Alerting() {
+  const { data: identity } = useIdentity()
+  return <AlertingContent key={JSON.stringify(identity)} />
+}
+
+function AlertingContent() {
   const navigate = useNavigate()
 
-  const { data: events } = useEvents()
+  const [history, setHistory] = useState<string[]>([])
+  const { data: eventPage, error: eventError, isFetching, refetch } = useEvents({ limit: 20, cursor: history.at(-1) }, history.length)
   const { data: groups } = useGroups()
   const { data: silences } = useSilences()
   const { data: providers } = useProviderHealth()
 
   const activeEvents = useMemo(
     () =>
-      (events ?? []).filter(
+      (eventPage?.events ?? []).filter(
         (e) => e.state !== 'resolved' && e.state !== 'closed',
       ),
-    [events],
+    [eventPage],
   )
 
   const activeSilences = useMemo(
@@ -92,11 +100,11 @@ export function Alerting() {
       />
 
       <div className={styles.statGrid}>
-        <StatCard
-          label="Active events"
+        {!eventError && <StatCard
+          label="Active events on this page"
           value={activeEvents.length}
           onClick={() => navigate('/events')}
-        />
+        />}
         <StatCard
           label="Active groups"
           value={(groups ?? []).length}
@@ -122,7 +130,7 @@ export function Alerting() {
                 className="h-4 w-4 inline mr-1"
                 aria-hidden
               />
-              Active events
+              Active events on this page
             </h2>
             <Button
               variant="ghost"
@@ -132,13 +140,14 @@ export function Alerting() {
               View all
             </Button>
           </div>
-          {activeEvents.length === 0 ? (
+          <CursorPagination label="Events" history={history} setHistory={setHistory} page={eventPage} error={eventError} fetching={isFetching} restart={() => { setHistory([]); void refetch() }} />
+          {!eventError && (activeEvents.length === 0 ? (
             <p className={styles.empty}>
-              No active events.
+              No active events on this page.
             </p>
           ) : (
             <div className={styles.cardList}>
-              {activeEvents.slice(0, 20).map((e) => (
+              {activeEvents.map((e) => (
                 <div
                   key={e.fingerprint}
                   className={styles.listRow}
@@ -161,7 +170,7 @@ export function Alerting() {
                 </div>
               ))}
             </div>
-          )}
+          ))}
         </section>
 
         <section className={styles.card}>
