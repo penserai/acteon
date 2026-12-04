@@ -13,11 +13,10 @@ use std::sync::Arc;
 
 use acteon_core::{Template, TemplateProfile, TemplateProfileField};
 use acteon_gateway::Gateway;
-use acteon_state::{KeyKind, StateKey, StateStore};
+use acteon_state::StateStore;
 use chrono::Utc;
 use serde::Deserialize;
 use tokio::sync::Notify;
-use tracing::warn;
 use uuid::Uuid;
 
 pub const SOURCE_LABEL_KEY: &str = "_source";
@@ -28,9 +27,6 @@ pub const SOURCE_LABEL_TOML: &str = "toml";
 const TEMPLATE_NS: Uuid = Uuid::from_u128(0x8a_4e_d1_2c_d2_6a_4b_70_b6_31_2c_42_06_91_8c_d9);
 const PROFILE_NS: Uuid = Uuid::from_u128(0x91_c0_3f_88_e4_4b_4f_92_a7_28_4d_5c_e3_30_5b_a2);
 
-const STORE_NS: &str = "_system";
-const STORE_TENANT: &str = "_templates";
-
 /// `AppState` handle for static template administration.
 #[derive(Clone)]
 pub struct StaticTemplatesHandle {
@@ -39,6 +35,7 @@ pub struct StaticTemplatesHandle {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticTemplateEntry {
     pub namespace: String,
     pub tenant: String,
@@ -59,6 +56,7 @@ pub struct StaticTemplateEntry {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticProfileEntry {
     pub namespace: String,
     pub tenant: String,
@@ -71,6 +69,7 @@ pub struct StaticProfileEntry {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticTemplateFile {
     #[serde(default)]
     pub templates: Vec<StaticTemplateEntry>,
@@ -118,6 +117,9 @@ fn entry_to_template(entry: StaticTemplateEntry, manifest_dir: &Path) -> Result<
             ));
         }
     };
+    acteon_core::validate_template_name(&entry.name)?;
+    acteon_core::validate_template_content(&content)?;
+    crate::api::templates::validate_template_syntax(&content)?;
     let mut labels = entry.labels;
     labels.insert(SOURCE_LABEL_KEY.into(), SOURCE_LABEL_TOML.into());
     let now = Utc::now();
@@ -134,11 +136,13 @@ fn entry_to_template(entry: StaticTemplateEntry, manifest_dir: &Path) -> Result<
     })
 }
 
-fn entry_to_profile(entry: StaticProfileEntry) -> TemplateProfile {
+fn entry_to_profile(entry: StaticProfileEntry) -> Result<TemplateProfile, String> {
+    acteon_core::validate_template_name(&entry.name)?;
+    crate::api::templates::validate_profile_fields(&entry.fields)?;
     let mut labels = entry.labels;
     labels.insert(SOURCE_LABEL_KEY.into(), SOURCE_LABEL_TOML.into());
     let now = Utc::now();
-    TemplateProfile {
+    Ok(TemplateProfile {
         id: derive_profile_id(&entry.namespace, &entry.tenant, &entry.name),
         name: entry.name,
         namespace: entry.namespace,
@@ -148,7 +152,7 @@ fn entry_to_profile(entry: StaticProfileEntry) -> TemplateProfile {
         created_at: now,
         updated_at: now,
         labels,
-    }
+    })
 }
 
 pub async fn reload_from_file(
@@ -156,214 +160,141 @@ pub async fn reload_from_file(
     gateway: &Arc<Gateway>,
     state: &Arc<dyn StateStore>,
 ) -> Result<ReconcileReport, String> {
-    let contents =
-        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let parsed: StaticTemplateFile =
-        toml::from_str(&contents).map_err(|e| format!("parse {}: {e}", path.display()))?;
-
-    let manifest_dir = path.parent().unwrap_or(Path::new("."));
-
-    let mut templates: Vec<Template> = Vec::with_capacity(parsed.templates.len());
-    let mut profiles: Vec<TemplateProfile> = Vec::with_capacity(parsed.profiles.len());
-    let mut skipped = 0usize;
-
-    for entry in parsed.templates {
-        match entry_to_template(entry, manifest_dir) {
-            Ok(t) => templates.push(t),
-            Err(e) => {
-                warn!(error = %e, "skipping invalid static template entry");
-                skipped += 1;
-            }
-        }
-    }
-    for entry in parsed.profiles {
-        profiles.push(entry_to_profile(entry));
-    }
-
-    let mut report = reconcile(templates, profiles, gateway, state).await?;
-    report.skipped += skipped;
-    Ok(report)
+    let contents = std::fs::read_to_string(path)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    reload_contents(
+        &contents,
+        path.parent().unwrap_or(Path::new(".")),
+        gateway,
+        state,
+    )
+    .await
+    .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-async fn reconcile(
-    desired_templates: Vec<Template>,
-    desired_profiles: Vec<TemplateProfile>,
+async fn reload_contents(
+    contents: &str,
+    manifest_dir: &Path,
     gateway: &Arc<Gateway>,
     state: &Arc<dyn StateStore>,
 ) -> Result<ReconcileReport, String> {
-    let desired_template_ids: std::collections::HashSet<String> =
-        desired_templates.iter().map(|t| t.id.clone()).collect();
-    let desired_profile_ids: std::collections::HashSet<String> =
-        desired_profiles.iter().map(|p| p.id.clone()).collect();
-
-    // Snapshot existing TOML-tagged records before mutating.
-    let existing = load_existing_toml(state.as_ref()).await?;
-
-    // Upserts.
-    let mut templates_upserted = 0usize;
-    for tpl in desired_templates {
-        write_template(state.as_ref(), &tpl).await?;
-        let gw = gateway.as_ref();
-        gw.set_template(tpl);
-
-        templates_upserted += 1;
-    }
-    let mut profiles_upserted = 0usize;
-    for prof in desired_profiles {
-        write_profile(state.as_ref(), &prof).await?;
-        let gw = gateway.as_ref();
-        gw.set_template_profile(prof);
-
-        profiles_upserted += 1;
-    }
-
-    // Diff-deletes.
-    let mut templates_deleted = 0usize;
-    for tref in existing.templates {
-        if !desired_template_ids.contains(&tref.id) {
-            delete_template(state.as_ref(), &tref).await?;
-            let gw = gateway.as_ref();
-            gw.remove_template(&tref.namespace, &tref.tenant, &tref.name);
-
-            templates_deleted += 1;
-        }
-    }
-    let mut profiles_deleted = 0usize;
-    for pref in existing.profiles {
-        if !desired_profile_ids.contains(&pref.id) {
-            delete_profile(state.as_ref(), &pref).await?;
-            let gw = gateway.as_ref();
-            gw.remove_template_profile(&pref.namespace, &pref.tenant, &pref.name);
-
-            profiles_deleted += 1;
-        }
-    }
-
+    let parsed: StaticTemplateFile =
+        toml::from_str(contents).map_err(|error| format!("parse: {error}"))?;
+    let templates = parsed
+        .templates
+        .into_iter()
+        .map(|entry| entry_to_template(entry, manifest_dir))
+        .collect::<Result<Vec<_>, _>>()?;
+    let profiles = parsed
+        .profiles
+        .into_iter()
+        .map(entry_to_profile)
+        .collect::<Result<Vec<_>, _>>()?;
+    let report =
+        acteon_state::templates::publish_static_manifest(state.as_ref(), &templates, &profiles)
+            .await
+            .map_err(|error| error.to_string())?;
+    crate::api::templates::refresh_catalog(gateway).await;
     Ok(ReconcileReport {
-        templates_upserted,
-        templates_deleted,
-        profiles_upserted,
-        profiles_deleted,
+        templates_upserted: report.templates_upserted,
+        templates_deleted: report.templates_deleted,
+        profiles_upserted: report.profiles_upserted,
+        profiles_deleted: report.profiles_deleted,
         skipped: 0,
     })
-}
-
-#[derive(Debug, Clone)]
-struct ExistingRef {
-    id: String,
-    namespace: String,
-    tenant: String,
-    name: String,
-}
-
-#[derive(Debug, Default)]
-struct ExistingSets {
-    templates: Vec<ExistingRef>,
-    profiles: Vec<ExistingRef>,
-}
-
-async fn load_existing_toml(state: &dyn StateStore) -> Result<ExistingSets, String> {
-    let mut out = ExistingSets::default();
-    for (_key, raw) in state
-        .scan_keys_by_kind(KeyKind::Template)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        let Ok(tpl) = serde_json::from_str::<Template>(&raw) else {
-            continue;
-        };
-        if tpl.labels.get(SOURCE_LABEL_KEY).map(String::as_str) == Some(SOURCE_LABEL_TOML) {
-            out.templates.push(ExistingRef {
-                id: tpl.id,
-                namespace: tpl.namespace,
-                tenant: tpl.tenant,
-                name: tpl.name,
-            });
-        }
-    }
-    for (_key, raw) in state
-        .scan_keys_by_kind(KeyKind::TemplateProfile)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        let Ok(prof) = serde_json::from_str::<TemplateProfile>(&raw) else {
-            continue;
-        };
-        if prof.labels.get(SOURCE_LABEL_KEY).map(String::as_str) == Some(SOURCE_LABEL_TOML) {
-            out.profiles.push(ExistingRef {
-                id: prof.id,
-                namespace: prof.namespace,
-                tenant: prof.tenant,
-                name: prof.name,
-            });
-        }
-    }
-    Ok(out)
-}
-
-async fn write_template(state: &dyn StateStore, tpl: &Template) -> Result<(), String> {
-    let key = StateKey::new(STORE_NS, STORE_TENANT, KeyKind::Template, &tpl.id);
-    let data = serde_json::to_string(tpl).map_err(|e| e.to_string())?;
-    state
-        .set(&key, &data, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    // Mirror the API's name→id index so lookups via the gateway's
-    // cold-path loader still resolve cleanly.
-    let idx_suffix = format!("idx:{}:{}:{}", tpl.namespace, tpl.tenant, tpl.name);
-    let idx_key = StateKey::new(STORE_NS, STORE_TENANT, KeyKind::Template, &idx_suffix);
-    state
-        .set(&idx_key, &tpl.id, None)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-async fn delete_template(state: &dyn StateStore, tref: &ExistingRef) -> Result<(), String> {
-    let key = StateKey::new(STORE_NS, STORE_TENANT, KeyKind::Template, &tref.id);
-    state.delete(&key).await.map_err(|e| e.to_string())?;
-    let idx_suffix = format!("idx:{}:{}:{}", tref.namespace, tref.tenant, tref.name);
-    let idx_key = StateKey::new(STORE_NS, STORE_TENANT, KeyKind::Template, &idx_suffix);
-    let _ = state.delete(&idx_key).await;
-    Ok(())
-}
-
-async fn write_profile(state: &dyn StateStore, prof: &TemplateProfile) -> Result<(), String> {
-    let key = StateKey::new(STORE_NS, STORE_TENANT, KeyKind::TemplateProfile, &prof.id);
-    let data = serde_json::to_string(prof).map_err(|e| e.to_string())?;
-    state
-        .set(&key, &data, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    let idx_suffix = format!("idx:{}:{}:{}", prof.namespace, prof.tenant, prof.name);
-    let idx_key = StateKey::new(
-        STORE_NS,
-        STORE_TENANT,
-        KeyKind::TemplateProfile,
-        &idx_suffix,
-    );
-    state
-        .set(&idx_key, &prof.id, None)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-async fn delete_profile(state: &dyn StateStore, pref: &ExistingRef) -> Result<(), String> {
-    let key = StateKey::new(STORE_NS, STORE_TENANT, KeyKind::TemplateProfile, &pref.id);
-    state.delete(&key).await.map_err(|e| e.to_string())?;
-    let idx_suffix = format!("idx:{}:{}:{}", pref.namespace, pref.tenant, pref.name);
-    let idx_key = StateKey::new(
-        STORE_NS,
-        STORE_TENANT,
-        KeyKind::TemplateProfile,
-        &idx_suffix,
-    );
-    let _ = state.delete(&idx_key).await;
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_manifests_preserve_the_entire_published_catalog() {
+        let state: Arc<dyn StateStore> = Arc::new(acteon_state_memory::MemoryStateStore::new());
+        let gateway = Arc::new(
+            acteon_gateway::GatewayBuilder::new()
+                .state(state.clone())
+                .lock(Arc::new(acteon_state_memory::MemoryDistributedLock::new()))
+                .build()
+                .unwrap(),
+        );
+        let original = r#"
+            [[templates]]
+            namespace = "n"
+            tenant = "t"
+            name = "original"
+            content = "original"
+            [[profiles]]
+            namespace = "n"
+            tenant = "t"
+            name = "profile"
+            fields = { body = { "$ref" = "original" } }
+        "#;
+        reload_contents(original, Path::new("."), &gateway, &state)
+            .await
+            .unwrap();
+        let revision =
+            acteon_state::read_sync_version(state.as_ref(), acteon_state::SyncDomain::Templates)
+                .await
+                .unwrap();
+        let valid_prefix = r#"
+            [[templates]]
+            namespace = "n"
+            tenant = "t"
+            name = "replacement"
+            content = "replacement"
+        "#;
+        let invalid_entries = [
+            "[[templates]]\nnamespace='n'\ntenant='t'\nname='bad'\ncontent_file='missing-directory/template.jinja'",
+            "[[templates]]\nnamespace='n'\ntenant='t'\nname='bad'\ncontent='{% unknown_statement %}'",
+            "[[templates]]\nnamespace='n'\ntenant='t'\nname='bad'\ncontent='ok'\nmisspelled=true",
+            "[[profiles]]\nnamespace='n'\ntenant='t'\nname='bad'\nfields={body={'$ref'='missing'}}",
+            "[[profiles]]\nnamespace='n'\ntenant='t'\nname='bad'\nfields={body='{% unknown_statement %}'}",
+        ];
+        let mut invalid = invalid_entries
+            .into_iter()
+            .map(|entry| format!("{valid_prefix}\n{entry}"))
+            .collect::<Vec<_>>();
+        invalid.push(format!("unknown_root=true\n{valid_prefix}"));
+        for manifest in invalid {
+            assert!(
+                reload_contents(&manifest, Path::new("."), &gateway, &state)
+                    .await
+                    .is_err(),
+                "{manifest}"
+            );
+            assert_eq!(
+                acteon_state::read_sync_version(
+                    state.as_ref(),
+                    acteon_state::SyncDomain::Templates,
+                )
+                .await
+                .unwrap(),
+                revision
+            );
+            assert!(gateway.template_exists("n", "t", "original"));
+            assert!(!gateway.template_exists("n", "t", "replacement"));
+            assert_eq!(gateway.template_profiles_for_scope("n", "t").len(), 1);
+            assert!(
+                acteon_state::templates::load::<Template>(
+                    state.as_ref(),
+                    &derive_template_id("n", "t", "original"),
+                )
+                .await
+                .unwrap()
+                .is_some()
+            );
+            assert!(
+                acteon_state::templates::load::<Template>(
+                    state.as_ref(),
+                    &derive_template_id("n", "t", "replacement"),
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
 
     #[test]
     fn ids_are_deterministic_and_orthogonal() {

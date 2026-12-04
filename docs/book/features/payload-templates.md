@@ -750,7 +750,27 @@ name = "welcome"
 fields = { subject = "Hi {{ user.name }}", body = { "$ref" = "greeting" } }
 ```
 
-Each entry gets a deterministic UUIDv5 ID derived from `(namespace, tenant, name)` and is tagged `_source = "toml"`. Reloads diff-prune only their own records — API-managed templates are never touched.
+Each entry gets a deterministic UUIDv5 ID derived from `(namespace, tenant, name)` and is tagged `_source = "toml"`. Reloads replace only their own records and preserve API-managed templates and profiles. The `_source` label is reserved: API requests cannot assign or change it, and replacing other labels preserves existing ownership.
+
+The loader validates the complete file, including referenced content files,
+template syntax, unique names, and the final profile reference graph. Unknown
+TOML fields are errors. Any invalid entry rejects the entire replacement and
+leaves the previous catalog intact; successful reports retain `skipped: 0` for
+compatibility. Syntax checks compile templates without executing them.
+
+Templates, profiles, name indexes, and their publication revision commit in one
+atomic transaction. The portable limit is 64 changed keys, including name
+indexes and the revision. Oversized replacements fail before any writes; split
+large changes into successive complete manifests that retain unchanged entries.
+Small edits remain possible in catalogs larger than this limit. Reload retries
+preserve creation timestamps and unchanged update timestamps.
+
+API mutations use the same publication fence. Competing creates cannot claim the
+same name, and template deletion checks persisted profile references across
+replicas. A profile reference inserted concurrently prevents deletion. Updates
+reload and reauthorize after conflicts before reapplying the requested fields;
+repeated contention returns 409. Upgrade all writers before relying on these
+guarantees: older servers can bypass the atomic mutation service.
 
 Triggers:
 - **File watcher** — debounced 500ms; runs on every save to the manifest file.
@@ -763,7 +783,9 @@ one snapshot, and dispatch and render preview read both from that snapshot.
 This prevents a late scan from overwriting accepted local edits or rendering a
 profile against a different cache revision.
 
-Propagation is eventual: bounded scans may span several turns, changed versions
-cause a retry, and failed version bumps are covered by periodic reconciliation.
-These cache guarantees do not make a multi-record manifest reload a storage
-transaction.
+The writing gateway refreshes the complete catalog after committing. A failed
+refresh leaves durable state committed and the background task retries; it never
+applies an older per-record cache patch. Propagation to other gateways is eventual:
+bounded scans may span several turns, changed versions cause a retry, and
+periodic reconciliation recovers missed notifications. Durable mutation checks
+do not depend on a replica's cache freshness.

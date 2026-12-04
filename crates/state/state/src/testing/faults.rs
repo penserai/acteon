@@ -30,6 +30,7 @@ pub enum WriteOperation {
 pub enum ReadOperation {
     Get,
     GetVersioned,
+    ScanScoped,
     ScanByKind,
     ScanByKindBounded,
 }
@@ -453,7 +454,21 @@ impl StateStore for FaultStore {
         kind: KeyKind,
         prefix: Option<&str>,
     ) -> Result<Vec<(String, String)>, StateError> {
-        self.inner.scan_keys(namespace, tenant, kind, prefix).await
+        let key = StateKey::new(
+            namespace,
+            tenant,
+            kind.clone(),
+            prefix.unwrap_or("boundary"),
+        );
+        self.interrupt(&key, ReadOperation::ScanScoped.into(), FaultTiming::Before)
+            .await?;
+        let rows = self
+            .inner
+            .scan_keys(namespace, tenant, kind, prefix)
+            .await?;
+        self.interrupt(&key, ReadOperation::ScanScoped.into(), FaultTiming::After)
+            .await?;
+        Ok(rows)
     }
     async fn scan_keys_by_kind(&self, kind: KeyKind) -> Result<Vec<(String, String)>, StateError> {
         let key = StateKey::new("_system", "_scan", kind.clone(), "boundary");

@@ -13,7 +13,7 @@ the integrated validation gates below are satisfied.
 | H01 | Literal, exact scope matching for every state scan API | Complete | Memory, Redis, PostgreSQL, DynamoDB conformance for SQL/glob metacharacters in scope, kind, and prefix; real HTTP isolation regression |
 | H02 | Invalid or interrupted static quota reload preserves a coherent configuration | Complete | Invalid-entry regression; complete validation before writes; recoverable revision publication and interrupted-reload tests |
 | H03 | Quota canonical records and discovery converge after interrupted mutation | Complete | Fault injection at create/delete/index boundaries; no enabled but undiscoverable policy; bounded durable repair |
-| H04 | Concurrent template/profile mutations preserve uniqueness and references | Pending | Concurrent create, update/delete, and cross-replica reference tests with version-fenced mutation ownership |
+| H04 | Concurrent template/profile mutations preserve uniqueness and references | Complete | Concurrent create, update/delete, and cross-replica reference tests with version-fenced mutation ownership |
 | H05 | Configuration snapshots cannot replace newer accepted changes | Complete | Barrier-controlled scan/mutation races; templates and profiles installed as one revision |
 | H06 | HTTP and HTTPS share bounded graceful shutdown | Complete | Active request, SSE, TLS handshake and worker shutdown tests under one overall deadline |
 | H07 | DLQ supports recoverable inspection, claim/ack, replay and discard | Pending | Scoped API/SDK/UI contracts; no payload loss on response loss/decryption/storage failure; stable entry identity and retention |
@@ -212,3 +212,27 @@ shared state conformance suite, then repair every backend's literal matching.
   environment-gated tests ignored), together with formatting, workspace Clippy,
   all-target compilation and frontend lint/build. Strong scans consume more
   read capacity; the backend documentation records this tradeoff.
+
+### Atomic template catalog batch
+
+- H04: one durable service owns template/profile creation, replacement and
+  deletion. Canonical records, name indexes and the shared publication revision
+  commit together. Names and references are checked against persisted records,
+  including legacy orphans, under the same revision fence. Stale updates reload,
+  reauthorize and reapply their patch; deletion cannot remove a newer identity.
+- Static reloads validate the complete file and resulting reference graph before
+  publishing templates and profiles in one transaction. Invalid entries, unknown
+  fields, missing content files and oversized replacements preserve the previous
+  catalog. API-managed records and ownership labels survive reloads and label
+  replacement. All writers must be upgraded to enforce these guarantees.
+- Startup and API responses use the same coherent catalog refresh. Delayed
+  refreshes cannot apply stale per-record cache patches. Syntax validation now
+  compiles templates without evaluating loops or hiding unknown statements.
+- Fifteen mutation/publication tests cover competing creates, reference races,
+  update/delete races, interrupted commits, ID reuse, lost responses, legacy
+  duplicates and transaction limits. Five HTTP tests cover independent replicas,
+  concurrent field updates and delayed refreshes. Whole-file loader regressions
+  and shared memory/Redis/PostgreSQL/DynamoDB conformance also pass.
+- Required formatting, workspace Clippy/tests, all-target compilation and
+  frontend lint/build pass. Route, permission and fixture inventories pass.
+  H07, H11, S01 and S02 remain; the overall goal is still active.

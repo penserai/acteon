@@ -26,6 +26,9 @@ use acteon_state_memory::{MemoryDistributedLock, MemoryStateStore};
 use base64::Engine as _;
 use chrono::Utc;
 
+#[path = "api_tests/template_consistency.rs"]
+mod template_consistency;
+
 // -- Mock provider --------------------------------------------------------
 
 struct MockProvider {

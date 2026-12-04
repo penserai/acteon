@@ -17,7 +17,7 @@ use acteon_core::template::{
     Template, TemplateProfile, TemplateProfileField, validate_template_content,
     validate_template_name,
 };
-use acteon_state::{KeyKind, StateKey};
+use acteon_state::KeyKind;
 
 use super::AppState;
 use super::schemas::ErrorResponse;
@@ -225,75 +225,24 @@ fn default_limit() -> usize {
 // Helpers
 // ---------------------------------------------------------------------------
 
-const TEMPLATE_STORE_NS: &str = "_system";
-const TEMPLATE_STORE_TENANT: &str = "_templates";
-
-fn template_state_key(id: &str) -> StateKey {
-    StateKey::new(
-        TEMPLATE_STORE_NS,
-        TEMPLATE_STORE_TENANT,
-        KeyKind::Template,
-        id,
-    )
-}
-
-fn template_index_key(namespace: &str, tenant: &str, name: &str) -> StateKey {
-    let suffix = format!("idx:{namespace}:{tenant}:{name}");
-    StateKey::new(
-        TEMPLATE_STORE_NS,
-        TEMPLATE_STORE_TENANT,
-        KeyKind::Template,
-        &suffix,
-    )
-}
-
-fn profile_state_key(id: &str) -> StateKey {
-    StateKey::new(
-        TEMPLATE_STORE_NS,
-        TEMPLATE_STORE_TENANT,
-        KeyKind::TemplateProfile,
-        id,
-    )
-}
-
-fn profile_index_key(namespace: &str, tenant: &str, name: &str) -> StateKey {
-    let suffix = format!("idx:{namespace}:{tenant}:{name}");
-    StateKey::new(
-        TEMPLATE_STORE_NS,
-        TEMPLATE_STORE_TENANT,
-        KeyKind::TemplateProfile,
-        &suffix,
-    )
-}
-
 async fn load_template(
-    state_store: &dyn acteon_state::StateStore,
+    store: &dyn acteon_state::StateStore,
     id: &str,
 ) -> Result<Option<Template>, String> {
-    let key = template_state_key(id);
-    let value = state_store.get(&key).await.map_err(|e| e.to_string())?;
-    match value {
-        Some(data) => {
-            let tpl = serde_json::from_str::<Template>(&data).map_err(|e| e.to_string())?;
-            Ok(Some(tpl))
-        }
-        None => Ok(None),
-    }
+    acteon_state::templates::load::<Template>(store, id)
+        .await
+        .map(|observed| observed.map(|record| record.value().clone()))
+        .map_err(|error| error.to_string())
 }
 
 async fn load_profile(
-    state_store: &dyn acteon_state::StateStore,
+    store: &dyn acteon_state::StateStore,
     id: &str,
 ) -> Result<Option<TemplateProfile>, String> {
-    let key = profile_state_key(id);
-    let value = state_store.get(&key).await.map_err(|e| e.to_string())?;
-    match value {
-        Some(data) => {
-            let prof = serde_json::from_str::<TemplateProfile>(&data).map_err(|e| e.to_string())?;
-            Ok(Some(prof))
-        }
-        None => Ok(None),
-    }
+    acteon_state::templates::load::<TemplateProfile>(store, id)
+        .await
+        .map(|observed| observed.map(|record| record.value().clone()))
+        .map_err(|error| error.to_string())
 }
 
 fn template_to_response(t: &Template) -> TemplateResponse {
@@ -336,23 +285,64 @@ fn error_response(status: StatusCode, message: &str) -> axum::response::Response
 
 /// Validate template content compiles as valid `MiniJinja`.
 ///
-/// A fuel limit is applied to prevent denial-of-service via templates that
-/// trigger unbounded evaluation (e.g. `{% for i in range(1000000000) %}`).
-fn validate_template_syntax(content: &str) -> Result<(), String> {
-    /// Fuel budget for syntax validation -- matches the production render path.
-    const VALIDATION_FUEL_LIMIT: u64 = 100_000;
+/// Compile without rendering: validation must not evaluate expressions or loops,
+/// and unknown variables at this stage do not conceal actual syntax errors.
+pub(crate) fn validate_template_syntax(content: &str) -> Result<(), String> {
+    minijinja::Environment::new()
+        .template_from_str(content)
+        .map(|_| ())
+        .map_err(|error| format!("template syntax error: {error}"))
+}
 
-    let mut env = minijinja::Environment::new();
-    env.set_fuel(Some(VALIDATION_FUEL_LIMIT));
-    env.render_str(content, ()).map(|_| ()).or_else(|e| {
-        let msg = e.to_string();
-        // Missing variables are fine -- only syntax errors matter.
-        if msg.contains("undefined") || msg.contains("unknown") {
-            Ok(())
-        } else {
-            Err(format!("template syntax error: {e}"))
+pub(crate) fn validate_profile_fields(
+    fields: &HashMap<String, TemplateProfileField>,
+) -> Result<(), String> {
+    for field in fields.values() {
+        match field {
+            TemplateProfileField::Inline(content) => {
+                validate_template_content(content)?;
+                validate_template_syntax(content)?;
+            }
+            TemplateProfileField::Ref { template_ref } => validate_template_name(template_ref)?,
         }
-    })
+    }
+    Ok(())
+}
+
+fn replace_api_labels(
+    current: &mut HashMap<String, String>,
+    replacement: &HashMap<String, String>,
+) -> Result<(), String> {
+    let source = current.get("_source").cloned();
+    if replacement
+        .get("_source")
+        .is_some_and(|value| Some(value) != source.as_ref())
+    {
+        return Err("the _source label is read-only".into());
+    }
+    current.clone_from(replacement);
+    if let Some(source) = source {
+        current.insert("_source".into(), source);
+    }
+    Ok(())
+}
+
+fn catalog_error(error: acteon_state::templates::CatalogError) -> axum::response::Response {
+    use acteon_state::templates::CatalogError;
+    let (status, message) = match error {
+        CatalogError::Conflict(message) => (StatusCode::CONFLICT, message),
+        CatalogError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
+        CatalogError::Store(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    error_response(status, &message)
+}
+
+pub(crate) async fn refresh_catalog(gateway: &acteon_gateway::Gateway) {
+    // Read a complete revision after persistence, never replay a delayed local
+    // patch over a newer edit. Background sync retries a failed refresh.
+    if let Err(error) = gateway.sync_templates_from_store().await {
+        tracing::warn!(%error, "template catalog committed; local refresh will retry");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -405,77 +395,42 @@ pub async fn create_template(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    if let Err(e) = validate_template_name(&req.name) {
-        return error_response(StatusCode::BAD_REQUEST, &e);
+    if let Err(error) = validate_template_name(&req.name) {
+        return error_response(StatusCode::BAD_REQUEST, &error);
     }
-    if let Err(e) = validate_template_content(&req.content) {
-        return error_response(StatusCode::BAD_REQUEST, &e);
+    if req.labels.contains_key("_source") {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "the _source label is reserved for static configuration",
+        );
     }
-    if let Err(e) = validate_template_syntax(&req.content) {
-        return error_response(StatusCode::BAD_REQUEST, &e);
+    if let Err(error) = validate_template_content(&req.content)
+        .and_then(|()| validate_template_syntax(&req.content))
+    {
+        return error_response(StatusCode::BAD_REQUEST, &error);
     }
-
-    let gw = state.gateway.as_ref();
-    let state_store = gw.state_store();
-
-    // Check for duplicate.
-    let idx_key = template_index_key(&req.namespace, &req.tenant, &req.name);
-    match state_store.get(&idx_key).await {
-        Ok(Some(_)) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                &format!(
-                    "a template named '{}' already exists for namespace={} tenant={}",
-                    req.name, req.namespace, req.tenant
-                ),
-            );
-        }
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-        Ok(None) => {}
-    }
-
     let now = Utc::now();
-    let id = uuid::Uuid::new_v4().to_string();
-
-    let template = Template {
-        id: id.clone(),
+    let record = Template {
+        id: uuid::Uuid::new_v4().to_string(),
         name: req.name,
         namespace: req.namespace,
         tenant: req.tenant,
         content: req.content,
         description: req.description,
+        labels: req.labels,
         created_at: now,
         updated_at: now,
-        labels: req.labels,
     };
-
-    let key = template_state_key(&id);
-    let data = match serde_json::to_string(&template) {
-        Ok(d) => d,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("serialization error: {e}"),
-            );
-        }
-    };
-    if let Err(e) = state_store.set(&key, &data, None).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    if let Err(e) = state_store.set(&idx_key, &id, None).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    // Data committed; bump the sync version so peer nodes refresh (issue:
-    // poll→reactive sync). Best-effort — a lost bump self-heals on reconcile.
-    let _ =
-        acteon_state::bump_sync_version(state_store.as_ref(), acteon_state::SyncDomain::Templates)
-            .await;
-
     let gw = state.gateway.as_ref();
-    gw.set_template(template.clone());
-
-    let resp = template_to_response(&template);
-    (StatusCode::CREATED, Json(serde_json::json!(resp))).into_response()
+    if let Err(error) = acteon_state::templates::create(gw.state_store().as_ref(), &record).await {
+        return catalog_error(error);
+    }
+    refresh_catalog(gw).await;
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!(template_to_response(&record))),
+    )
+        .into_response()
 }
 
 /// `GET /v1/templates` -- list templates.
@@ -603,6 +558,7 @@ pub async fn get_template(
         (status = 200, description = "Updated template", body = TemplateResponse),
         (status = 400, description = "Validation error", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
+        (status = 409, description = "Concurrent catalog mutation", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
@@ -615,61 +571,54 @@ pub async fn update_template(
     if !identity.role.has_permission(Permission::TemplatesManage) {
         return manage_forbidden();
     }
-
     let gw = state.gateway.as_ref();
-    let state_store = gw.state_store();
-
-    let mut tpl = match load_template(state_store.as_ref(), &id).await {
-        Ok(Some(t)) => t,
-        Ok(None) => {
-            return error_response(StatusCode::NOT_FOUND, &format!("template not found: {id}"));
+    let store = gw.state_store().as_ref();
+    for _ in 0..8 {
+        let observed = match acteon_state::templates::load::<Template>(store, &id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "template not found"),
+            Err(error) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+        };
+        let mut record = observed.value().clone();
+        if !identity.can_manage_scope(&record.tenant, &record.namespace) {
+            return tenant_forbidden(&record.namespace, &record.tenant);
         }
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    };
-
-    if !identity.can_manage_scope(&tpl.tenant, &tpl.namespace) {
-        return tenant_forbidden(&tpl.namespace, &tpl.tenant);
-    }
-
-    if let Some(ref content) = req.content {
-        if let Err(e) = validate_template_content(content) {
-            return error_response(StatusCode::BAD_REQUEST, &e);
+        if let Some(content) = &req.content {
+            if let Err(error) =
+                validate_template_content(content).and_then(|()| validate_template_syntax(content))
+            {
+                return error_response(StatusCode::BAD_REQUEST, &error);
+            }
+            record.content.clone_from(content);
         }
-        if let Err(e) = validate_template_syntax(content) {
-            return error_response(StatusCode::BAD_REQUEST, &e);
+        if let Some(description) = &req.description {
+            record.description = Some(description.clone());
         }
-        tpl.content.clone_from(content);
-    }
-    if let Some(desc) = req.description {
-        tpl.description = Some(desc);
-    }
-    if let Some(labels) = req.labels {
-        tpl.labels = labels;
-    }
-    tpl.updated_at = Utc::now();
-
-    let key = template_state_key(&id);
-    let data = match serde_json::to_string(&tpl) {
-        Ok(d) => d,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("serialization error: {e}"),
-            );
+        if let Some(labels) = &req.labels
+            && let Err(error) = replace_api_labels(&mut record.labels, labels)
+        {
+            return error_response(StatusCode::BAD_REQUEST, &error);
         }
-    };
-    if let Err(e) = state_store.set(&key, &data, None).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        record.updated_at = Utc::now();
+        match acteon_state::templates::replace_observed(store, &observed, &record).await {
+            Ok(false) => {}
+            Err(error) => return catalog_error(error),
+            Ok(true) => {
+                refresh_catalog(gw).await;
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!(template_to_response(&record))),
+                )
+                    .into_response();
+            }
+        }
     }
-    let _ =
-        acteon_state::bump_sync_version(state_store.as_ref(), acteon_state::SyncDomain::Templates)
-            .await;
-
-    let gw = state.gateway.as_ref();
-    gw.set_template(tpl.clone());
-
-    let resp = template_to_response(&tpl);
-    (StatusCode::OK, Json(serde_json::json!(resp))).into_response()
+    error_response(
+        StatusCode::CONFLICT,
+        "template catalog changed repeatedly; retry the request",
+    )
 }
 
 /// `DELETE /v1/templates/{id}` -- delete a template.
@@ -695,59 +644,33 @@ pub async fn delete_template(
     if !identity.role.has_permission(Permission::TemplatesManage) {
         return manage_forbidden();
     }
-
     let gw = state.gateway.as_ref();
-    let state_store = gw.state_store();
-
-    let tpl = match load_template(state_store.as_ref(), &id).await {
-        Ok(Some(t)) => t,
-        Ok(None) => {
-            return error_response(StatusCode::NOT_FOUND, &format!("template not found: {id}"));
+    let store = gw.state_store().as_ref();
+    for _ in 0..8 {
+        let observed = match acteon_state::templates::load::<Template>(store, &id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "template not found"),
+            Err(error) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+        };
+        let record = observed.value();
+        if !identity.can_manage_scope(&record.tenant, &record.namespace) {
+            return tenant_forbidden(&record.namespace, &record.tenant);
         }
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    };
-
-    if !identity.can_manage_scope(&tpl.tenant, &tpl.namespace) {
-        return tenant_forbidden(&tpl.namespace, &tpl.tenant);
+        match acteon_state::templates::delete_observed(store, &observed).await {
+            Ok(false) => {}
+            Err(error) => return catalog_error(error),
+            Ok(true) => {
+                refresh_catalog(gw).await;
+                return StatusCode::NO_CONTENT.into_response();
+            }
+        }
     }
-
-    // Check if any profiles reference this template.
-    let referencing: Vec<String> = gw
-        .template_profiles_for_scope(&tpl.namespace, &tpl.tenant)
-        .values()
-        .filter(|p| {
-            p.fields.values().any(|f| {
-                matches!(f, TemplateProfileField::Ref { template_ref } if template_ref == &tpl.name)
-            })
-        })
-        .map(|p| p.name.clone())
-        .collect();
-
-    if !referencing.is_empty() {
-        return error_response(
-            StatusCode::CONFLICT,
-            &format!(
-                "template '{}' is referenced by profiles: {}",
-                tpl.name,
-                referencing.join(", ")
-            ),
-        );
-    }
-
-    let key = template_state_key(&id);
-    if let Err(e) = state_store.delete(&key).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    let idx_key = template_index_key(&tpl.namespace, &tpl.tenant, &tpl.name);
-    let _ = state_store.delete(&idx_key).await;
-    let _ =
-        acteon_state::bump_sync_version(state_store.as_ref(), acteon_state::SyncDomain::Templates)
-            .await;
-
-    let gw = state.gateway.as_ref();
-    gw.remove_template(&tpl.namespace, &tpl.tenant, &tpl.name);
-
-    StatusCode::NO_CONTENT.into_response()
+    error_response(
+        StatusCode::CONFLICT,
+        "template catalog changed repeatedly; retry the request",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -780,81 +703,40 @@ pub async fn create_profile(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    if let Err(e) = validate_template_name(&req.name) {
-        return error_response(StatusCode::BAD_REQUEST, &e);
+    if let Err(error) = validate_template_name(&req.name) {
+        return error_response(StatusCode::BAD_REQUEST, &error);
     }
-
-    // Validate that all $ref templates exist.
-    let gw = state.gateway.as_ref();
-    for (field_name, field) in &req.fields {
-        if let TemplateProfileField::Ref { template_ref } = field
-            && !gw.template_exists(&req.namespace, &req.tenant, template_ref)
-        {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                &format!("field '{field_name}' references unknown template '{template_ref}'"),
-            );
-        }
+    if req.labels.contains_key("_source") {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "the _source label is reserved for static configuration",
+        );
     }
-
-    let state_store = gw.state_store();
-
-    // Check for duplicate.
-    let idx_key = profile_index_key(&req.namespace, &req.tenant, &req.name);
-    match state_store.get(&idx_key).await {
-        Ok(Some(_)) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                &format!(
-                    "a profile named '{}' already exists for namespace={} tenant={}",
-                    req.name, req.namespace, req.tenant
-                ),
-            );
-        }
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-        Ok(None) => {}
+    if let Err(error) = validate_profile_fields(&req.fields) {
+        return error_response(StatusCode::BAD_REQUEST, &error);
     }
-
     let now = Utc::now();
-    let id = uuid::Uuid::new_v4().to_string();
-
-    let profile = TemplateProfile {
-        id: id.clone(),
+    let record = TemplateProfile {
+        id: uuid::Uuid::new_v4().to_string(),
         name: req.name,
         namespace: req.namespace,
         tenant: req.tenant,
         fields: req.fields,
         description: req.description,
+        labels: req.labels,
         created_at: now,
         updated_at: now,
-        labels: req.labels,
     };
-
-    let key = profile_state_key(&id);
-    let data = match serde_json::to_string(&profile) {
-        Ok(d) => d,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("serialization error: {e}"),
-            );
-        }
-    };
-    if let Err(e) = state_store.set(&key, &data, None).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    if let Err(e) = state_store.set(&idx_key, &id, None).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    let _ =
-        acteon_state::bump_sync_version(state_store.as_ref(), acteon_state::SyncDomain::Templates)
-            .await;
-
     let gw = state.gateway.as_ref();
-    gw.set_template_profile(profile.clone());
-
-    let resp = profile_to_response(&profile);
-    (StatusCode::CREATED, Json(serde_json::json!(resp))).into_response()
+    if let Err(error) = acteon_state::templates::create(gw.state_store().as_ref(), &record).await {
+        return catalog_error(error);
+    }
+    refresh_catalog(gw).await;
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!(profile_to_response(&record))),
+    )
+        .into_response()
 }
 
 /// `GET /v1/templates/profiles` -- list template profiles.
@@ -980,6 +862,7 @@ pub async fn get_profile(
         (status = 200, description = "Updated profile", body = ProfileResponse),
         (status = 400, description = "Validation error", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
+        (status = 409, description = "Concurrent catalog mutation", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
@@ -992,66 +875,52 @@ pub async fn update_profile(
     if !identity.role.has_permission(Permission::TemplatesManage) {
         return manage_forbidden();
     }
-
     let gw = state.gateway.as_ref();
-    let state_store = gw.state_store();
-
-    let mut prof = match load_profile(state_store.as_ref(), &id).await {
-        Ok(Some(p)) => p,
-        Ok(None) => {
-            return error_response(StatusCode::NOT_FOUND, &format!("profile not found: {id}"));
+    let store = gw.state_store().as_ref();
+    for _ in 0..8 {
+        let observed = match acteon_state::templates::load::<TemplateProfile>(store, &id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "profile not found"),
+            Err(error) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+        };
+        let mut record = observed.value().clone();
+        if !identity.can_manage_scope(&record.tenant, &record.namespace) {
+            return tenant_forbidden(&record.namespace, &record.tenant);
         }
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    };
-
-    if !identity.can_manage_scope(&prof.tenant, &prof.namespace) {
-        return tenant_forbidden(&prof.namespace, &prof.tenant);
-    }
-
-    if let Some(ref fields) = req.fields {
-        // Validate $ref templates exist.
-        for (field_name, field) in fields {
-            if let TemplateProfileField::Ref { template_ref } = field
-                && !gw.template_exists(&prof.namespace, &prof.tenant, template_ref)
-            {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!("field '{field_name}' references unknown template '{template_ref}'"),
-                );
+        if let Some(fields) = &req.fields {
+            if let Err(error) = validate_profile_fields(fields) {
+                return error_response(StatusCode::BAD_REQUEST, &error);
+            }
+            record.fields.clone_from(fields);
+        }
+        if let Some(description) = &req.description {
+            record.description = Some(description.clone());
+        }
+        if let Some(labels) = &req.labels
+            && let Err(error) = replace_api_labels(&mut record.labels, labels)
+        {
+            return error_response(StatusCode::BAD_REQUEST, &error);
+        }
+        record.updated_at = Utc::now();
+        match acteon_state::templates::replace_observed(store, &observed, &record).await {
+            Ok(false) => {}
+            Err(error) => return catalog_error(error),
+            Ok(true) => {
+                refresh_catalog(gw).await;
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!(profile_to_response(&record))),
+                )
+                    .into_response();
             }
         }
-        prof.fields.clone_from(fields);
     }
-    if let Some(desc) = req.description {
-        prof.description = Some(desc);
-    }
-    if let Some(labels) = req.labels {
-        prof.labels = labels;
-    }
-    prof.updated_at = Utc::now();
-
-    let key = profile_state_key(&id);
-    let data = match serde_json::to_string(&prof) {
-        Ok(d) => d,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("serialization error: {e}"),
-            );
-        }
-    };
-    if let Err(e) = state_store.set(&key, &data, None).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    let _ =
-        acteon_state::bump_sync_version(state_store.as_ref(), acteon_state::SyncDomain::Templates)
-            .await;
-
-    let gw = state.gateway.as_ref();
-    gw.set_template_profile(prof.clone());
-
-    let resp = profile_to_response(&prof);
-    (StatusCode::OK, Json(serde_json::json!(resp))).into_response()
+    error_response(
+        StatusCode::CONFLICT,
+        "template catalog changed repeatedly; retry the request",
+    )
 }
 
 /// `DELETE /v1/templates/profiles/{id}` -- delete a template profile.
@@ -1065,6 +934,7 @@ pub async fn update_profile(
     responses(
         (status = 204, description = "Profile deleted"),
         (status = 404, description = "Not found", body = ErrorResponse),
+        (status = 409, description = "Concurrent catalog mutation", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
@@ -1076,36 +946,33 @@ pub async fn delete_profile(
     if !identity.role.has_permission(Permission::TemplatesManage) {
         return manage_forbidden();
     }
-
     let gw = state.gateway.as_ref();
-    let state_store = gw.state_store();
-
-    let prof = match load_profile(state_store.as_ref(), &id).await {
-        Ok(Some(p)) => p,
-        Ok(None) => {
-            return error_response(StatusCode::NOT_FOUND, &format!("profile not found: {id}"));
+    let store = gw.state_store().as_ref();
+    for _ in 0..8 {
+        let observed = match acteon_state::templates::load::<TemplateProfile>(store, &id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "profile not found"),
+            Err(error) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+        };
+        let record = observed.value();
+        if !identity.can_manage_scope(&record.tenant, &record.namespace) {
+            return tenant_forbidden(&record.namespace, &record.tenant);
         }
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    };
-
-    if !identity.can_manage_scope(&prof.tenant, &prof.namespace) {
-        return tenant_forbidden(&prof.namespace, &prof.tenant);
+        match acteon_state::templates::delete_observed(store, &observed).await {
+            Ok(false) => {}
+            Err(error) => return catalog_error(error),
+            Ok(true) => {
+                refresh_catalog(gw).await;
+                return StatusCode::NO_CONTENT.into_response();
+            }
+        }
     }
-
-    let key = profile_state_key(&id);
-    if let Err(e) = state_store.delete(&key).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    let idx_key = profile_index_key(&prof.namespace, &prof.tenant, &prof.name);
-    let _ = state_store.delete(&idx_key).await;
-    let _ =
-        acteon_state::bump_sync_version(state_store.as_ref(), acteon_state::SyncDomain::Templates)
-            .await;
-
-    let gw = state.gateway.as_ref();
-    gw.remove_template_profile(&prof.namespace, &prof.tenant, &prof.name);
-
-    StatusCode::NO_CONTENT.into_response()
+    error_response(
+        StatusCode::CONFLICT,
+        "template catalog changed repeatedly; retry the request",
+    )
 }
 
 // ---------------------------------------------------------------------------
