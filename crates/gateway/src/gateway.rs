@@ -1529,8 +1529,12 @@ impl Gateway {
     /// the same `id` are replaced in place while new `id`s are
     /// appended, allowing generic and per-provider policies to
     /// coexist for the same tenant.
+    /// These in-process definitions do not expire or disappear on distributed
+    /// cache invalidation. They override persisted records with the same ID
+    /// and immutable scope; other persisted policies remain enforced. Invalid
+    /// combinations fail closed during dispatch.
     pub fn set_quota_policy(&self, policy: acteon_core::QuotaPolicy) {
-        self.configuration.quotas.set(policy, self.clock.now());
+        self.configuration.quotas.set(policy);
     }
 
     /// Invalidate a scope after a durable mutation, including any cold reads
@@ -1541,14 +1545,16 @@ impl Gateway {
 
     /// Invalidate all buckets under one publication generation after an atomic
     /// static configuration replacement. In-flight reads cannot reinstall them.
+    /// Explicit in-process policy definitions remain configured.
     pub fn invalidate_quota_cache(&self) {
         self.configuration.quotas.invalidate_all();
     }
 
     /// Remove a single quota policy from its `(namespace, tenant)`
     /// bucket by its `id`. Returns the removed policy if it existed.
-    /// The enclosing bucket is dropped if it becomes empty so that
-    /// the cold-path loader re-scans on the next dispatch.
+    /// Removes its local definition and invalidates the distributed observation
+    /// of this bucket. Persisted records are not deleted and may reappear on
+    /// the next durable lookup.
     pub fn remove_quota_policy_by_id(
         &self,
         namespace: &str,

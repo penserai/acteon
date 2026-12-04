@@ -236,3 +236,25 @@ shared state conformance suite, then repair every backend's literal matching.
 - Required formatting, workspace Clippy/tests, all-target compilation and
   frontend lint/build pass. Route, permission and fixture inventories pass.
   H07, H11, S01 and S02 remain; the overall goal is still active.
+
+### Authoritative local quota configuration
+
+- S01: builder and embedding API quota definitions now have separate ownership
+  from expiring distributed observations. Cache invalidation and expiry cannot
+  discard local configuration. Local definitions override persisted policies
+  only for the same ID and immutable scope; other persisted policies still
+  participate in enforcement. Conflicting identities, duplicate scopes and
+  combined buckets exceeding 32 policies fail closed.
+- Distributed lookup failures retain local policy enforcement; malformed or
+  blocked durable indexes still fail closed. Distributed observations, including
+  misses, have a 1,024-bucket limit. Expired/old observations can be evicted without
+  removing authoritative definitions; the next access reloads durable state.
+- All ten quota-cache tests pass, including four new lifetime, capacity and
+  composition regressions. Combined validation passes formatting, workspace
+  Clippy, 4,181 tests (54 environment-gated tests ignored), all-target compilation
+  and frontend lint/build. An optional Clippy run over every server test target
+  also exposed existing test-style lint debt; the required workspace gate passes.
+- S01 remains in progress: silences and time intervals still need fenced durable
+  mutation ownership and coherent post-commit refresh. Review source ownership
+  for local template/profile/silence/interval definitions before closing S01.
+  H07, H11 and S02 also remain; 11 of the 15 original requirements are complete.

@@ -14,7 +14,7 @@ pub(crate) type ScopedTemplates = HashMap<String, acteon_core::Template>;
 type ScopedProfiles = HashMap<String, acteon_core::TemplateProfile>;
 
 mod quotas;
-pub(crate) use quotas::{CachedPolicy, QuotaCache};
+pub(crate) use quotas::QuotaCache;
 
 #[derive(Default)]
 pub(crate) struct TemplateCatalog {

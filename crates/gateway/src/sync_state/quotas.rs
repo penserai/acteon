@@ -10,17 +10,21 @@ use parking_lot::RwLock;
 
 const CACHE_TTL_SECS: i64 = 60;
 const LOAD_ATTEMPTS: usize = 8;
+const MAX_CACHED_BUCKETS: usize = 1024;
 
 #[derive(Debug, Clone)]
-pub(crate) struct CachedPolicy {
-    pub(crate) policies: Vec<QuotaPolicy>,
-    pub(crate) cached_at: DateTime<Utc>,
+struct CachedPolicy {
+    policies: Vec<QuotaPolicy>,
+    cached_at: DateTime<Utc>,
 }
 
 #[cfg(test)]
 mod tests;
 
 struct Snapshot {
+    // Builder and embedding API definitions are configuration, not expiring
+    // observations of the distributed store.
+    local: HashMap<String, Vec<QuotaPolicy>>,
     buckets: HashMap<String, CachedPolicy>,
     generation: u64,
 }
@@ -30,38 +34,43 @@ pub(crate) struct QuotaCache {
 }
 
 impl QuotaCache {
-    pub(crate) fn new(buckets: HashMap<String, CachedPolicy>) -> Self {
+    pub(crate) fn new(local: HashMap<String, Vec<QuotaPolicy>>) -> Self {
         Self {
             snapshot: RwLock::new(Snapshot {
-                buckets,
+                local,
+                buckets: HashMap::new(),
                 generation: 0,
             }),
         }
     }
 
     pub(crate) fn all(&self) -> Vec<QuotaPolicy> {
-        self.snapshot
-            .read()
-            .buckets
-            .values()
-            .flat_map(|bucket| bucket.policies.clone())
-            .collect()
+        let snapshot = self.snapshot.read();
+        let mut policies: Vec<_> = snapshot.local.values().flatten().cloned().collect();
+        for (key, bucket) in &snapshot.buckets {
+            for policy in &bucket.policies {
+                if !snapshot
+                    .local
+                    .get(key)
+                    .is_some_and(|local| local.iter().any(|local| local.id == policy.id))
+                {
+                    policies.push(policy.clone());
+                }
+            }
+        }
+        policies
     }
 
     /// In-process configuration API, also used by embedders without persistence.
-    pub(crate) fn set(&self, policy: QuotaPolicy, now: DateTime<Utc>) {
+    pub(crate) fn set(&self, policy: QuotaPolicy) {
         let mut snapshot = self.snapshot.write();
         snapshot.generation += 1;
         let key = format!("{}:{}", policy.namespace, policy.tenant);
-        let bucket = snapshot.buckets.entry(key).or_insert_with(|| CachedPolicy {
-            policies: vec![],
-            cached_at: now,
-        });
-        bucket.cached_at = now;
-        if let Some(slot) = bucket.policies.iter_mut().find(|p| p.id == policy.id) {
+        let bucket = snapshot.local.entry(key).or_default();
+        if let Some(slot) = bucket.iter_mut().find(|p| p.id == policy.id) {
             *slot = policy;
         } else {
-            bucket.policies.push(policy);
+            bucket.push(policy);
         }
     }
 
@@ -70,13 +79,15 @@ impl QuotaCache {
         // Even a missing bucket may have a cold read in flight.
         snapshot.generation += 1;
         let key = format!("{namespace}:{tenant}");
-        let bucket = snapshot.buckets.get_mut(&key)?;
-        let pos = bucket.policies.iter().position(|policy| policy.id == id)?;
-        let removed = bucket.policies.remove(pos);
-        if bucket.policies.is_empty() {
-            snapshot.buckets.remove(&key);
+        let cached = snapshot.buckets.remove(&key);
+        let removed = snapshot.local.get_mut(&key).and_then(|bucket| {
+            let pos = bucket.iter().position(|policy| policy.id == id)?;
+            Some(bucket.remove(pos))
+        });
+        if snapshot.local.get(&key).is_some_and(Vec::is_empty) {
+            snapshot.local.remove(&key);
         }
-        Some(removed)
+        removed.or_else(|| cached?.policies.into_iter().find(|policy| policy.id == id))
     }
 
     pub(crate) fn invalidate(&self, namespace: &str, tenant: &str) {
@@ -105,7 +116,10 @@ impl QuotaCache {
                 if let Some(bucket) = snapshot.buckets.get(&key)
                     && (now - bucket.cached_at).num_seconds() < CACHE_TTL_SECS
                 {
-                    return Ok(bucket.policies.clone());
+                    return merge_policies(
+                        &bucket.policies,
+                        snapshot.local.get(&key).map(Vec::as_slice),
+                    );
                 }
                 snapshot.generation
             };
@@ -116,19 +130,88 @@ impl QuotaCache {
                 // a newer accepted local policy through fail-open handling.
                 continue;
             }
-            let policies = loaded?;
+            let policies = match loaded {
+                Ok(policies) => policies,
+                Err(QuotaMutationError::Store(error)) if snapshot.local.contains_key(&key) => {
+                    tracing::warn!(%error, "distributed quota lookup failed; retaining local policy enforcement");
+                    return merge_policies(&[], snapshot.local.get(&key).map(Vec::as_slice));
+                }
+                Err(error) => return Err(error),
+            };
+            let combined = merge_policies(&policies, snapshot.local.get(&key).map(Vec::as_slice))?;
             snapshot.generation += 1;
+            // Empty observations have the same finite budget as populated
+            // buckets. Arbitrary tenant misses cannot grow this cache forever.
+            if !snapshot.buckets.contains_key(&key) && snapshot.buckets.len() >= MAX_CACHED_BUCKETS
+            {
+                snapshot
+                    .buckets
+                    .retain(|_, bucket| (now - bucket.cached_at).num_seconds() < CACHE_TTL_SECS);
+                if snapshot.buckets.len() >= MAX_CACHED_BUCKETS {
+                    let oldest = snapshot
+                        .buckets
+                        .iter()
+                        .min_by_key(|(_, bucket)| bucket.cached_at)
+                        .map(|(key, _)| key.clone());
+                    if let Some(oldest) = oldest {
+                        snapshot.buckets.remove(&oldest);
+                    }
+                }
+            }
             snapshot.buckets.insert(
                 key.clone(),
                 CachedPolicy {
-                    policies: policies.clone(),
+                    policies,
                     cached_at: now,
                 },
             );
-            return Ok(policies);
+            return Ok(combined);
         }
         Err(QuotaMutationError::Conflict(
             "quota cache changed repeatedly during lookup".into(),
         ))
     }
+}
+
+fn merge_policies(
+    durable: &[QuotaPolicy],
+    local: Option<&[QuotaPolicy]>,
+) -> Result<Vec<QuotaPolicy>, QuotaMutationError> {
+    let mut combined = durable.to_vec();
+    for policy in local.into_iter().flatten() {
+        policy
+            .validate_scope()
+            .map_err(QuotaMutationError::Invalid)?;
+        if let Some(existing) = combined
+            .iter_mut()
+            .find(|existing| existing.id == policy.id)
+        {
+            if existing.namespace != policy.namespace
+                || existing.tenant != policy.tenant
+                || existing.provider != policy.provider
+                || existing.principal != policy.principal
+            {
+                return Err(QuotaMutationError::Invalid(
+                    "local and durable quota identity disagree".into(),
+                ));
+            }
+            *existing = policy.clone();
+        } else {
+            combined.push(policy.clone());
+        }
+    }
+    if combined.len() > acteon_core::MAX_POLICIES_PER_BUCKET {
+        return Err(QuotaMutationError::Invalid(
+            "combined local and durable quota bucket exceeds policy cap".into(),
+        ));
+    }
+    let mut scopes = std::collections::HashSet::new();
+    for policy in &combined {
+        if !scopes.insert((&policy.provider, &policy.principal, policy.per_principal)) {
+            return Err(QuotaMutationError::Invalid(
+                "combined local and durable quota bucket contains duplicate scopes".into(),
+            ));
+        }
+    }
+    Ok(combined)
 }

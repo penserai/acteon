@@ -432,6 +432,21 @@ discover changes through the 60-second TTL. The embedded gateway's explicit
 `set_quota_policy` method remains an in-process configuration operation; durable
 writers use `invalidate_quota_scope` after committing their complete mutation.
 
+Policies supplied through the Rust builder or `set_quota_policy` are authoritative
+local definitions. They survive the 60-second cache TTL and distributed cache
+invalidation. They override persisted policies with the same ID and immutable
+scope; other persisted policies remain enforced. Conflicting identities,
+duplicate scopes, and a combined bucket exceeding 32 policies fail closed.
+Storage lookup failures retain local policy enforcement while preserving the
+existing fail-open behavior for unavailable distributed policies. Remove local
+definitions explicitly with `remove_quota_policy_by_id`; durable records require
+the mutation API.
+
+The distributed observation cache holds at most 1,024 buckets, including empty
+results. It evicts expired observations first, then the oldest observation.
+Eviction triggers a complete durable reload on the next access and never evicts
+local definitions.
+
 **Response (200):** Updated `QuotaPolicy` object.
 
 ### `DELETE /v1/quotas/{id}` -- Delete
