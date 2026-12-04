@@ -172,7 +172,7 @@ nom = "7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
 # 0.7.20 breaks fe2o3-amqp 0.14 on Rust 1.88 (Azure Event Hubs).
 # Removal criteria and the feature gate are recorded in docs/security-dependencies.md.
-tokio-util = { version = "=0.7.18", features = ["rt", "io"] }
+tokio-util = { version = "=0.7.19", features = ["rt", "io"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
