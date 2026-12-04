@@ -666,6 +666,7 @@ impl StateStore for DynamoStateStore {
                 .client
                 .query()
                 .table_name(&self.table_name)
+                .consistent_read(true)
                 .key_condition_expression("pk = :pk AND begins_with(sk, :sk_prefix)")
                 .expression_attribute_values(":pk", AttributeValue::S(pk.clone()))
                 .expression_attribute_values(":sk_prefix", AttributeValue::S(sk_prefix.clone()))
@@ -790,6 +791,7 @@ impl StateStore for DynamoStateStore {
             .client
             .query()
             .table_name(&self.table_name)
+            .consistent_read(true)
             .key_condition_expression("pk = :pk AND begins_with(sk, :sk_prefix)")
             .expression_attribute_values(":pk", AttributeValue::S(pk))
             .expression_attribute_values(":sk_prefix", AttributeValue::S(sk_prefix))
@@ -851,6 +853,7 @@ impl StateStore for DynamoStateStore {
                 .client
                 .scan()
                 .table_name(&self.table_name)
+                .consistent_read(true)
                 .filter_expression(
                     "begins_with(pk, :pk_prefix) AND begins_with(sk, :sk_prefix) AND \
                      (attribute_not_exists(expires_at) OR expires_at > :now)",
@@ -956,6 +959,7 @@ impl StateStore for DynamoStateStore {
             .client
             .scan()
             .table_name(&self.table_name)
+            .consistent_read(true)
             .filter_expression(
                 "begins_with(pk, :pk_prefix) AND begins_with(sk, :sk_prefix) AND \
                  (attribute_not_exists(expires_at) OR expires_at > :now)",
@@ -1121,6 +1125,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "scan_consistency_tests.rs"]
+mod scan_consistency_tests;
 
 #[cfg(all(test, feature = "integration"))]
 mod integration_tests {

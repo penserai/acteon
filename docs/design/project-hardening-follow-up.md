@@ -197,3 +197,18 @@ shared state conformance suite, then repair every backend's literal matching.
   the bounded enforcement loader alone would break this recovery path.
 - H07: preserve original identity and failure time across inspection, decryption,
   claim expiration and replay; acknowledge only after a recoverable outcome.
+
+### Strong scan consistency correction
+
+- Rechecking the H02/H05 assumptions found that DynamoDB canonical scans still
+  used eventual consistency. A current revision could therefore fence stale
+  scan results. All scoped/global scan paths now explicitly request strong
+  reads; pagination still needs the revision fence for concurrent writes.
+- A local HTTP test inspects the actual AWS SDK requests from all six scan APIs.
+  This verifies the consistency setting that DynamoDB Local cannot reliably
+  distinguish through ordinary conformance tests. The state-store scan contract
+  now requires visibility of writes committed before the read begins.
+- All 19 DynamoDB library/integration tests and 4,156 workspace tests pass (54
+  environment-gated tests ignored), together with formatting, workspace Clippy,
+  all-target compilation and frontend lint/build. Strong scans consume more
+  read capacity; the backend documentation records this tradeoff.

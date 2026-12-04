@@ -1,6 +1,13 @@
 # DynamoDB Backend
 
-The DynamoDB backend provides strongly consistent state storage and audit trail using AWS DynamoDB with conditional writes.
+The DynamoDB backend provides state storage and an audit trail using AWS DynamoDB with conditional writes.
+
+Canonical state queries and scans explicitly request strong consistency,
+including bounded/paginated variants. Configuration publication reads a revision
+before and after scanning; eventual scans could otherwise omit records committed
+before that revision. Strong reads consume more read capacity than eventual
+reads. They do not provide a cross-page snapshot, so the revision fence is still
+required when concurrent writers can change the catalog.
 
 <span class="badge production">Production</span> for AWS-native deployments
 

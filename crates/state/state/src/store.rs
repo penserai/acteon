@@ -235,6 +235,11 @@ pub trait StateStore: Send + Sync {
     /// namespace, tenant, and kind. The `prefix` parameter filters keys that
     /// start with the given string after the kind prefix.
     ///
+    /// Canonical reads must reflect writes committed before the read began.
+    /// This also applies to paginated and cross-scope scans: publication
+    /// revision fences cannot compensate for eventual-read lag. Concurrent
+    /// writes may still interleave across pages; this is not a snapshot API.
+    ///
     /// This operation may be expensive on some backends. Use sparingly.
     async fn scan_keys(
         &self,
