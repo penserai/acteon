@@ -758,9 +758,11 @@ TOML fields are errors. Any invalid entry rejects the entire replacement and
 leaves the previous catalog intact; successful reports retain `skipped: 0` for
 compatibility. Syntax checks compile templates without executing them.
 
-Templates, profiles, name indexes, and their publication revision commit in one
-atomic transaction. The portable limit is 64 changed keys, including name
-indexes and the revision. Oversized replacements fail before any writes; split
+Templates, profiles, name indexes, scoped discovery hints, and their publication
+revision commit in one atomic transaction. The portable limit is 64 transaction
+keys, including name indexes, one discovery hint per changed/deleted record, and
+the revision. Creating 21 templates with distinct names consumes 64 keys;
+creating 22 at once exceeds the budget. Oversized replacements fail before any writes; split
 large changes into successive complete manifests that retain unchanged entries.
 Small edits remain possible in catalogs larger than this limit. Reload retries
 preserve creation timestamps and unchanged update timestamps.

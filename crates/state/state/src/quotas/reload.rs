@@ -221,7 +221,15 @@ pub async fn publish_static_manifest(
         // cannot make a no-op result acknowledge a superseded configuration.
         let mut batch: Vec<_> = changes.iter().map(Change::mutation).collect();
         batch.push(revision.mutation());
-        if store.conditional_batch(&batch).await? {
+        let discovery = crate::catalog_index::prepare(store, &batch).await?;
+        let keys = batch.len() + discovery.additional_keys();
+        if keys > crate::batch::MAX_BATCH_KEYS {
+            return Err(QuotaMutationError::Invalid(format!(
+                "replacement needs {keys} transaction keys including scoped discovery; maximum is {}. Split large replacements into successive complete manifests; no changes were applied",
+                crate::batch::MAX_BATCH_KEYS
+            )));
+        }
+        if discovery.commit().await? {
             return Ok(StaticQuotaPublication {
                 upserted: desired.len(),
                 deleted,

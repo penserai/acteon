@@ -392,7 +392,8 @@ explicitly remove the file-managed set. The legacy `skipped` report field remain
 present for compatibility and is zero for successful reloads.
 
 A static reload publishes its entire replacement in one transaction, including
-canonical policies, affected tenant indexes and a shared catalog revision.
+canonical policies, affected tenant indexes, scoped discovery hints and a shared
+catalog revision.
 Concurrent API changes and competing reloads invalidate the observed revision
 and retry the plan. API-managed policies remain in the resulting indexes.
 Unchanged static records preserve their timestamps, so retrying a lost reload
@@ -400,12 +401,13 @@ response is safe. Upgrade all replicas to publication-aware writers before
 relying on complete static-set replacement during concurrent reloads.
 
 The portable transaction budget is **64 keys**: changed/deleted policy records,
-affected indexes, and one publication revision. A replacement exceeding this
+affected enforcement indexes, one scoped discovery hint per changed/deleted
+policy, and one publication revision. A replacement exceeding this
 budget fails before any writes. This limits the size of a single change, not the
 total catalog: large existing catalogs still support small edits. For a large
 replacement, publish successive complete files, each retaining policies that
-are not being changed or removed in that step. For example, adding 31 policies
-in distinct new tenant scopes needs 63 keys; adding 32 needs 65 and is rejected.
+are not being changed or removed in that step. For example, adding 21 policies
+in distinct new tenant scopes needs 64 keys; adding 22 needs 67 and is rejected.
 
 The `_source` label is reserved. API creation cannot assign it, and label updates
 preserve an existing static policy's source. Ordinary labels remain editable.

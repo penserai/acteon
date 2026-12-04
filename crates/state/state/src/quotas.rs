@@ -310,8 +310,9 @@ pub async fn create(
             )));
         }
         let (index, payload) = planned_index(store, policy).await?;
-        if store
-            .conditional_batch(&[
+        if crate::catalog_index::commit(
+            store,
+            &[
                 ConditionalMutation {
                     key: &key,
                     condition: BatchCondition::Absent,
@@ -323,8 +324,9 @@ pub async fn create(
                     change: BatchChange::Put(&payload),
                 },
                 revision.mutation(),
-            ])
-            .await?
+            ],
+        )
+        .await?
         {
             return Ok(());
         }
@@ -356,8 +358,9 @@ pub async fn replace_observed(
     let (index, payload) = planned_index(store, policy).await?;
     // Always advance the index version, even when membership is unchanged.
     // This also gives readers a revision fence covering policy content updates.
-    Ok(store
-        .conditional_batch(&[
+    Ok(crate::catalog_index::commit(
+        store,
+        &[
             ConditionalMutation {
                 key: &key,
                 condition: BatchCondition::Matches {
@@ -372,8 +375,9 @@ pub async fn replace_observed(
                 change: BatchChange::Put(&payload),
             },
             revision.mutation(),
-        ])
-        .await?)
+        ],
+    )
+    .await?)
 }
 
 pub async fn upsert(
@@ -443,8 +447,9 @@ pub async fn delete_canonical(
             .cloned()
             .collect();
         let payload = index.payload(ids)?;
-        if store
-            .conditional_batch(&[
+        if crate::catalog_index::commit(
+            store,
+            &[
                 ConditionalMutation {
                     key: &key,
                     condition: BatchCondition::Matches {
@@ -459,8 +464,9 @@ pub async fn delete_canonical(
                     change: BatchChange::Put(&payload),
                 },
                 revision.mutation(),
-            ])
-            .await?
+            ],
+        )
+        .await?
         {
             return Ok(Some(policy));
         }

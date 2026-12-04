@@ -1,6 +1,8 @@
 use acteon_core::{Silence, SilenceMatcher, TimeInterval, silence::MatchOp};
 use chrono::{Duration, Utc};
 
+use super::catalog_discovery::assert_hint;
+use crate::schedules::ScheduleRecord;
 use crate::{StateError, StateStore, schedules};
 
 pub(super) async fn run(store: &dyn StateStore) -> Result<(), StateError> {
@@ -23,6 +25,14 @@ async fn verify(store: &dyn StateStore) -> Result<(), schedules::ScheduleError> 
         updated_at: now,
     };
     schedules::create(store, &interval).await?;
+    assert_hint(
+        store,
+        &interval.key(),
+        &interval.namespace,
+        &interval.tenant,
+        true,
+    )
+    .await?;
     assert!(matches!(
         schedules::create(store, &interval).await,
         Err(schedules::ScheduleError::Conflict(_))
@@ -40,6 +50,14 @@ async fn verify(store: &dyn StateStore) -> Result<(), schedules::ScheduleError> 
             .await?
             .unwrap();
     assert!(schedules::delete_observed(store, &observed).await?);
+    assert_hint(
+        store,
+        &interval.key(),
+        &interval.namespace,
+        &interval.tenant,
+        false,
+    )
+    .await?;
 
     let silence = Silence {
         id: "catalog-silence".into(),
@@ -54,6 +72,14 @@ async fn verify(store: &dyn StateStore) -> Result<(), schedules::ScheduleError> 
         updated_at: now,
     };
     schedules::create(store, &silence).await?;
+    assert_hint(
+        store,
+        &silence.key(),
+        &silence.namespace,
+        &silence.tenant,
+        true,
+    )
+    .await?;
     let observed = schedules::load_silence(store, &silence.id).await?.unwrap();
     assert!(schedules::expire_silence(store, &observed, now).await?);
     assert!(!schedules::delete_observed(store, &observed).await?);
@@ -63,5 +89,13 @@ async fn verify(store: &dyn StateStore) -> Result<(), schedules::ScheduleError> 
     assert_eq!(expired.value().created_at, silence.created_at);
     assert!(!expired.value().is_active_at(now + Duration::hours(1)));
     assert!(schedules::delete_observed(store, &expired).await?);
+    assert_hint(
+        store,
+        &silence.key(),
+        &silence.namespace,
+        &silence.tenant,
+        false,
+    )
+    .await?;
     Ok(())
 }
