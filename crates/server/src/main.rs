@@ -1882,27 +1882,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // global canonical scan could bypass a blocked discovery bucket and would
     // expose partial configuration while warming individual records.
 
-    // Load retention policies from state store on startup.
-    match store
-        .scan_keys_by_kind(acteon_state::KeyKind::Retention)
-        .await
-    {
-        Ok(entries) => {
-            let mut count = 0usize;
-            for (_key, value) in entries {
-                if let Ok(policy) = serde_json::from_str::<acteon_core::RetentionPolicy>(&value) {
-                    gateway.set_retention_policy(policy);
-                    count += 1;
-                }
-            }
-            if count > 0 {
-                info!(count, "loaded retention policies from state store");
-            }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to load retention policies from state store");
-        }
-    }
+    // Audit retention reads current durable scope authority. Copying startup
+    // records into embedded definitions would hide later remote changes.
 
     // Templates and profiles publish together through the same revision-fenced
     // loader used after mutations and by background reconciliation.

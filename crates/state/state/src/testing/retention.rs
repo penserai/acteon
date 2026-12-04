@@ -45,6 +45,7 @@ async fn verify(store: &dyn StateStore) -> Result<(), retention::RetentionError>
     assert!(!retention::delete_observed(store, &old).await?);
     let current = retention::load(store, &policy.id).await?.unwrap();
     assert!(current.value().compliance_hold);
+    assert_cold_scope(store, &policy).await;
     let scope = acteon_core::TenantContext::new(&policy.namespace, &policy.tenant);
     let mut cursor = None;
     let mut found = Vec::new();
@@ -70,6 +71,12 @@ async fn verify(store: &dyn StateStore) -> Result<(), retention::RetentionError>
     .expect("retention discovery completes")?;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, key.canonical());
+    assert!(
+        retention::load_scope(store, &policy.namespace, &policy.tenant)
+            .await?
+            .unwrap()
+            .compliance_hold
+    );
     assert!(retention::delete_observed(store, &current).await?);
     assert_hint(store, &key, &policy.namespace, &policy.tenant, false).await?;
     assert!(
@@ -78,5 +85,43 @@ async fn verify(store: &dyn StateStore) -> Result<(), retention::RetentionError>
             .await?
             .is_none()
     );
+    assert!(
+        retention::load_scope(store, &policy.namespace, &policy.tenant)
+            .await?
+            .is_none()
+    );
+    assert!(
+        store
+            .get(&retention::revision_key(&policy.namespace, &policy.tenant))
+            .await?
+            .is_some(),
+        "scope revision survives deletion"
+    );
     Ok(())
+}
+
+async fn assert_cold_scope(store: &dyn StateStore, policy: &RetentionPolicy) {
+    // Exercise a genuinely cold internal consumer, with no caller-managed
+    // cursor and no earlier scan warming native backend indexes.
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            match retention::load_scope(store, &policy.namespace, &policy.tenant).await {
+                Ok(Some(value)) => {
+                    assert!(value.compliance_hold);
+                    break;
+                }
+                Err(retention::RetentionError::Conflict(message))
+                    if message.contains("migration") => {}
+                other => panic!(
+                    "cold retention lookup failed: {}",
+                    match other {
+                        Ok(_) => "missing policy".into(),
+                        Err(error) => error.to_string(),
+                    }
+                ),
+            }
+        }
+    })
+    .await
+    .expect("internal retention migration makes durable progress");
 }

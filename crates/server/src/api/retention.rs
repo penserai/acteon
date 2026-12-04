@@ -292,10 +292,6 @@ pub async fn create_retention(
         return mutation_error(&error);
     }
 
-    // Register in gateway (uses interior mutability via RwLock).
-    let gw = state.gateway.as_ref();
-    gw.set_retention_policy(policy.clone());
-
     let resp = policy_to_response(&policy);
     (StatusCode::CREATED, Json(serde_json::json!(resp))).into_response()
 }
@@ -462,7 +458,6 @@ pub async fn update_retention(
         req.apply(&mut policy);
         match retention::replace_observed(state_store.as_ref(), &observed, &policy).await {
             Ok(true) => {
-                gw.set_retention_policy(policy.clone());
                 return (
                     StatusCode::OK,
                     Json(serde_json::json!(policy_to_response(&policy))),
@@ -555,7 +550,6 @@ pub async fn delete_retention(
         }
         match retention::delete_observed(state_store.as_ref(), &observed).await {
             Ok(true) => {
-                gw.remove_retention_policy_by_id(&policy.namespace, &policy.tenant, &policy.id);
                 return StatusCode::NO_CONTENT.into_response();
             }
             Ok(false) => {}

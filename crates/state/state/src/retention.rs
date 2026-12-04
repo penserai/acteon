@@ -5,7 +5,8 @@
 use acteon_core::RetentionPolicy;
 
 use crate::{
-    BatchChange, BatchCondition, ConditionalMutation, KeyKind, StateError, StateKey, StateStore,
+    BatchChange, BatchCondition, ConditionalMutation, KeyKind, PublicationRevision, StateError,
+    StateKey, StateStore,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +31,20 @@ pub fn index_key(namespace: &str, tenant: &str) -> StateKey {
         "_retention",
         KeyKind::Retention,
         format!("idx:{namespace}:{tenant}"),
+    )
+}
+
+mod read;
+pub use read::load_scope;
+
+/// Retained across deletion/recreation so scope readers cannot accept an ABA.
+#[must_use]
+pub fn revision_key(namespace: &str, tenant: &str) -> StateKey {
+    StateKey::new(
+        "_system",
+        "_retention",
+        KeyKind::Custom("retention_scope_revision_v1".into()),
+        serde_json::to_string(&(namespace, tenant)).expect("string tuple serializes"),
     )
 }
 
@@ -109,6 +124,8 @@ pub async fn create(
     let key = policy_key(&policy.id);
     let index = index_key(&policy.namespace, &policy.tenant);
     let raw = encode(policy)?;
+    let revision =
+        PublicationRevision::read(store, revision_key(&policy.namespace, &policy.tenant)).await?;
     if !crate::catalog_index::commit(
         store,
         &[
@@ -122,6 +139,7 @@ pub async fn create(
                 condition: BatchCondition::Absent,
                 change: BatchChange::Put(&policy.id),
             },
+            revision.mutation(),
         ],
     )
     .await?
@@ -161,6 +179,8 @@ pub async fn replace_observed(
         ));
     }
     let raw = encode(replacement)?;
+    let revision =
+        PublicationRevision::read(store, revision_key(&old.namespace, &old.tenant)).await?;
     let index = index_key(&old.namespace, &old.tenant);
     let prior = store.get_versioned(&index).await?;
     if prior.as_ref().is_some_and(|(id, _)| id != &old.id) {
@@ -181,6 +201,7 @@ pub async fn replace_observed(
                 condition: condition(prior.as_ref()),
                 change: BatchChange::Put(&old.id),
             },
+            revision.mutation(),
         ],
     )
     .await?)
@@ -193,6 +214,8 @@ pub async fn delete_observed(
     observed: &Observed,
 ) -> Result<bool, RetentionError> {
     let policy = observed.value();
+    let revision =
+        PublicationRevision::read(store, revision_key(&policy.namespace, &policy.tenant)).await?;
     let index = index_key(&policy.namespace, &policy.tenant);
     let prior = store.get_versioned(&index).await?;
     let change = if prior.as_ref().is_some_and(|(id, _)| id == &policy.id) {
@@ -213,6 +236,7 @@ pub async fn delete_observed(
                 condition: condition(prior.as_ref()),
                 change,
             },
+            revision.mutation(),
         ],
     )
     .await?)

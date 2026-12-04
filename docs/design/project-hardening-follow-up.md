@@ -14,7 +14,7 @@ the integrated validation gates below are satisfied.
 | H02 | Invalid or interrupted static quota reload preserves a coherent configuration | Complete | Invalid-entry regression; complete validation before writes; recoverable revision publication and interrupted-reload tests |
 | H03 | Quota canonical records and discovery converge after interrupted mutation | Complete | Fault injection at create/delete/index boundaries; no enabled but undiscoverable policy; bounded durable repair |
 | H04 | Concurrent template/profile mutations preserve uniqueness and references | Complete | Concurrent create, update/delete, and cross-replica reference tests with version-fenced mutation ownership |
-| H05 | Configuration snapshots cannot replace newer accepted changes | Reopened | Existing snapshot proofs hold; newly reproduced retention-cache race requires fenced publication and durable cross-replica lookup |
+| H05 | Configuration snapshots cannot replace newer accepted changes | Complete | Earlier revisioned snapshot proofs plus retention scope-revision fencing, current cross-replica audit reads, and emitted-audit regressions |
 | H06 | HTTP and HTTPS share bounded graceful shutdown | Complete | Active request, SSE, TLS handshake and worker shutdown tests under one overall deadline |
 | H07 | DLQ supports recoverable inspection, claim/ack, replay and discard | Complete | Scoped API/SDK/UI contracts; no payload loss on response loss/decryption/storage failure; stable entry identity and retention |
 | H08 | Webhook logs and transport errors never expose URL secrets | Complete | Captured-log and failure-response tests with path/query secrets across execute, multipart, and health |
@@ -462,3 +462,32 @@ replicas, and preserve explicit embedded configuration ownership. Add controlled
 late-result, deletion/recreation, failed-read and cross-replica tests. Do not close
 H05 on the earlier quota/template/schedule proofs alone. H05, H11 and S02 remain
 unfinished; the other twelve plan items retain their recorded evidence.
+
+
+### Retention authority reads (H05 closed again)
+
+- The reproduced late-response race is fixed by removing persisted-policy copies
+  from the gateway's embedded configuration map. REST writes and startup no
+  longer install durable observations as local overrides. Every gateway audit
+  expiry decision, including chain/intent paths, awaits a bounded scope read.
+- Retention mutations advance a per-scope revision in their atomic batch. That
+  revision survives deletion/recreation and fences canonical discovery reads.
+  Legacy orphans are included; duplicate/incomplete discovery, invalid discovered
+  records, failures and timeouts produce no expiry for new audit records.
+- Explicit embedded definitions remain separate and take precedence. Their local
+  generation fences in-flight reads and obsolete errors. Removing an override
+  reveals durable authority; remote writes cannot overwrite embedded ownership.
+- Each state lookup has a two-second deadline and at most two attempts of two
+  32-candidate pages (plus native lookahead; Redis migration remains a work hint).
+  Internal migration cursors persist across requests and are removed when native
+  discovery completes, preventing endless cold-start restarts.
+- Six controlled gateway tests cover cross-replica updates, deletion/recreation,
+  lost acknowledgements, local changes, failures/deadlines and legacy duplicates.
+  HTTP tests reproduce the original delayed response and verify actual emitted
+  audit expiry, plus remote mutations and lost responses. All four state backends
+  pass cold internal lookup conformance without pre-warmed indexes or external
+  cursors.
+- Required validation passes: 4,239 workspace tests (56 environment-gated tests
+  ignored), formatting, workspace Clippy, all-target compilation, UI lint/build,
+  strict documentation and inventory checks. H05 is complete again. H11 and S02
+  remain unfinished; thirteen of the fifteen plan items have acceptance evidence.

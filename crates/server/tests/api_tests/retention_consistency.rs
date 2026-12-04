@@ -147,9 +147,9 @@ async fn retention_mutations_reauthorize_recreated_foreign_records() {
 }
 
 #[tokio::test]
-async fn deleting_a_legacy_duplicate_preserves_the_survivor_and_its_cache() {
+async fn deleting_a_legacy_duplicate_preserves_the_survivor_and_audit_authority() {
     let store = Arc::new(MemoryStateStore::new());
-    let (app, gateway) = replica(store.clone());
+    let (app, gateway, audit) = audited_replica(store.clone());
     let (status, current) = request(
         app.clone(),
         "POST",
@@ -179,9 +179,12 @@ async fn deleting_a_legacy_duplicate_preserves_the_survivor_and_its_cache() {
             .0,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(
-        gateway.retention_policies()["default:default"].id,
-        current["id"].as_str().unwrap()
+    assert!(gateway.retention_policies().is_empty());
+    assert!(
+        audit_record(&gateway, audit.as_ref())
+            .await
+            .expires_at
+            .is_none()
     );
     assert_eq!(
         store
@@ -190,5 +193,172 @@ async fn deleting_a_legacy_duplicate_preserves_the_survivor_and_its_cache() {
             .unwrap()
             .unwrap(),
         current["id"].as_str().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn late_retention_response_cannot_restore_old_audit_expiry() {
+    use acteon_state::testing::faults::WriteOperation;
+    let inner = Arc::new(MemoryStateStore::new());
+    let store = Arc::new(FaultStore::new(inner.clone()));
+    let (app, gateway, audit) = audited_replica(store.clone());
+    let (_, record) = request(app.clone(), "POST", "/v1/retention", json!({})).await;
+    assert!(
+        audit_record(&gateway, audit.as_ref())
+            .await
+            .expires_at
+            .is_some()
+    );
+    let id = record["id"].as_str().unwrap().to_owned();
+    let path = format!("/v1/retention/{id}");
+    let resume = store
+        .pause_next(
+            KeyKind::Retention,
+            WriteOperation::ConditionalBatch,
+            FaultTiming::After,
+        )
+        .unwrap();
+    let pending = tokio::spawn({
+        let app = app.clone();
+        let path = path.clone();
+        async move { request(app, "PUT", &path, json!({"description":"late"})).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if retention::load(inner.as_ref(), &id)
+                .await
+                .unwrap()
+                .unwrap()
+                .value()
+                .description
+                .as_deref()
+                == Some("late")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        request(app, "PUT", &path, json!({"compliance_hold":true}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    resume.send(()).unwrap();
+    assert_eq!(pending.await.unwrap().0, StatusCode::OK);
+    assert!(
+        retention::load(inner.as_ref(), &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .value()
+            .compliance_hold
+    );
+    assert!(
+        audit_record(&gateway, audit.as_ref())
+            .await
+            .expires_at
+            .is_none(),
+        "late response restored old audit expiry"
+    );
+}
+
+fn audited_replica(
+    store: Arc<dyn StateStore>,
+) -> (
+    axum::Router,
+    Arc<acteon_gateway::Gateway>,
+    Arc<acteon_audit_memory::MemoryAuditStore>,
+) {
+    let audit = Arc::new(acteon_audit_memory::MemoryAuditStore::new());
+    let mut state = super::build_test_state_with_audit(vec![], Some(audit.clone()));
+    let gateway = Arc::new(
+        acteon_gateway::GatewayBuilder::new()
+            .state(store)
+            .lock(Arc::new(acteon_state_memory::MemoryDistributedLock::new()))
+            .audit(audit.clone())
+            .audit_ttl_seconds(60)
+            .provider(Arc::new(super::MockProvider::new("email")))
+            .build()
+            .unwrap(),
+    );
+    state.gateway = gateway.clone();
+    state.metrics = gateway.metrics_arc();
+    (super::build_app(state), gateway, audit)
+}
+
+async fn audit_record(
+    gateway: &acteon_gateway::Gateway,
+    audit: &dyn acteon_audit::store::AuditStore,
+) -> acteon_audit::record::AuditRecord {
+    let action = acteon_core::Action::new("default", "default", "email", "send", json!({}));
+    let id = action.id.to_string();
+    assert!(matches!(
+        gateway.dispatch(action, None).await.unwrap(),
+        acteon_core::ActionOutcome::Executed(_)
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(record) = audit.get_by_action_id(&id).await.unwrap() {
+                return record;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn remote_retention_writes_and_lost_responses_control_real_audit_expiry() {
+    use acteon_state::testing::faults::WriteOperation;
+    let inner = Arc::new(MemoryStateStore::new());
+    let store = Arc::new(FaultStore::new(inner.clone()));
+    let (app, _, _) = audited_replica(store.clone());
+    let (_, reader, audit) = audited_replica(inner.clone());
+    let (status, record) = request(
+        app.clone(),
+        "POST",
+        "/v1/retention",
+        json!({"audit_ttl_seconds":120}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!("/v1/retention/{}", record["id"].as_str().unwrap());
+    let first = audit_record(&reader, audit.as_ref()).await;
+    assert_eq!(
+        (first.expires_at.unwrap() - first.dispatched_at).num_seconds(),
+        120
+    );
+    store
+        .fail_next(
+            KeyKind::Retention,
+            WriteOperation::ConditionalBatch,
+            FaultTiming::After,
+        )
+        .unwrap();
+    assert_eq!(
+        request(app.clone(), "PUT", &path, json!({"compliance_hold":true}))
+            .await
+            .0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(
+        audit_record(&reader, audit.as_ref())
+            .await
+            .expires_at
+            .is_none()
+    );
+    assert_eq!(
+        request(app, "DELETE", &path, Value::Null).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let after = audit_record(&reader, audit.as_ref()).await;
+    assert_eq!(
+        (after.expires_at.unwrap() - after.dispatched_at).num_seconds(),
+        60
     );
 }
