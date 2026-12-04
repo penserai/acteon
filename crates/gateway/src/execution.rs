@@ -189,7 +189,9 @@ impl Gateway {
         let prefix = format!("{parent_id}:");
         let mut children = Vec::new();
         let mut cursor: Option<String> = None;
-        for _ in 0..10 {
+        let mut data_pages = 0usize;
+        let mut migration_hops = 0usize;
+        while data_pages < 10 && migration_hops < 256 {
             let page = self
                 .state
                 .scan_keys_page_bounded(
@@ -201,7 +203,12 @@ impl Gateway {
                     100,
                 )
                 .await?;
-            children.extend(page.entries.into_iter().map(|(_, child_id)| child_id));
+            if page.entries.is_empty() && page.index_migration {
+                migration_hops += 1;
+            } else {
+                data_pages += 1;
+                children.extend(page.entries.into_iter().map(|(_, child_id)| child_id));
+            }
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,

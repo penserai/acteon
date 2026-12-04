@@ -2093,9 +2093,16 @@ impl TaskEngine {
     pub async fn list_tasks(&self, scope: &TaskScope) -> Result<Vec<Task>, TaskEngineError> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
-        for _ in 0..10 {
+        let mut data_pages = 0usize;
+        let mut migration_hops = 0usize;
+        while data_pages < 10 && migration_hops < 256 {
             let page = self.list_tasks_page(scope, cursor.as_deref(), 100).await?;
-            out.extend(page.entries);
+            if page.entries.is_empty() && page.index_migration {
+                migration_hops += 1;
+            } else {
+                data_pages += 1;
+                out.extend(page.entries);
+            }
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,

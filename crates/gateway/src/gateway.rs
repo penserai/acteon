@@ -7713,11 +7713,18 @@ impl Gateway {
     ) -> Result<Vec<ChainState>, GatewayError> {
         let mut chains = Vec::new();
         let mut cursor: Option<String> = None;
-        for _ in 0..10 {
+        let mut data_pages = 0usize;
+        let mut migration_hops = 0usize;
+        while data_pages < 10 && migration_hops < 256 {
             let page = self
                 .list_chains_page(namespace, tenant, status_filter, cursor.as_deref(), 100)
                 .await?;
-            chains.extend(page.entries);
+            if page.entries.is_empty() && page.index_migration {
+                migration_hops += 1;
+            } else {
+                data_pages += 1;
+                chains.extend(page.entries);
+            }
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
@@ -8550,11 +8557,18 @@ impl Gateway {
     ) -> Result<Vec<ApprovalStatus>, GatewayError> {
         let mut results = Vec::new();
         let mut cursor: Option<String> = None;
-        for _ in 0..10 {
+        let mut data_pages = 0usize;
+        let mut migration_hops = 0usize;
+        while data_pages < 10 && migration_hops < 256 {
             let page = self
                 .list_pending_approvals_page(namespace, tenant, cursor.as_deref(), 100)
                 .await?;
-            results.extend(page.entries);
+            if page.entries.is_empty() && page.index_migration {
+                migration_hops += 1;
+            } else {
+                data_pages += 1;
+                results.extend(page.entries);
+            }
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
@@ -8572,14 +8586,17 @@ impl Gateway {
         &self,
         kind: KeyKind,
     ) -> Result<Vec<(String, String)>, GatewayError> {
-        const MAX_PAGES: usize = 25;
+        const MAX_DATA_PAGES: usize = 25;
+        const MAX_MIGRATION_HOPS: usize = 256;
         const PAGE_SIZE: usize = 100;
         let deadline = Duration::from_secs(2);
         let started = tokio::time::Instant::now();
         let mut rows = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut data_pages = 0usize;
+        let mut migration_hops = 0usize;
 
-        for _ in 0..MAX_PAGES {
+        while data_pages < MAX_DATA_PAGES && migration_hops < MAX_MIGRATION_HOPS {
             let remaining = deadline
                 .checked_sub(started.elapsed())
                 .ok_or(GatewayError::State(acteon_state::StateError::Timeout(
@@ -8595,7 +8612,12 @@ impl Gateway {
             )
             .await
             .map_err(|_| GatewayError::State(acteon_state::StateError::Timeout(deadline)))??;
-            rows.extend(page.entries);
+            if page.entries.is_empty() && page.index_migration {
+                migration_hops += 1;
+            } else {
+                data_pages += 1;
+                rows.extend(page.entries);
+            }
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
                 None => return Ok(rows),

@@ -34,7 +34,9 @@ impl Gateway {
     ) -> Result<Option<acteon_core::WorkerTask>, GatewayError> {
         let mut found = None;
         let mut cursor: Option<String> = None;
-        for _ in 0..10 {
+        let mut data_pages = 0usize;
+        let mut migration_hops = 0usize;
+        while data_pages < 10 && migration_hops < 256 {
             let page = self
                 .state
                 .scan_keys_page_bounded(
@@ -46,6 +48,11 @@ impl Gateway {
                     100,
                 )
                 .await?;
+            if page.entries.is_empty() && page.index_migration {
+                migration_hops += 1;
+            } else {
+                data_pages += 1;
+            }
             for (key, raw) in page.entries {
                 let Some(task_id) = key.rsplit(':').next() else {
                     continue;

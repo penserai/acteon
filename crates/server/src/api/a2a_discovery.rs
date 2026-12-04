@@ -524,7 +524,9 @@ pub(crate) async fn resolve_tenant_card(
     let started = tokio::time::Instant::now();
     let mut entries = Vec::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..8 {
+    let mut data_pages = 0usize;
+    let mut migration_hops = 0usize;
+    while data_pages < 8 && migration_hops < 256 {
         let remaining = deadline
             .checked_sub(started.elapsed())
             .ok_or_else(|| "agent card discovery timed out".to_owned())?;
@@ -542,7 +544,12 @@ pub(crate) async fn resolve_tenant_card(
         .await
         .map_err(|_| "agent card discovery timed out".to_owned())?
         .map_err(|e| e.to_string())?;
-        entries.extend(page.entries);
+        if page.entries.is_empty() && page.index_migration {
+            migration_hops += 1;
+        } else {
+            data_pages += 1;
+            entries.extend(page.entries);
+        }
         match page.next_cursor {
             Some(next) if entries.len() < 100 => cursor = Some(next),
             _ => break,
