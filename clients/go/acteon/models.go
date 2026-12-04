@@ -967,8 +967,11 @@ type QuotaPolicy struct {
 
 // ListQuotasResponse is the response from listing quota policies.
 type ListQuotasResponse struct {
-	Quotas []QuotaPolicy `json:"quotas"`
-	Count  int           `json:"count"`
+	NextCursor     *string       `json:"next_cursor,omitempty"`
+	Examined       int           `json:"examined"`
+	IndexMigration bool          `json:"index_migration"`
+	Quotas         []QuotaPolicy `json:"quotas"`
+	Count          int           `json:"count"`
 }
 
 // QuotaUsage represents current usage statistics for a quota.
@@ -2444,3 +2447,12 @@ type ListSwarmRunsResponse struct {
 
 // IsProviderPending reports work that needs observation instead of a new send.
 func (o *ActionOutcome) IsProviderPending() bool { return o.Type == OutcomeProviderPending }
+
+// QuotaQuery bounds discovery. Keep filters, limit and offset unchanged with Cursor.
+type QuotaQuery struct {
+	Provider  *string
+	Principal *string
+	Limit     *int
+	Offset    *int
+	Cursor    *string
+}

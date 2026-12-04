@@ -29,6 +29,15 @@ pub enum QuotasCommand {
         /// caller.
         #[arg(long)]
         principal: Option<String>,
+        /// Candidate page size (1..=100).
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Matching rows to skip; keep unchanged with a cursor.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Continuation; keep filters/limit/offset unchanged.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Get a quota policy by ID.
     Get {
@@ -157,7 +166,23 @@ pub async fn run(ops: &OpsClient, args: &QuotasArgs, format: &OutputFormat) -> a
         QuotasCommand::List {
             provider,
             principal,
-        } => run_list(ops, provider.as_ref(), principal.as_ref(), format).await,
+            limit,
+            offset,
+            cursor,
+        } => {
+            run_list(
+                ops,
+                &acteon_ops::acteon_client::QuotaQuery {
+                    provider: provider.clone(),
+                    principal: principal.clone(),
+                    limit: Some(*limit),
+                    offset: Some(*offset),
+                    cursor: cursor.clone(),
+                },
+                format,
+            )
+            .await
+        }
         QuotasCommand::Get { id } => run_get(ops, id, format).await,
         QuotasCommand::Create {
             data,
@@ -228,19 +253,24 @@ pub async fn run(ops: &OpsClient, args: &QuotasArgs, format: &OutputFormat) -> a
 
 async fn run_list(
     ops: &OpsClient,
-    provider: Option<&String>,
-    principal: Option<&String>,
+    query: &acteon_ops::acteon_client::QuotaQuery,
     format: &OutputFormat,
 ) -> anyhow::Result<()> {
-    let resp = ops
-        .list_quotas(provider.map(String::as_str), principal.map(String::as_str))
-        .await?;
+    let resp = ops.list_quotas_page(query).await?;
     match format {
         OutputFormat::Json => {
             info!("{}", serde_json::to_string_pretty(&resp)?);
         }
         OutputFormat::Text => {
-            info!(count = resp.count, "Quotas");
+            info!(
+                count = resp.count,
+                examined = resp.examined,
+                index_migration = resp.index_migration,
+                "Quota page"
+            );
+            if let Some(cursor) = &resp.next_cursor {
+                info!(next_cursor = %cursor, "Continue with --cursor and unchanged filters/limit/offset");
+            }
             for q in &resp.quotas {
                 let enabled = if q.enabled { "ON " } else { "OFF" };
                 let provider_scope = q.provider.as_deref().unwrap_or("*");

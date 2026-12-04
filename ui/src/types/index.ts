@@ -900,6 +900,9 @@ export interface QuotaUsage {
 export interface QuotaListResponse {
   quotas: QuotaPolicy[]
   count: number
+  next_cursor?: string | null
+  examined?: number
+  index_migration?: boolean
 }
 
 export interface CreateQuotaRequest {

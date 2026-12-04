@@ -408,7 +408,8 @@ shared state conformance suite, then repair every backend's literal matching.
 
 | Owner | Remaining query work |
 | --- | --- |
-| `server/api/quotas.rs`, `server/api/templates.rs` | Switch administrative lists from global scans to the scoped catalog; bind cursors to filters and caller scope. Preserve discovery of oversized legacy quota buckets. |
+| `server/api/quotas.rs` | Completed: scoped bounded HTTP paging, query/credential-bound continuation, oversized legacy bucket discovery and SDK/CLI/MCP/UI consumers. |
+| `server/api/templates.rs` | Switch template/profile lists from global scans to the scoped catalog and connect SDK/CLI/MCP/UI consumers, including playground profile discovery. |
 | `server/api/retention.rs` | Completed: atomic observed-value mutations, authoritative audit reads and bounded credential/query-bound HTTP pages, with SDK/CLI/MCP/UI continuations. |
 | `server/api/events.rs`, `server/api/recurring.rs` | Replace scoped full scans with candidate pages; replace recurring admission's full count with a concurrency-safe bounded mechanism. |
 | `gateway/gateway.rs`, `gateway/group_manager.rs`, `gateway/task_engine.rs` | Bound chain, approval, group and task list candidates while preserving their filters and documented ordering. |
@@ -539,3 +540,44 @@ unfinished; the other twelve plan items retain their recorded evidence.
   299 tests plus 16 subtests; Node 241; Go/Java complete suites), as do Python/
   Node lint/type checks, Node package smoke check and six desktop/mobile cases.
   API/permission/fixture inventory checks pass without closing S02.
+
+
+### Bounded quota discovery and shared HTTP paging (H11 in progress)
+
+- Merged scoped catalog foundation PR #523 after all 25 checks succeeded on its
+  exact head. Rebased retention PRs #524/#525 onto the merged foundation with
+  identical source trees; reopened #524 to trigger full CI after the base change.
+- Quota listing now uses a single bounded scoped catalog page, with provider and
+  principal filtering before offset consumption. Empty sparse pages continue;
+  offsets never trigger an internal refill/full scan. `generic` and `any` retain
+  their existing meaning. A 40-policy legacy scope is fully discoverable even
+  though enforcement admits at most 32 policies per bucket.
+- Extracted the bounded HTTP pager shared by retention and quota listings.
+  Kind, filter choices, effective limit/offset and current credential identity,
+  scope, principal, method, role and grants bind continuation. Existing retention
+  cursor bindings remain compatible and have an explicit regression. Storage
+  deadlines, candidate accounting, empty-page continuation and fail-closed
+  unavailable responses retain their earlier guarantees.
+- Rust/Python/Node/Go/Java, CLI/ops and both MCP quota list entry points now expose
+  continuation. The UI handles repeated empty migration cursors, keeps caches
+  scoped to credentials, distinguishes errors from empty results, and resets
+  traversal on filter changes and successful mutations. The generated quota
+  schema and executable wire fixture cover the new response fields.
+- HTTP regressions execute oversized legacy discovery, sparse provider/principal
+  filters, cross-page offsets, unchanged filter sentinels, malformed/mismatched
+  cursors, foreign request scope and deletion of the returned cursor row. SDK
+  tests exercise encoded continuation and preserved filters through real client
+  methods; browser tests exercise filters, restart, credentials and mutation
+  regressions. Added the `quota_pagination` simulation example.
+- The fixture inventory now has 20 families. S02 still requires a complete
+  executable operation/DTO denominator, not just these checked files. H11 still
+  includes template/profile lists and playground consumers, events/recurring,
+  chains/groups/approvals/tasks, queues, bus, A2A and foreground refresh/recovery.
+  The goal remains active with 13/15 requirements complete.
+
+- Validation: formatting, workspace Clippy, 4,251 workspace tests (56 ignored),
+  all-target compilation, UI lint/build and strict documentation pass. Shared
+  catalog conformance passes on memory, Redis, PostgreSQL and DynamoDB. SDK
+  suites pass (Python 301 tests plus 16 subtests, Node 242, full Go/Java suites),
+  along with Python/Node lint/type checks, Python formatting and Node package
+  smoke checks. All 16 desktop/mobile quota pagination and mutation cases pass.

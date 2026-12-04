@@ -28,6 +28,8 @@ use chrono::Utc;
 
 #[path = "api_tests/dlq_recovery.rs"]
 mod dlq_recovery;
+#[path = "api_tests/quota_pagination.rs"]
+mod quota_pagination;
 #[path = "api_tests/retention_consistency.rs"]
 mod retention_consistency;
 #[path = "api_tests/schedule_consistency.rs"]
@@ -862,19 +864,7 @@ async fn concurrent_duplicate_quota_creation_commits_one_indexed_policy() {
         15
     );
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/quotas")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = quota_pagination::collect(app, "", false).await;
     assert_eq!(listed["count"], 1);
     assert_eq!(listed["quotas"].as_array().unwrap().len(), 1);
 }
@@ -984,19 +974,7 @@ async fn concurrent_quota_delete_cannot_erase_a_new_index_entry() {
     assert_eq!(deleted.unwrap().status(), StatusCode::NO_CONTENT);
     assert_eq!(created.unwrap().status(), StatusCode::CREATED);
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/quotas")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = quota_pagination::collect(app, "", false).await;
     assert_eq!(listed["count"], 1);
     assert_eq!(listed["quotas"][0]["provider"], "email");
 }
@@ -1043,19 +1021,7 @@ async fn static_reload_and_api_create_share_one_versioned_quota_index() {
     assert_eq!(report.unwrap().upserted, 1);
     assert_eq!(response.unwrap().status(), StatusCode::CREATED);
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/quotas")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = quota_pagination::collect(app, "", false).await;
     assert_eq!(listed["count"], 2);
     let providers: Vec<_> = listed["quotas"]
         .as_array()

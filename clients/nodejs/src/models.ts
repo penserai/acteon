@@ -1277,6 +1277,9 @@ export function parseQuotaPolicy(data: Record<string, unknown>): QuotaPolicy {
 export interface ListQuotasResponse {
   quotas: QuotaPolicy[];
   count: number;
+  nextCursor?: string | null;
+  examined: number;
+  indexMigration: boolean;
 }
 
 /** Parse a ListQuotasResponse from API response. */
@@ -1285,6 +1288,9 @@ export function parseListQuotasResponse(data: Record<string, unknown>): ListQuot
   return {
     quotas: items.map(parseQuotaPolicy),
     count: data.count as number,
+    nextCursor: data.next_cursor as string | null | undefined,
+    examined: (data.examined as number | undefined) ?? 0,
+    indexMigration: (data.index_migration as boolean | undefined) ?? false,
   };
 }
 

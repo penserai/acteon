@@ -1088,9 +1088,15 @@ class ActeonClient(
             )
 
     def list_quotas(
-        self, provider: str | None = None, principal: str | None = None
+        self,
+        provider: str | None = None,
+        principal: str | None = None,
+        *,
+        limit: int | None = None,
+        offset: int | None = None,
+        cursor: str | None = None,
     ) -> "ListQuotasResponse":
-        """List quota policies.
+        """Fetch one bounded quota page; follow next_cursor even if quotas is empty.
 
         Args:
             provider: Optional provider scope filter. Pass the
@@ -1098,17 +1104,25 @@ class ActeonClient(
                 without a provider scope, or a provider name (e.g.
                 ``"slack"``) to match only per-provider policies
                 for that provider.
-            principal: Optional principal (caller) scope filter. Matches
-                policies scoped to that principal.
+            principal: Exact caller, or "any" for no fixed principal scope.
+            limit: Maximum candidates per page (1..=100).
+            offset: Matching rows to skip across pages.
+            cursor: Continuation; keep filters, limit and offset unchanged.
 
         Returns:
-            List of quota policies.
+            One bounded page and optional continuation.
 
         Raises:
             ConnectionError: If unable to connect to the server.
             HttpError: If the server returns an error.
         """
         params: dict[str, Any] = {}
+        if limit is not None:
+            params["limit"] = limit
+        if offset is not None:
+            params["offset"] = offset
+        if cursor is not None:
+            params["cursor"] = cursor
 
         if provider is not None:
             params["provider"] = provider
@@ -3048,13 +3062,27 @@ class AsyncActeonClient(
             )
 
     async def list_quotas(
-        self, provider: str | None = None, principal: str | None = None
+        self,
+        provider: str | None = None,
+        principal: str | None = None,
+        *,
+        limit: int | None = None,
+        offset: int | None = None,
+        cursor: str | None = None,
     ) -> "ListQuotasResponse":
-        """List quota policies, optionally filtered by namespace,
-        tenant, provider scope (``"generic"`` matches generic policies;
-        a provider name matches per-provider policies), and principal
-        (caller) scope."""
+        """Fetch one bounded quota page in the credential scope.
+
+        Follow next_cursor even on empty pages, preserving provider, principal,
+        limit and offset. "generic" selects provider-less policies; "any"
+        selects policies without a fixed principal.
+        """
         params: dict[str, Any] = {}
+        if limit is not None:
+            params["limit"] = limit
+        if offset is not None:
+            params["offset"] = offset
+        if cursor is not None:
+            params["cursor"] = cursor
 
         if provider is not None:
             params["provider"] = provider

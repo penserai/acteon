@@ -2009,15 +2009,23 @@ public class ActeonClient implements AutoCloseable {
     }
 
     /**
-     * Lists quota policies with optional namespace, tenant, provider,
-     * and principal filters. Pass "generic" as the provider filter to
+     * Fetches the first bounded quota page in the credential scope.
+     * Follow getNextCursor() even on empty pages using the paging overload. Pass "generic" as the provider filter to
      * match only policies without a provider scope, or a provider
      * name (e.g. "slack") to match only per-provider policies. The
      * principal filter matches policies scoped to a given caller.
      */
     public ListQuotasResponse listQuotas(String provider, String principal) throws ActeonException {
+        return listQuotas(provider, principal, null, null, null);
+    }
+
+    /** Fetch one bounded page; follow nextCursor even on empty pages, preserving filters and limits. */
+    public ListQuotasResponse listQuotas(String provider, String principal, Integer limit, Integer offset, String cursor) throws ActeonException {
         try {
             List<String> params = new ArrayList<>();
+            if (limit != null) params.add("limit=" + limit);
+            if (offset != null) params.add("offset=" + offset);
+            if (cursor != null) params.add("cursor=" + URLEncoder.encode(cursor, StandardCharsets.UTF_8));
 
             if (provider != null) {
                 params.add("provider=" + URLEncoder.encode(provider, StandardCharsets.UTF_8));
