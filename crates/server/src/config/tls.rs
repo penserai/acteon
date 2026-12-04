@@ -34,7 +34,7 @@ pub struct TlsConfig {
 }
 
 /// Server-side TLS configuration for HTTPS termination.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct ServerTlsConfig {
     /// Path to the server certificate PEM file.
     #[serde(default)]
@@ -51,10 +51,27 @@ pub struct ServerTlsConfig {
     /// Minimum TLS version: `"1.2"` (default) or `"1.3"`.
     #[serde(default = "default_min_version")]
     pub min_version: String,
+
+    /// Post-quantum hybrid key exchange policy (`X25519MLKEM768`, NIST FIPS 203):
+    /// `"hybrid_preferred"` (default), `"hybrid_required"`, or `"classical"`.
+    #[serde(default = "default_post_quantum")]
+    pub post_quantum: String,
+}
+
+impl Default for ServerTlsConfig {
+    fn default() -> Self {
+        Self {
+            cert_path: None,
+            key_path: None,
+            client_ca_path: None,
+            min_version: default_min_version(),
+            post_quantum: default_post_quantum(),
+        }
+    }
 }
 
 /// Client-side TLS configuration for outbound mTLS.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct ClientTlsConfig {
     /// Path to the client certificate PEM file.
     #[serde(default)]
@@ -71,8 +88,34 @@ pub struct ClientTlsConfig {
     /// Accept invalid certificates (dev/test only).
     #[serde(default)]
     pub danger_accept_invalid_certs: bool,
+
+    /// Minimum TLS version for outbound connections: `"1.2"` (default) or `"1.3"`.
+    #[serde(default = "default_min_version")]
+    pub min_version: String,
+
+    /// Post-quantum hybrid key exchange policy for outbound TLS (`X25519MLKEM768`):
+    /// `"hybrid_preferred"` (default), `"hybrid_required"`, or `"classical"`.
+    #[serde(default = "default_post_quantum")]
+    pub post_quantum: String,
+}
+
+impl Default for ClientTlsConfig {
+    fn default() -> Self {
+        Self {
+            cert_path: None,
+            key_path: None,
+            ca_bundle_path: None,
+            danger_accept_invalid_certs: false,
+            min_version: default_min_version(),
+            post_quantum: default_post_quantum(),
+        }
+    }
 }
 
 fn default_min_version() -> String {
     "1.2".to_owned()
+}
+
+fn default_post_quantum() -> String {
+    "hybrid_preferred".to_owned()
 }

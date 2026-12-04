@@ -547,7 +547,11 @@ pub async fn verify_action(
     }
 
     let sig_bytes = base64::engine::general_purpose::STANDARD.decode(signature);
-    let signature_well_formed = sig_bytes.as_ref().is_ok_and(|b| b.len() == 64);
+    let detected_alg = sig_bytes
+        .as_ref()
+        .ok()
+        .and_then(|b| acteon_crypto::signing::SigningAlgorithm::from_signature_len(b.len()));
+    let signature_well_formed = detected_alg.is_some();
 
     (
         StatusCode::OK,
@@ -555,7 +559,11 @@ pub async fn verify_action(
             signer_known: true,
             signature_well_formed,
             signer_id: Some(signer_id.clone()),
-            algorithm: Some("Ed25519".into()),
+            algorithm: Some(
+                detected_alg
+                    .map_or("unknown", acteon_crypto::signing::SigningAlgorithm::as_str)
+                    .to_owned()
+            ),
             canonical_hash: Some(stored_hash.clone()),
             reason: Some(if signature_well_formed {
                 "signer known and signature well-formed; this is NOT a full \
@@ -564,7 +572,7 @@ pub async fn verify_action(
                  verify the signature against those bytes"
                     .into()
             } else {
-                "signature is malformed (expected 64-byte Ed25519)".to_owned()
+                "signature is malformed (expected 64-byte Ed25519, 3309-byte ML-DSA-65, or 3373-byte Ed25519+ML-DSA-65)".to_owned()
             }),
         })),
     )

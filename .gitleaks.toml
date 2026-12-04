@@ -66,3 +66,13 @@ paths = [
 ]
 regexTarget = "match"
 regexes = ['''(signer_key_env|credential_env)\s*[:=]\s*"ACTEON_[A-Z0-9_]+"''']
+
+[[allowlists]]
+description = "Public NIST FIPS 203 TLS hybrid key exchange algorithm name in PQC posture metadata"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+    '''crates/crypto/src/pqc\.rs$''',
+]
+regexTarget = "match"
+regexes = ['''tls_key_exchange[,:]\s*"X25519MLKEM768"''']

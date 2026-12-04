@@ -127,7 +127,11 @@ pub struct GuardedClient {
 
 impl GuardedClient {
     pub fn new(policy: OutboundPolicy, timeout: Duration) -> Result<Self, OutboundError> {
-        Self::from_builder(reqwest::Client::builder().timeout(timeout), policy, false)
+        Self::from_builder(
+            reqwest::Client::builder().use_rustls_tls().timeout(timeout),
+            policy,
+            false,
+        )
     }
 
     /// Apply policy to a trusted TLS/timeout builder. Do not configure address

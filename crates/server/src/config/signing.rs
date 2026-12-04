@@ -47,11 +47,15 @@ pub struct SigningConfig {
     #[serde(default = "default_replay_ttl")]
     pub replay_ttl_seconds: u64,
 
-    /// Ed25519 secret key for signing server-originated actions
-    /// (chains, recurring, DLQ replays). Supports `ENC[...]` for
-    /// encrypted storage. When absent, server-originated actions are
-    /// dispatched unsigned.
+    /// Signing secret key for server-originated actions (chains, recurring,
+    /// DLQ replays). Supports `ENC[...]` for encrypted storage. When absent,
+    /// server-originated actions are dispatched unsigned.
     pub server_key: Option<String>,
+
+    /// Optional signing algorithm for `server_key` (`Ed25519`, `ML-DSA-65`,
+    /// or `Ed25519+ML-DSA-65`). When omitted, inferred from key length
+    /// (32 bytes = `Ed25519`, 64 bytes = `Ed25519+ML-DSA-65`).
+    pub server_key_algorithm: Option<String>,
 
     /// Signer identity to stamp on server-originated signatures.
     /// Defaults to `"acteon-server"` when `server_key` is set.
@@ -111,8 +115,14 @@ pub struct KeyringEntry {
     /// a `signer_id`.
     #[serde(default = "default_kid")]
     pub kid: String,
-    /// Ed25519 public key, encoded as hex (64 chars) or base64.
+    /// Public key, encoded as hex or base64 (32 bytes for `Ed25519`,
+    /// 1952 bytes for `ML-DSA-65`, 1984 bytes for `Ed25519+ML-DSA-65`).
     pub public_key: String,
+    /// Optional explicit signing algorithm (`Ed25519`, `ML-DSA-65`, or
+    /// `Ed25519+ML-DSA-65`). When omitted, inferred automatically from
+    /// the decoded public key length.
+    #[serde(default)]
+    pub algorithm: Option<String>,
     /// Optional tenant scope. When set, this signer can only sign
     /// actions for the listed tenants. A wildcard `["*"]` (the
     /// default) allows all tenants.

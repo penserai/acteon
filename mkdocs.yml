@@ -147,6 +147,7 @@ nav:
       - Payload encryption: features/payload-encryption.md
       - Secret custody: features/secret-custody.md
       - Mutual TLS: features/mtls.md
+      - Post-quantum cryptography: features/post-quantum.md
     - Agents and AI:
       - features/agents-and-ai.md
       - Governed model provider: features/governed-model-provider.md

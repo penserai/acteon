@@ -93,12 +93,12 @@ pub fn load_private_key(path: impl AsRef<Path>) -> Result<PrivateKeyDer<'static>
 }
 
 /// Minimum TLS protocol version.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MinTlsVersion {
-    /// TLS 1.2 (default).
+    /// TLS 1.2 (default; upgrades to TLS 1.3 whenever supported by the peer).
     #[default]
     Tls12,
-    /// TLS 1.3.
+    /// TLS 1.3 only (required for strict post-quantum hybrid key exchange).
     Tls13,
 }
 
@@ -113,7 +113,97 @@ impl MinTlsVersion {
     }
 }
 
-/// Build a `rustls::ServerConfig` for HTTPS termination.
+/// Post-quantum hybrid key-exchange policy for TLS 1.3 (`X25519MLKEM768`, NIST FIPS 203).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PostQuantumTlsMode {
+    /// Prefer `X25519MLKEM768` hybrid post-quantum key exchange first, falling
+    /// back to classical ECDHE (`X25519`, `P-256`, `P-384`) for legacy peers.
+    #[default]
+    HybridPreferred,
+    /// Require `X25519MLKEM768` hybrid post-quantum key exchange and TLS 1.3.
+    /// Handshakes with classical-only peers are rejected.
+    HybridRequired,
+    /// Disable post-quantum key exchange and offer classical ECDHE groups only.
+    Classical,
+}
+
+impl PostQuantumTlsMode {
+    /// Parse a mode string: `"hybrid_preferred"`, `"hybrid_required"`, or `"classical"`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hybrid_preferred" | "hybrid-preferred" | "preferred" => Some(Self::HybridPreferred),
+            "hybrid_required" | "hybrid-required" | "required" | "strict" => {
+                Some(Self::HybridRequired)
+            }
+            "classical" | "disabled" => Some(Self::Classical),
+            _ => None,
+        }
+    }
+
+    /// Canonical string identifier for this mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HybridPreferred => "hybrid_preferred",
+            Self::HybridRequired => "hybrid_required",
+            Self::Classical => "classical",
+        }
+    }
+}
+
+/// Install `aws-lc-rs` (with `X25519MLKEM768` post-quantum hybrid key exchange
+/// enabled first by default) as the process-wide `rustls` `CryptoProvider`.
+///
+/// Safe to call multiple times; subsequent calls are no-ops once a provider is
+/// installed.
+pub fn install_default_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+/// Build a `rustls` `CryptoProvider` backed by `aws-lc-rs` with key-exchange
+/// groups filtered according to `mode`.
+#[must_use]
+pub fn crypto_provider(mode: PostQuantumTlsMode) -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    match mode {
+        PostQuantumTlsMode::HybridPreferred => {
+            // Ensure X25519MLKEM768 is offered first, followed by classical fallback groups.
+            provider
+                .kx_groups
+                .retain(|g| g.name() != rustls::NamedGroup::X25519MLKEM768);
+            provider
+                .kx_groups
+                .insert(0, rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
+        }
+        PostQuantumTlsMode::HybridRequired => {
+            provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+        }
+        PostQuantumTlsMode::Classical => {
+            provider
+                .kx_groups
+                .retain(|g| g.name() != rustls::NamedGroup::X25519MLKEM768);
+        }
+    }
+    Arc::new(provider)
+}
+
+const TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+const TLS12_AND_13: &[&rustls::SupportedProtocolVersion] =
+    &[&rustls::version::TLS12, &rustls::version::TLS13];
+
+fn protocol_versions(
+    min_version: MinTlsVersion,
+    post_quantum: PostQuantumTlsMode,
+) -> &'static [&'static rustls::SupportedProtocolVersion] {
+    if post_quantum == PostQuantumTlsMode::HybridRequired || min_version == MinTlsVersion::Tls13 {
+        TLS13_ONLY
+    } else {
+        TLS12_AND_13
+    }
+}
+
+/// Build a `rustls::ServerConfig` for HTTPS termination with post-quantum
+/// hybrid key exchange (`X25519MLKEM768`) preferred by default.
 ///
 /// - `cert_path` / `key_path`: server certificate and private key (required).
 /// - `client_ca_path`: if provided, enables client certificate verification (mTLS).
@@ -124,15 +214,29 @@ pub fn build_server_config(
     client_ca_path: Option<&str>,
     min_version: MinTlsVersion,
 ) -> Result<Arc<rustls::ServerConfig>, TlsError> {
+    build_server_config_with_pqc(
+        cert_path,
+        key_path,
+        client_ca_path,
+        min_version,
+        PostQuantumTlsMode::HybridPreferred,
+    )
+}
+
+/// Build a `rustls::ServerConfig` with an explicit [`PostQuantumTlsMode`].
+pub fn build_server_config_with_pqc(
+    cert_path: &str,
+    key_path: &str,
+    client_ca_path: Option<&str>,
+    min_version: MinTlsVersion,
+    post_quantum: PostQuantumTlsMode,
+) -> Result<Arc<rustls::ServerConfig>, TlsError> {
     let certs = load_certs(cert_path)?;
     let key = load_private_key(key_path)?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let versions: &[&'static rustls::SupportedProtocolVersion] = match min_version {
-        MinTlsVersion::Tls12 => &[&rustls::version::TLS12, &rustls::version::TLS13],
-        MinTlsVersion::Tls13 => &[&rustls::version::TLS13],
-    };
-    let builder = rustls::ServerConfig::builder_with_provider(provider)
+    let provider = crypto_provider(post_quantum);
+    let versions = protocol_versions(min_version, post_quantum);
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions)
         .map_err(|e| TlsError::RustlsConfig(e.to_string()))?;
 
@@ -144,9 +248,12 @@ pub fn build_server_config(
                 .add(cert)
                 .map_err(|e| TlsError::RustlsConfig(format!("failed to add CA cert: {e}")))?;
         }
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-            .build()
-            .map_err(|e| TlsError::RustlsConfig(format!("client verifier: {e}")))?;
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store),
+            provider,
+        )
+        .build()
+        .map_err(|e| TlsError::RustlsConfig(format!("client verifier: {e}")))?;
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
@@ -161,7 +268,8 @@ pub fn build_server_config(
     Ok(Arc::new(config))
 }
 
-/// Build a `rustls::ClientConfig` for outbound mTLS connections.
+/// Build a `rustls::ClientConfig` for outbound mTLS connections with
+/// post-quantum hybrid key exchange (`X25519MLKEM768`) preferred by default.
 ///
 /// - `client_cert_path` / `client_key_path`: client certificate and key (optional, for mTLS).
 /// - `ca_bundle_path`: custom CA bundle (optional; uses Mozilla roots if omitted).
@@ -171,6 +279,25 @@ pub fn build_client_config(
     client_key_path: Option<&str>,
     ca_bundle_path: Option<&str>,
     danger_accept_invalid_certs: bool,
+) -> Result<Arc<rustls::ClientConfig>, TlsError> {
+    build_client_config_with_pqc(
+        client_cert_path,
+        client_key_path,
+        ca_bundle_path,
+        danger_accept_invalid_certs,
+        MinTlsVersion::Tls12,
+        PostQuantumTlsMode::HybridPreferred,
+    )
+}
+
+/// Build a `rustls::ClientConfig` with explicit [`MinTlsVersion`] and [`PostQuantumTlsMode`].
+pub fn build_client_config_with_pqc(
+    client_cert_path: Option<&str>,
+    client_key_path: Option<&str>,
+    ca_bundle_path: Option<&str>,
+    danger_accept_invalid_certs: bool,
+    min_version: MinTlsVersion,
+    post_quantum: PostQuantumTlsMode,
 ) -> Result<Arc<rustls::ClientConfig>, TlsError> {
     let mut root_store = rustls::RootCertStore::empty();
 
@@ -185,9 +312,10 @@ pub fn build_client_config(
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crypto_provider(post_quantum);
+    let versions = protocol_versions(min_version, post_quantum);
     let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .map_err(|e| TlsError::RustlsConfig(e.to_string()))?
         .with_root_certificates(root_store);
 
@@ -254,6 +382,8 @@ pub struct LoadedTlsClientConfig {
     identity_pem: Option<zeroize::Zeroizing<Vec<u8>>>,
     ca_pem: Option<Vec<u8>>,
     danger_accept_invalid_certs: bool,
+    min_version: MinTlsVersion,
+    post_quantum: PostQuantumTlsMode,
 }
 
 impl std::fmt::Debug for LoadedTlsClientConfig {
@@ -265,17 +395,40 @@ impl std::fmt::Debug for LoadedTlsClientConfig {
                 "danger_accept_invalid_certs",
                 &self.danger_accept_invalid_certs,
             )
+            .field("min_version", &self.min_version)
+            .field("post_quantum", &self.post_quantum)
             .finish()
     }
 }
 
 impl LoadedTlsClientConfig {
-    /// Read and validate the material. A partial mTLS identity is rejected.
+    /// Read and validate the material using default TLS policy (`Tls12`, `HybridPreferred`).
+    /// A partial mTLS identity is rejected.
     pub fn load(
         client_cert_path: Option<&str>,
         client_key_path: Option<&str>,
         ca_bundle_path: Option<&str>,
         danger_accept_invalid_certs: bool,
+    ) -> Result<Self, TlsError> {
+        Self::load_with_policy(
+            client_cert_path,
+            client_key_path,
+            ca_bundle_path,
+            danger_accept_invalid_certs,
+            MinTlsVersion::Tls12,
+            PostQuantumTlsMode::HybridPreferred,
+        )
+    }
+
+    /// Read and validate the material with an explicit minimum TLS version and
+    /// post-quantum key-exchange mode.
+    pub fn load_with_policy(
+        client_cert_path: Option<&str>,
+        client_key_path: Option<&str>,
+        ca_bundle_path: Option<&str>,
+        danger_accept_invalid_certs: bool,
+        min_version: MinTlsVersion,
+        post_quantum: PostQuantumTlsMode,
     ) -> Result<Self, TlsError> {
         let read = |path: &str| {
             fs::read(path).map_err(|source| TlsError::FileRead {
@@ -302,36 +455,79 @@ impl LoadedTlsClientConfig {
             identity_pem,
             ca_pem: ca_bundle_path.map(read).transpose()?,
             danger_accept_invalid_certs,
+            min_version,
+            post_quantum,
         };
         // Validate now, before exposing a qualification fingerprint.
         drop(loaded.client_builder()?);
         Ok(loaded)
     }
 
-    /// Create another client from the same loaded bytes without reading files.
-    pub fn client_builder(&self) -> Result<reqwest::ClientBuilder, TlsError> {
-        let mut builder = reqwest::Client::builder()
-            .use_rustls_tls()
-            .danger_accept_invalid_certs(self.danger_accept_invalid_certs);
+    /// Build a `rustls::ClientConfig` from the loaded PEM bytes and policy.
+    fn build_rustls_config(&self) -> Result<rustls::ClientConfig, TlsError> {
+        let mut root_store = rustls::RootCertStore::empty();
         if let Some(pem) = &self.ca_pem {
-            let certificates = reqwest::Certificate::from_pem_bundle(pem)
+            let mut reader = std::io::BufReader::new(pem.as_slice());
+            let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+                .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| TlsError::ReqwestBuild(format!("invalid CA bundle: {e}")))?;
-            if certificates.is_empty() {
+            if certs.is_empty() {
                 return Err(TlsError::ReqwestBuild(
                     "CA bundle contains no certificates".into(),
                 ));
             }
-            builder = builder.tls_built_in_root_certs(false);
-            for certificate in certificates {
-                builder = builder.add_root_certificate(certificate);
+            for cert in certs {
+                root_store
+                    .add(cert)
+                    .map_err(|e| TlsError::ReqwestBuild(format!("failed to add CA cert: {e}")))?;
             }
+        } else {
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }
-        if let Some(pem) = &self.identity_pem {
-            let identity = reqwest::Identity::from_pem(pem)
-                .map_err(|e| TlsError::ReqwestBuild(format!("invalid client identity: {e}")))?;
-            builder = builder.identity(identity);
+
+        let provider = crypto_provider(self.post_quantum);
+        let versions = protocol_versions(self.min_version, self.post_quantum);
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .map_err(|e| TlsError::RustlsConfig(e.to_string()))?
+            .with_root_certificates(root_store);
+
+        let mut config = if let Some(pem) = &self.identity_pem {
+            let mut cert_reader = std::io::BufReader::new(pem.as_slice());
+            let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| TlsError::ReqwestBuild(format!("invalid client cert: {e}")))?;
+            let mut key_reader = std::io::BufReader::new(pem.as_slice());
+            let key = rustls_pemfile::private_key(&mut key_reader)
+                .map_err(|e| TlsError::ReqwestBuild(format!("invalid client key: {e}")))?
+                .ok_or_else(|| {
+                    TlsError::ReqwestBuild("client identity missing private key".into())
+                })?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| TlsError::ReqwestBuild(format!("invalid client identity: {e}")))?
+        } else {
+            builder.with_no_client_auth()
+        };
+
+        if self.danger_accept_invalid_certs {
+            config
+                .dangerous()
+                .set_certificate_verifier(Arc::new(NoCertificateVerification));
         }
-        Ok(builder)
+
+        Ok(config)
+    }
+
+    /// Create another client from the same loaded bytes without reading files.
+    ///
+    /// Uses a preconfigured `aws-lc-rs` `rustls::ClientConfig` so post-quantum
+    /// hybrid key exchange (`X25519MLKEM768`) and minimum TLS version are
+    /// enforced on every outbound connection.
+    pub fn client_builder(&self) -> Result<reqwest::ClientBuilder, TlsError> {
+        install_default_crypto_provider();
+        let rustls_config = self.build_rustls_config()?;
+        Ok(reqwest::Client::builder().use_preconfigured_tls(rustls_config))
     }
 
     /// Opaque, domain-separated revision of the exact TLS bytes and policy.
@@ -347,6 +543,17 @@ impl LoadedTlsClientConfig {
             .map_err(|_| TlsError::ReqwestBuild("invalid qualification key".into()))?;
         mac.update(b"acteon.outbound_tls.v1");
         mac.update(&[u8::from(self.danger_accept_invalid_certs)]);
+        if self.min_version != MinTlsVersion::Tls12
+            || self.post_quantum != PostQuantumTlsMode::HybridPreferred
+        {
+            mac.update(b"pqc_policy:");
+            mac.update(match self.min_version {
+                MinTlsVersion::Tls12 => b"1.2",
+                MinTlsVersion::Tls13 => b"1.3",
+            });
+            mac.update(b":");
+            mac.update(self.post_quantum.as_str().as_bytes());
+        }
         for bytes in [
             self.ca_pem.as_deref(),
             self.identity_pem.as_ref().map(|v| v.as_slice()),
@@ -465,12 +672,12 @@ mod tests {
         roots.add(ca.der().clone()).unwrap();
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
         )
         .build()
         .unwrap();
         let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -638,5 +845,114 @@ mod tests {
     fn build_reqwest_client_missing_ca() {
         let err = build_reqwest_client(None, None, Some("/nonexistent/ca.pem"), false).unwrap_err();
         assert!(matches!(err, TlsError::FileRead { .. }));
+    }
+
+    fn complete_handshake(
+        client: &mut rustls::ClientConnection,
+        server: &mut rustls::ServerConnection,
+    ) -> Result<(), rustls::Error> {
+        let mut buf = Vec::new();
+        for _ in 0..16 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(());
+            }
+            buf.clear();
+            let _ = client.write_tls(&mut buf);
+            if !buf.is_empty() {
+                server.read_tls(&mut buf.as_slice()).unwrap();
+                server.process_new_packets()?;
+            }
+            buf.clear();
+            let _ = server.write_tls(&mut buf);
+            if !buf.is_empty() {
+                client.read_tls(&mut buf.as_slice()).unwrap();
+                client.process_new_packets()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn generate_test_cert() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        fs::write(&cert_path, certificate.cert.pem()).unwrap();
+        fs::write(&key_path, certificate.key_pair.serialize_pem()).unwrap();
+        (
+            dir,
+            cert_path.to_string_lossy().into_owned(),
+            key_path.to_string_lossy().into_owned(),
+        )
+    }
+
+    #[test]
+    fn pqc_hybrid_preferred_negotiates_x25519_mlkem768() {
+        let (dir, cert_path, key_path) = generate_test_cert();
+        let _keep = dir;
+        let server_cfg = build_server_config_with_pqc(
+            &cert_path,
+            &key_path,
+            None,
+            MinTlsVersion::Tls12,
+            PostQuantumTlsMode::HybridPreferred,
+        )
+        .unwrap();
+        let client_cfg = build_client_config_with_pqc(
+            None,
+            None,
+            None,
+            true,
+            MinTlsVersion::Tls12,
+            PostQuantumTlsMode::HybridPreferred,
+        )
+        .unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut client = rustls::ClientConnection::new(client_cfg, server_name).unwrap();
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        complete_handshake(&mut client, &mut server).unwrap();
+        assert_eq!(
+            client.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            client.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            server.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[test]
+    fn pqc_hybrid_required_rejects_classical_only_client() {
+        let (dir, cert_path, key_path) = generate_test_cert();
+        let _keep = dir;
+        let server_cfg = build_server_config_with_pqc(
+            &cert_path,
+            &key_path,
+            None,
+            MinTlsVersion::Tls13,
+            PostQuantumTlsMode::HybridRequired,
+        )
+        .unwrap();
+        let classical_client_cfg = build_client_config_with_pqc(
+            None,
+            None,
+            None,
+            true,
+            MinTlsVersion::Tls13,
+            PostQuantumTlsMode::Classical,
+        )
+        .unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut client = rustls::ClientConnection::new(classical_client_cfg, server_name).unwrap();
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        let err = complete_handshake(&mut client, &mut server);
+        assert!(
+            err.is_err(),
+            "HybridRequired server must reject classical-only client"
+        );
     }
 }
