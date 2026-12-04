@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -157,7 +158,7 @@ def main():
             for _ in range(16):
                 path = "/v1/quotas"
                 if cursor is not None:
-                    path = f"/v1/quotas?cursor={urllib.parse.quote(cursor, safe='')}"
+                    path = f"/v1/quotas?cursor={quote(cursor, safe='')}"
                 quotas = request(path)
                 last_quotas = quotas
                 quota_rows.extend(quotas.get("quotas", []))
