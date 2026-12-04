@@ -11,6 +11,7 @@ async fn read_barriers_distinguish_before_and_after_backend_observation() {
     for operation in [
         ReadOperation::Get,
         ReadOperation::GetVersioned,
+        ReadOperation::ScanScoped,
         ReadOperation::ScanByKind,
         ReadOperation::ScanByKindBounded,
     ] {
@@ -29,6 +30,10 @@ async fn read_barriers_distinguish_before_and_after_backend_observation() {
                         .get_versioned(&reading_key)
                         .await
                         .map(|value| value.map(|(raw, _)| raw)),
+                    ReadOperation::ScanScoped => reading_store
+                        .scan_keys("test", "isolated", reading_key.kind, None)
+                        .await
+                        .map(|rows| rows.into_iter().next().map(|(_, value)| value)),
                     ReadOperation::ScanByKind => reading_store
                         .scan_keys_by_kind(reading_key.kind)
                         .await

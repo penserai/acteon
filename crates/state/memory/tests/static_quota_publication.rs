@@ -297,7 +297,7 @@ async fn oversized_replacements_are_rejected_but_large_catalogs_allow_small_edit
         .await
         .unwrap_err();
     assert!(error.to_string().contains("67 transaction keys"));
-    assert!(snapshot(&store).await.is_empty());
+    assert_eq!(snapshot(&store).await, Vec::<(String, String)>::new());
     // Existing large catalogs remain usable; the bound concerns changed keys.
     for policy in &policies {
         quotas::create(&store, policy).await.unwrap();

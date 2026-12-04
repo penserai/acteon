@@ -5,6 +5,7 @@ pub mod faults;
 mod literal_scan;
 mod quota_publication;
 mod repair_queue;
+mod template_catalog;
 pub use bounded_scan::run_bounded_scan_conformance_tests;
 
 use std::time::Duration;
@@ -34,6 +35,7 @@ fn test_key(kind: KeyKind, id: &str) -> StateKey {
 pub async fn run_store_conformance_tests(store: &dyn StateStore) -> Result<(), StateError> {
     batch::run(store).await?;
     quota_publication::run(store).await?;
+    template_catalog::run(store).await?;
     literal_scan::run(store).await?;
     test_get_missing(store).await?;
     test_set_and_get(store).await?;

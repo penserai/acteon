@@ -26,6 +26,136 @@ fn policy(id: &str) -> QuotaPolicy {
 }
 
 #[tokio::test]
+async fn authoritative_policies_survive_expiry_and_distributed_invalidation() {
+    let store = MemoryStateStore::new();
+    let now = Utc::now();
+    let initial = policy("local");
+    let cache = QuotaCache::new(HashMap::from([("ns:tenant".into(), vec![initial])]));
+    let mut durable = policy("provider");
+    durable.provider = Some("email".into());
+    quotas::create(&store, &durable).await.unwrap();
+    for seconds in [0, 61, 3600] {
+        cache.invalidate_all();
+        cache.invalidate("ns", "tenant");
+        let found = cache
+            .load(
+                &store,
+                "ns",
+                "tenant",
+                now + chrono::Duration::seconds(seconds),
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|policy| policy.id == "local"));
+        assert!(found.iter().any(|policy| policy.id == "provider"));
+    }
+    let mut updated = policy("local");
+    updated.max_actions = 1;
+    cache.set(updated);
+    assert_eq!(
+        cache
+            .load(&store, "ns", "tenant", now + chrono::Duration::days(1))
+            .await
+            .unwrap()
+            .iter()
+            .find(|policy| policy.id == "local")
+            .unwrap()
+            .max_actions,
+        1
+    );
+    cache.remove("ns", "tenant", "local").unwrap();
+    assert_eq!(
+        cache.load(&store, "ns", "tenant", now).await.unwrap()[0].id,
+        "provider"
+    );
+}
+
+#[tokio::test]
+async fn missing_scope_cache_is_bounded_without_evicting_authoritative_definitions() {
+    let store = MemoryStateStore::new();
+    let now = Utc::now();
+    let cache = QuotaCache::new(HashMap::new());
+    cache.set(policy("local"));
+    for n in 0..MAX_CACHED_BUCKETS + 20 {
+        assert_eq!(
+            cache
+                .load(&store, "ns", &format!("miss-{n}"), now)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+    assert_eq!(cache.snapshot.read().buckets.len(), MAX_CACHED_BUCKETS);
+    assert_eq!(
+        cache.load(&store, "ns", "tenant", now).await.unwrap()[0].id,
+        "local"
+    );
+    assert_eq!(cache.snapshot.read().buckets.len(), MAX_CACHED_BUCKETS);
+}
+
+#[tokio::test]
+async fn local_overrides_cannot_hide_durable_corruption_or_collide_with_other_scopes() {
+    let store = MemoryStateStore::new();
+    quotas::create(&store, &policy("durable")).await.unwrap();
+    let cache = QuotaCache::new(HashMap::new());
+    cache.set(policy("different-id-same-scope"));
+    assert!(matches!(
+        cache.load(&store, "ns", "tenant", Utc::now()).await,
+        Err(quotas::QuotaMutationError::Invalid(_))
+    ));
+    cache.remove("ns", "tenant", "different-id-same-scope");
+    let mut local = policy("durable");
+    local.max_actions = 1;
+    cache.set(local);
+    assert_eq!(
+        cache
+            .load(&store, "ns", "tenant", Utc::now())
+            .await
+            .unwrap()[0]
+            .max_actions,
+        1
+    );
+    store
+        .set(&quotas::index_key("ns", "tenant"), "{malformed-json", None)
+        .await
+        .unwrap();
+    cache.invalidate_all();
+    assert!(matches!(
+        cache.load(&store, "ns", "tenant", Utc::now()).await,
+        Err(quotas::QuotaMutationError::Invalid(_))
+    ));
+}
+
+#[test]
+fn combined_configuration_enforces_identity_and_the_shared_bucket_limit() {
+    let durable = policy("shared-id");
+    let mut wrong_scope = durable.clone();
+    wrong_scope.provider = Some("other".into());
+    assert!(merge_policies(&[durable], Some(&[wrong_scope])).is_err());
+    let mut local = (0..acteon_core::MAX_POLICIES_PER_BUCKET)
+        .map(|n| {
+            let mut entry = policy(&format!("local-{n}"));
+            entry.provider = Some(format!("provider-{n}"));
+            entry
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        merge_policies(&[], Some(&local)).unwrap().len(),
+        acteon_core::MAX_POLICIES_PER_BUCKET
+    );
+    assert!(merge_policies(&[policy("durable")], Some(&local)).is_err());
+    local.pop();
+    assert_eq!(
+        merge_policies(&[policy("durable")], Some(&local))
+            .unwrap()
+            .len(),
+        acteon_core::MAX_POLICIES_PER_BUCKET
+    );
+}
+
+#[tokio::test]
 async fn local_edit_cannot_be_replaced_by_an_inflight_empty_or_stale_read() {
     for existed in [false, true] {
         let inner = Arc::new(MemoryStateStore::new());
@@ -57,7 +187,7 @@ async fn local_edit_cannot_be_replaced_by_an_inflight_empty_or_stale_read() {
         reached.await.unwrap();
         let mut changed = policy("policy");
         changed.max_actions = 1;
-        cache.set(changed, Utc::now());
+        cache.set(changed);
         resume.send(()).unwrap();
         assert_eq!(pending.await.unwrap()[0].max_actions, 1);
         assert_eq!(cache.all()[0].max_actions, 1);
@@ -161,7 +291,7 @@ async fn an_obsolete_failed_read_cannot_bypass_an_accepted_local_policy() {
             FaultTiming::Before,
         )
         .unwrap();
-    cache.set(policy("accepted"), Utc::now());
+    cache.set(policy("accepted"));
     resume.send(()).unwrap();
     assert_eq!(pending.await.unwrap()[0].id, "accepted");
 }

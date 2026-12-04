@@ -9,6 +9,7 @@ pub mod repair;
 pub mod scan;
 pub mod store;
 pub mod sync_version;
+pub mod templates;
 pub mod testing;
 
 pub use batch::{BatchChange, BatchCondition, ConditionalMutation};

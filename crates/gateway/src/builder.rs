@@ -2,8 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
-
 use acteon_audit::store::AuditStore;
 use acteon_core::{ChainConfig, StateMachineConfig};
 use acteon_executor::{DeadLetterQueue, DeadLetterSink, ExecutorConfig};
@@ -614,9 +612,9 @@ impl GatewayBuilder {
     /// — this catches colon injection in identifiers, zero-duration
     /// windows, and zero `max_actions` up front so the dispatch
     /// path can rely on the invariants.
-    fn validate_and_wrap_quota_policies(
+    fn validate_and_group_quota_policies(
         policies: Vec<acteon_core::QuotaPolicy>,
-    ) -> Result<HashMap<String, crate::sync_state::CachedPolicy>, GatewayError> {
+    ) -> Result<HashMap<String, Vec<acteon_core::QuotaPolicy>>, GatewayError> {
         type DedupeKey = (String, String, Option<String>, Option<String>, bool);
         for policy in &policies {
             let label = format!(
@@ -663,24 +661,17 @@ impl GatewayBuilder {
             seen.insert(key, policy.id.clone());
         }
 
-        let now = Utc::now();
-        let mut buckets: HashMap<String, crate::sync_state::CachedPolicy> = HashMap::new();
+        let mut buckets: HashMap<String, Vec<acteon_core::QuotaPolicy>> = HashMap::new();
         for policy in policies {
             let key = format!("{}:{}", policy.namespace, policy.tenant);
-            let bucket =
-                buckets
-                    .entry(key.clone())
-                    .or_insert_with(|| crate::sync_state::CachedPolicy {
-                        policies: Vec::new(),
-                        cached_at: now,
-                    });
-            if bucket.policies.len() >= acteon_core::MAX_POLICIES_PER_BUCKET {
+            let bucket = buckets.entry(key.clone()).or_default();
+            if bucket.len() >= acteon_core::MAX_POLICIES_PER_BUCKET {
                 return Err(GatewayError::Configuration(format!(
                     "quota bucket '{key}' exceeds the per-tenant policy cap of {}",
                     acteon_core::MAX_POLICIES_PER_BUCKET
                 )));
             }
-            bucket.policies.push(policy);
+            bucket.push(policy);
         }
         Ok(buckets)
     }
@@ -842,10 +833,7 @@ impl GatewayBuilder {
         )?
         .map(|registry| registry.clock(Arc::clone(&self.clock)));
 
-        let mut quota_policies = Self::validate_and_wrap_quota_policies(self.quota_policies)?;
-        for bucket in quota_policies.values_mut() {
-            bucket.cached_at = self.clock.now();
-        }
+        let quota_policies = Self::validate_and_group_quota_policies(self.quota_policies)?;
 
         // Validate the sub-chain reference graph (dangling refs + cycles).
         let chain_graph_errors = acteon_core::validate_chain_graph(&self.chains);
