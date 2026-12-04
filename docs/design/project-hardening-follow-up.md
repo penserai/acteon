@@ -409,7 +409,7 @@ shared state conformance suite, then repair every backend's literal matching.
 | Owner | Remaining query work |
 | --- | --- |
 | `server/api/quotas.rs`, `server/api/templates.rs` | Switch administrative lists from global scans to the scoped catalog; bind cursors to filters and caller scope. Preserve discovery of oversized legacy quota buckets. |
-| `server/api/retention.rs` | Atomic observed-value mutations and scoped discovery are implemented; connect filter-bound HTTP paging and SDK/UI continuations. |
+| `server/api/retention.rs` | Completed: atomic observed-value mutations, authoritative audit reads and bounded credential/query-bound HTTP pages, with SDK/CLI/MCP/UI continuations. |
 | `server/api/events.rs`, `server/api/recurring.rs` | Replace scoped full scans with candidate pages; replace recurring admission's full count with a concurrency-safe bounded mechanism. |
 | `gateway/gateway.rs`, `gateway/group_manager.rs`, `gateway/task_engine.rs` | Bound chain, approval, group and task list candidates while preserving their filters and documented ordering. |
 | `gateway/task_queue.rs` | Bound both administrative task lists and worker polling; continuation must preserve fairness and eventual expired-lease recovery. A result limit alone does not bound the poll scan. |
@@ -491,3 +491,51 @@ unfinished; the other twelve plan items retain their recorded evidence.
   ignored), formatting, workspace Clippy, all-target compilation, UI lint/build,
   strict documentation and inventory checks. H05 is complete again. H11 and S02
   remain unfinished; thirteen of the fifteen plan items have acceptance evidence.
+
+
+### Retention pagination and executable consumers (H11 in progress)
+
+- Replaced retention listing's global full scan with one scoped catalog page per
+  request. The API exposes `next_cursor`, `examined` and `index_migration`;
+  `count` describes only returned rows. Limits are 1..=100. Offset work is
+  consumed across pages and carried in the continuation instead of scanning
+  arbitrarily far inside one request. The catalog's two-second deadline still
+  applies, including bounded legacy discovery and the documented Redis SCAN
+  migration work-hint exception.
+- Continuations bind the original limit/offset and current authenticated scope,
+  caller, principal, method, role and grants. They never confer authorization;
+  every request rechecks current scope access and canonical record ownership.
+  Changed query/context returns 400, missing grants 403, and failed bounded
+  discovery 503. Deleting the cursor row preserves traversal. Empty migration,
+  offset and dangling-hint pages retain their continuation.
+- Rust, Python (sync/async), Node, Go and Java now expose page metadata and cursor
+  requests. CLI/ops and both MCP retention list entry points expose the same
+  controls. The admin UI offers previous/next/restart and scopes caches to
+  authenticated identity. It distinguishes query errors from empty results and
+  resets navigation on credential changes and successful mutations.
+- Migration can return an unchanged cursor while its durable checkpoint moves.
+  The UI includes page position in its query key and refreshes visited pages,
+  avoiding a cached empty page that would otherwise prevent progress. Desktop
+  and mobile regressions execute repeated identical empty continuations.
+- Shared executable wire fixtures exposed additional DTO drift: Python raised
+  `KeyError` on server-omitted optional TTL fields, Node claimed they were always
+  numbers, and Go collapsed absent values to zero. Python/Node types and parsers
+  now preserve absence; Go response TTL fields use `*int64` and require callers
+  to handle nil. Existing Java/Rust optional handling is also exercised.
+- Added six server paging regressions, an HTTP continuation in the existing
+  retention race suite, shared multi-backend deletion/candidate-budget coverage,
+  real SDK wire calls, six desktop/mobile cases, and the
+  `retention_pagination` simulation example. The fixture inventory now lists
+  19 families; this is evidence for retention consumers, not a substitute for
+  S02's complete executable operation/DTO denominator.
+- H11 remains open for quotas/templates/profiles, events/recurring, chain/group/
+  approval/task queues, bus, A2A and foreground refresh paths in the inventory.
+  S02 remains pending. The overall goal remains active with 13/15 requirements
+  complete.
+
+- Validation: formatting, workspace Clippy, 4,246 workspace tests (56 ignored),
+  all-target compilation, UI lint/build and strict docs pass. Shared conformance
+  passes on memory, Redis, PostgreSQL and DynamoDB. All SDK suites pass (Python
+  299 tests plus 16 subtests; Node 241; Go/Java complete suites), as do Python/
+  Node lint/type checks, Node package smoke check and six desktop/mobile cases.
+  API/permission/fixture inventory checks pass without closing S02.

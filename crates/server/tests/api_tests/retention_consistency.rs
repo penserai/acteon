@@ -33,7 +33,23 @@ async fn competing_retention_creates_return_conflict_without_orphans() {
         (b, a)
     };
     assert_eq!(loser.0, StatusCode::CONFLICT);
-    let (_, listing) = request(app, "GET", "/v1/retention", Value::Null).await;
+    let mut path = "/v1/retention".to_owned();
+    let listing = loop {
+        let (status, listing) = request(app.clone(), "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        if !listing["policies"].as_array().unwrap().is_empty() {
+            break listing;
+        }
+        let cursor = listing["next_cursor"]
+            .as_str()
+            .expect("empty discovery must continue");
+        path = format!(
+            "/v1/retention?{}",
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("cursor", cursor)
+                .finish()
+        );
+    };
     assert_eq!(listing["policies"].as_array().unwrap().len(), 1);
     assert_eq!(
         store

@@ -2479,11 +2479,17 @@ public class ActeonClient implements AutoCloseable {
     }
 
     /**
-     * Lists retention policies with optional namespace, tenant, limit, and offset filters.
+     * Fetches the first bounded page. Follow getNextCursor() even when policies is empty.
      */
     public ListRetentionResponse listRetention(Integer limit, Integer offset) throws ActeonException {
+        return listRetention(limit, offset, null);
+    }
+
+    /** Fetches one bounded page; keep limit and offset unchanged with a cursor. */
+    public ListRetentionResponse listRetention(Integer limit, Integer offset, String cursor) throws ActeonException {
         try {
             List<String> params = new ArrayList<>();
+            if (cursor != null) params.add("cursor=" + java.net.URLEncoder.encode(cursor, java.nio.charset.StandardCharsets.UTF_8));
 
             if (limit != null) {
                 params.add("limit=" + limit);

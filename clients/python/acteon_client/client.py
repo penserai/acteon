@@ -1441,13 +1441,17 @@ class ActeonClient(
             )
 
     def list_retention(
-        self, limit: int | None = None, offset: int | None = None
+        self,
+        limit: int | None = None,
+        offset: int | None = None,
+        cursor: str | None = None,
     ) -> "ListRetentionResponse":
-        """List retention policies.
+        """Fetch one bounded page; follow next_cursor even when policies is empty.
 
         Args:
             limit: Optional maximum number of results.
-            offset: Optional offset for pagination.
+            offset: Results to skip across pages; keep unchanged with cursor.
+            cursor: Continuation from the prior page; keep limit unchanged.
 
         Returns:
             List of retention policies.
@@ -1457,6 +1461,8 @@ class ActeonClient(
             HttpError: If the server returns an error.
         """
         params: dict[str, Any] = {}
+        if cursor is not None:
+            params["cursor"] = cursor
 
         if limit is not None:
             params["limit"] = limit
@@ -3191,10 +3197,15 @@ class AsyncActeonClient(
             )
 
     async def list_retention(
-        self, limit: int | None = None, offset: int | None = None
+        self,
+        limit: int | None = None,
+        offset: int | None = None,
+        cursor: str | None = None,
     ) -> "ListRetentionResponse":
-        """List retention policies."""
+        """Fetch one bounded page; follow next_cursor even when policies is empty."""
         params: dict[str, Any] = {}
+        if cursor is not None:
+            params["cursor"] = cursor
 
         if limit is not None:
             params["limit"] = limit

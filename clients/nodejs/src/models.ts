@@ -1621,12 +1621,12 @@ export interface RetentionPolicy {
   namespace: string;
   tenant: string;
   enabled: boolean;
-  auditTtlSeconds: number;
-  stateTtlSeconds: number;
-  eventTtlSeconds: number;
-  timelineTtlSeconds?: number;
-  cdcLedgerTtlSeconds?: number;
-  cdcArchiveTtlSeconds?: number;
+  auditTtlSeconds?: number;
+  stateTtlSeconds?: number;
+  eventTtlSeconds?: number;
+  timelineTtlSeconds?: number | null;
+  cdcLedgerTtlSeconds?: number | null;
+  cdcArchiveTtlSeconds?: number | null;
   complianceHold: boolean;
   createdAt: string;
   updatedAt: string;
@@ -1641,12 +1641,12 @@ export function parseRetentionPolicy(data: Record<string, unknown>): RetentionPo
     namespace: data.namespace as string,
     tenant: data.tenant as string,
     enabled: data.enabled as boolean,
-    auditTtlSeconds: data.audit_ttl_seconds as number,
-    stateTtlSeconds: data.state_ttl_seconds as number,
-    eventTtlSeconds: data.event_ttl_seconds as number,
-    timelineTtlSeconds: data.timeline_ttl_seconds as number | undefined,
-    cdcLedgerTtlSeconds: data.cdc_ledger_ttl_seconds as number | undefined,
-    cdcArchiveTtlSeconds: data.cdc_archive_ttl_seconds as number | undefined,
+    auditTtlSeconds: data.audit_ttl_seconds as number | undefined,
+    stateTtlSeconds: data.state_ttl_seconds as number | undefined,
+    eventTtlSeconds: data.event_ttl_seconds as number | undefined,
+    timelineTtlSeconds: data.timeline_ttl_seconds as number | null | undefined,
+    cdcLedgerTtlSeconds: data.cdc_ledger_ttl_seconds as number | null | undefined,
+    cdcArchiveTtlSeconds: data.cdc_archive_ttl_seconds as number | null | undefined,
     complianceHold: data.compliance_hold as boolean,
     createdAt: data.created_at as string,
     updatedAt: data.updated_at as string,
@@ -1659,6 +1659,9 @@ export function parseRetentionPolicy(data: Record<string, unknown>): RetentionPo
 export interface ListRetentionResponse {
   policies: RetentionPolicy[];
   count: number;
+  nextCursor?: string | null;
+  examined: number;
+  indexMigration: boolean;
 }
 
 /** Parse a ListRetentionResponse from API response. */
@@ -1667,6 +1670,9 @@ export function parseListRetentionResponse(data: Record<string, unknown>): ListR
   return {
     policies: items.map(parseRetentionPolicy),
     count: data.count as number,
+    nextCursor: data.next_cursor as string | null | undefined,
+    examined: (data.examined as number | undefined) ?? 0,
+    indexMigration: (data.index_migration as boolean | undefined) ?? false,
   };
 }
 

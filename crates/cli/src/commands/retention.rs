@@ -14,7 +14,17 @@ pub struct RetentionArgs {
 #[derive(Subcommand, Debug)]
 pub enum RetentionCommand {
     /// List retention policies.
-    List {},
+    List {
+        /// Maximum candidates per page (1..=100).
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Results to skip across pages; keep unchanged with a cursor.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Continue a previous page, including empty migration pages.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Get a retention policy by ID.
     Get {
         /// Retention policy ID.
@@ -56,28 +66,19 @@ pub async fn run(
     format: &OutputFormat,
 ) -> anyhow::Result<()> {
     match &args.command {
-        RetentionCommand::List {} => {
-            let resp = ops.list_retention().await?;
-            match format {
-                OutputFormat::Json => {
-                    info!("{}", serde_json::to_string_pretty(&resp)?);
-                }
-                OutputFormat::Text => {
-                    info!(count = resp.count, "Retention policies");
-                    for p in &resp.policies {
-                        let enabled = if p.enabled { "ON " } else { "OFF" };
-                        let hold = if p.compliance_hold { " [HOLD]" } else { "" };
-                        info!(
-                            enabled = %enabled,
-                            id = %&p.id[..8.min(p.id.len())],
-                            namespace = %p.namespace,
-                            tenant = %p.tenant,
-                            compliance_hold = %hold,
-                            "Retention policy"
-                        );
-                    }
-                }
-            }
+        RetentionCommand::List {
+            limit,
+            offset,
+            cursor,
+        } => {
+            let resp = ops
+                .list_retention_page(&acteon_ops::acteon_client::RetentionQuery {
+                    limit: Some(*limit),
+                    offset: Some(*offset),
+                    cursor: cursor.clone(),
+                })
+                .await?;
+            print_page(&resp, format)?;
         }
         RetentionCommand::Get { id } => {
             let resp = ops.get_retention(id).await?;
@@ -137,6 +138,41 @@ pub async fn run(
         RetentionCommand::Delete { id } => {
             ops.delete_retention(id).await?;
             info!(id = %id, "Retention policy deleted");
+        }
+    }
+    Ok(())
+}
+
+fn print_page(
+    resp: &acteon_ops::acteon_client::ListRetentionResponse,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    match format {
+        OutputFormat::Json => {
+            info!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        OutputFormat::Text => {
+            info!(
+                count = resp.count,
+                examined = resp.examined,
+                index_migration = resp.index_migration,
+                "Retention policy page"
+            );
+            if let Some(cursor) = &resp.next_cursor {
+                info!(next_cursor = %cursor, "More results may exist; repeat with --cursor and the same --limit and --offset");
+            }
+            for p in &resp.policies {
+                let enabled = if p.enabled { "ON " } else { "OFF" };
+                let hold = if p.compliance_hold { " [HOLD]" } else { "" };
+                info!(
+                    enabled = %enabled,
+                    id = %&p.id[..8.min(p.id.len())],
+                    namespace = %p.namespace,
+                    tenant = %p.tenant,
+                    compliance_hold = %hold,
+                    "Retention policy"
+                );
+            }
         }
     }
     Ok(())

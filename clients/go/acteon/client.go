@@ -1592,9 +1592,17 @@ func (c *Client) CreateRetention(ctx context.Context, req *CreateRetentionReques
 	return nil, &APIError{Code: errResp.Code, Message: errResp.Message, Retryable: errResp.Retryable}
 }
 
-// ListRetention lists retention policies with optional namespace, tenant, limit, and offset filters.
+// ListRetention returns the first bounded page. Continue with ListRetentionPage.
 func (c *Client) ListRetention(ctx context.Context, limit, offset *int) (*ListRetentionResponse, error) {
+	return c.ListRetentionPage(ctx, limit, offset, nil)
+}
+
+// ListRetentionPage fetches one bounded page. Follow NextCursor even if Policies is empty; keep limit and offset unchanged.
+func (c *Client) ListRetentionPage(ctx context.Context, limit, offset *int, cursor *string) (*ListRetentionResponse, error) {
 	params := url.Values{}
+	if cursor != nil {
+		params.Set("cursor", *cursor)
+	}
 
 	if limit != nil {
 		params.Set("limit", strconv.Itoa(*limit))

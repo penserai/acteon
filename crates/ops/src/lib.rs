@@ -233,9 +233,17 @@ impl OpsClient {
         Ok(self.inner.trip_circuit_breaker(&provider).await?)
     }
 
-    /// List retention policies, optionally filtered by namespace and tenant.
+    /// First bounded retention page in the credential scope.
     pub async fn list_retention(&self) -> Result<acteon_client::ListRetentionResponse, OpsError> {
         Ok(self.inner.list_retention().await?)
+    }
+
+    /// Continue bounded retention discovery, including empty migration pages.
+    pub async fn list_retention_page(
+        &self,
+        query: &acteon_client::RetentionQuery,
+    ) -> Result<acteon_client::ListRetentionResponse, OpsError> {
+        Ok(self.inner.list_retention_page(query).await?)
     }
 
     /// Query aggregated action analytics.

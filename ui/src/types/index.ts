@@ -951,6 +951,9 @@ export interface RetentionPolicy {
 export interface RetentionListResponse {
   policies: RetentionPolicy[]
   count: number
+  next_cursor?: string | null
+  examined?: number
+  index_migration?: boolean
 }
 
 export interface CreateRetentionRequest {
