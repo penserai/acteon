@@ -231,16 +231,16 @@ google-cloud-storage = "1"
 google-cloud-auth = { version = "1", default-features = false }
 
 # PostgreSQL
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "uuid", "tls-rustls"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "uuid", "tls-rustls-aws-lc-rs"] }
 
 # ClickHouse
 clickhouse = "0.13"
 
 # Email / SMTP
-lettre = { version = "0.11", features = ["tokio1-native-tls", "smtp-transport"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "tokio1-rustls-tls", "smtp-transport"] }
 
 # HTTP client
-reqwest = { version = "0.12", features = ["json", "multipart", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "charset", "http2"] }
 
 # URL-encoded forms
 serde_urlencoded = "0.7"
@@ -305,8 +305,9 @@ croner = "5"
 rmcp = { version = "3.9.0", features = ["server", "transport-io"] }
 schemars = "1"
 
-# TLS
-rustls = { version = "0.23.46", features = ["ring"] }
+# TLS & Post-Quantum Cryptography
+aws-lc-rs = "1.18"
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 rustls-pemfile = "2"
 webpki-roots = "1.0"
 tokio-rustls = "0.26"

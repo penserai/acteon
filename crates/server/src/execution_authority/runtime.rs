@@ -946,7 +946,7 @@ fn peer_http_builder(
     dependencies: &ExecutionRuntimeDependencies,
 ) -> Result<reqwest::ClientBuilder, String> {
     dependencies.outbound_tls.as_ref().map_or_else(
-        || Ok(reqwest::Client::builder()),
+        || Ok(reqwest::Client::builder().use_rustls_tls()),
         |tls| {
             tls.client_builder()
                 .map_err(|_| "invalid agent peer TLS client".into())

@@ -32,9 +32,9 @@ pub struct SigningKeyEntry {
     /// has multiple keys (during a rotation window), `kid` selects
     /// the specific one.
     pub kid: String,
-    /// Cryptographic algorithm — currently always `Ed25519`.
+    /// Cryptographic algorithm (`Ed25519`, `ML-DSA-65`, or `Ed25519+ML-DSA-65`).
     pub algorithm: String,
-    /// Raw 32-byte public key, base64-encoded.
+    /// Raw public key, base64-encoded.
     pub public_key: String,
     /// Tenant scopes this key is authorized to sign for. `["*"]`
     /// means all tenants.
@@ -88,8 +88,8 @@ pub async fn discover_signing_keys(State(state): State<AppState>) -> impl IntoRe
                 SigningKeyEntry {
                     signer_id: key.signer_id().to_owned(),
                     kid: key.kid().to_owned(),
-                    algorithm: "Ed25519".into(),
-                    public_key: B64.encode(key.public_key_bytes()),
+                    algorithm: key.algorithm().as_str().to_owned(),
+                    public_key: B64.encode(key.public_key_vec()),
                     tenants,
                     namespaces,
                 }

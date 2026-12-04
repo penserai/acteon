@@ -208,11 +208,9 @@ async fn run_tls_server(
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
-    // Install the ring crypto provider globally — needed because both ring and
-    // aws-lc-rs are in the dependency tree (from AWS SDK).
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("failed to install ring CryptoProvider");
+    // Install aws-lc-rs (with X25519MLKEM768 post-quantum hybrid key exchange)
+    // globally as the rustls CryptoProvider.
+    acteon_crypto::tls::install_default_crypto_provider();
 
     info!(
         "{}",

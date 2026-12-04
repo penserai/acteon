@@ -9,6 +9,9 @@
 //! Decrypted values are returned as [`SecretString`] to prevent accidental
 //! logging. The [`MasterKey`] wrapper zeroizes key material on drop.
 
+#[cfg(feature = "pqc")]
+pub mod pqc;
+
 #[cfg(feature = "signing")]
 pub mod signing;
 

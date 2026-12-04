@@ -1,38 +1,253 @@
-//! Ed25519 action signing and verification.
+//! Algorithm-agile action signing and verification (Ed25519, NIST FIPS 204
+//! ML-DSA-65, and Hybrid Ed25519 + ML-DSA-65).
 //!
 //! Provides [`ActionSigningKey`] for signing canonical action bytes and
 //! [`Keyring`] for verifying signatures against a set of named public
 //! keys. Key material is zeroized on drop and redacted in `Debug`
 //! output, following the same hygiene pattern as
 //! [`MasterKey`](crate::MasterKey).
+//!
+//! ## Post-Quantum Migration
+//!
+//! Acteon supports three signing algorithms via [`SigningAlgorithm`]:
+//!
+//! - [`SigningAlgorithm::Ed25519`]: classical RFC 8032 Ed25519 (32-byte seed,
+//!   32-byte public key, 64-byte signature). Default for backwards compatibility.
+//! - [`SigningAlgorithm::MlDsa65`]: NIST FIPS 204 ML-DSA-65 (32-byte seed,
+//!   1952-byte public key, 3309-byte signature), backed by `aws-lc-rs`.
+//! - [`SigningAlgorithm::HybridEd25519MlDsa65`]: composite hybrid combining
+//!   Ed25519 and ML-DSA-65 (64-byte seed, 1984-byte public key, 3373-byte
+//!   signature). **Both** signatures are required to verify, ensuring security
+//!   as long as either classical Ed25519 or post-quantum ML-DSA-65 remains
+//!   unbroken.
 
 use std::collections::HashMap;
 use std::fmt;
 
+use aws_lc_rs::signature::{
+    KeyPair as _, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::{Signature, Signer, Verifier};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::CryptoError;
 
-/// An Ed25519 signing key that is zeroized when dropped.
+/// Length in bytes of an Ed25519 seed and public key.
+pub const ED25519_KEY_LEN: usize = 32;
+/// Length in bytes of an Ed25519 signature.
+pub const ED25519_SIG_LEN: usize = 64;
+/// Length in bytes of a NIST FIPS 204 ML-DSA-65 deterministic seed.
+pub const ML_DSA_65_SEED_LEN: usize = 32;
+/// Length in bytes of a NIST FIPS 204 ML-DSA-65 public key.
+pub const ML_DSA_65_PUBKEY_LEN: usize = 1952;
+/// Length in bytes of a NIST FIPS 204 ML-DSA-65 signature.
+pub const ML_DSA_65_SIG_LEN: usize = 3309;
+/// Length in bytes of a Hybrid Ed25519 + ML-DSA-65 seed (`32 + 32`).
+pub const HYBRID_SEED_LEN: usize = ED25519_KEY_LEN + ML_DSA_65_SEED_LEN;
+/// Length in bytes of a Hybrid Ed25519 + ML-DSA-65 public key (`32 + 1952`).
+pub const HYBRID_PUBKEY_LEN: usize = ED25519_KEY_LEN + ML_DSA_65_PUBKEY_LEN;
+/// Length in bytes of a Hybrid Ed25519 + ML-DSA-65 signature (`64 + 3309`).
+pub const HYBRID_SIG_LEN: usize = ED25519_SIG_LEN + ML_DSA_65_SIG_LEN;
+
+/// Cryptographic signature algorithm used for action signing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SigningAlgorithm {
+    /// Classical RFC 8032 Ed25519 (32-byte public key, 64-byte signature).
+    #[default]
+    Ed25519,
+    /// Post-quantum NIST FIPS 204 ML-DSA-65 (1952-byte public key, 3309-byte signature).
+    MlDsa65,
+    /// Composite Hybrid Ed25519 + ML-DSA-65 (1984-byte public key, 3373-byte signature).
+    /// Both the classical and post-quantum signatures must verify.
+    HybridEd25519MlDsa65,
+}
+
+impl SigningAlgorithm {
+    /// Canonical algorithm identifier for discovery endpoints and configuration.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "Ed25519",
+            Self::MlDsa65 => "ML-DSA-65",
+            Self::HybridEd25519MlDsa65 => "Ed25519+ML-DSA-65",
+        }
+    }
+
+    /// Parse an algorithm name from configuration or CLI input (case-insensitive).
+    pub fn parse(value: &str) -> Result<Self, CryptoError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "ed25519" => Ok(Self::Ed25519),
+            "ml-dsa-65" | "mldsa65" | "ml_dsa_65" => Ok(Self::MlDsa65),
+            "ed25519+ml-dsa-65"
+            | "hybrid-ed25519-mldsa65"
+            | "hybrid_ed25519_mldsa65"
+            | "ed25519-mldsa65"
+            | "hybrid" => Ok(Self::HybridEd25519MlDsa65),
+            other => Err(CryptoError::InvalidKey(format!(
+                "unsupported signing algorithm '{other}' (expected 'Ed25519', 'ML-DSA-65', or 'Ed25519+ML-DSA-65')"
+            ))),
+        }
+    }
+
+    /// Returns `true` if this algorithm provides post-quantum signature security.
+    #[must_use]
+    pub const fn is_post_quantum(self) -> bool {
+        matches!(self, Self::MlDsa65 | Self::HybridEd25519MlDsa65)
+    }
+
+    /// Expected raw seed length in bytes.
+    #[must_use]
+    pub const fn seed_len(self) -> usize {
+        match self {
+            Self::Ed25519 => ED25519_KEY_LEN,
+            Self::MlDsa65 => ML_DSA_65_SEED_LEN,
+            Self::HybridEd25519MlDsa65 => HYBRID_SEED_LEN,
+        }
+    }
+
+    /// Expected raw public key length in bytes.
+    #[must_use]
+    pub const fn public_key_len(self) -> usize {
+        match self {
+            Self::Ed25519 => ED25519_KEY_LEN,
+            Self::MlDsa65 => ML_DSA_65_PUBKEY_LEN,
+            Self::HybridEd25519MlDsa65 => HYBRID_PUBKEY_LEN,
+        }
+    }
+
+    /// Expected raw signature length in bytes.
+    #[must_use]
+    pub const fn signature_len(self) -> usize {
+        match self {
+            Self::Ed25519 => ED25519_SIG_LEN,
+            Self::MlDsa65 => ML_DSA_65_SIG_LEN,
+            Self::HybridEd25519MlDsa65 => HYBRID_SIG_LEN,
+        }
+    }
+
+    /// Infer the signing algorithm from a decoded raw public key length.
+    #[must_use]
+    pub const fn from_public_key_len(len: usize) -> Option<Self> {
+        match len {
+            ED25519_KEY_LEN => Some(Self::Ed25519),
+            ML_DSA_65_PUBKEY_LEN => Some(Self::MlDsa65),
+            HYBRID_PUBKEY_LEN => Some(Self::HybridEd25519MlDsa65),
+            _ => None,
+        }
+    }
+
+    /// Infer the signing algorithm from a decoded raw signature length.
+    #[must_use]
+    pub const fn from_signature_len(len: usize) -> Option<Self> {
+        match len {
+            ED25519_SIG_LEN => Some(Self::Ed25519),
+            ML_DSA_65_SIG_LEN => Some(Self::MlDsa65),
+            HYBRID_SIG_LEN => Some(Self::HybridEd25519MlDsa65),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SigningAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+enum SigningKeyInner {
+    Ed25519(ed25519_dalek::SigningKey),
+    MlDsa65 {
+        seed: Zeroizing<[u8; ML_DSA_65_SEED_LEN]>,
+        keypair: PqdsaKeyPair,
+    },
+    HybridEd25519MlDsa65 {
+        ed25519: ed25519_dalek::SigningKey,
+        mldsa_seed: Zeroizing<[u8; ML_DSA_65_SEED_LEN]>,
+        mldsa: PqdsaKeyPair,
+    },
+}
+
+/// An action signing key (Ed25519, ML-DSA-65, or Hybrid Ed25519+ML-DSA-65)
+/// whose secret material is zeroized when dropped.
 ///
-/// Wraps [`ed25519_dalek::SigningKey`]. The `Debug` implementation is
-/// redacted to prevent accidental logging of secret key material.
+/// The `Debug` implementation is redacted to prevent accidental logging of
+/// secret key material.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct ActionSigningKey {
-    #[zeroize(skip)] // ed25519_dalek::SigningKey implements Zeroize internally
-    inner: ed25519_dalek::SigningKey,
+    #[zeroize(skip)] // Inner types zeroize their own secrets on drop (dalek, Zeroizing, aws-lc)
+    inner: SigningKeyInner,
     signer_id: String,
 }
 
 impl ActionSigningKey {
-    /// Create a signing key from raw 32-byte seed material.
+    /// Create an Ed25519 signing key from raw 32-byte seed material.
     pub fn from_bytes(bytes: [u8; 32], signer_id: impl Into<String>) -> Self {
         Self {
-            inner: ed25519_dalek::SigningKey::from_bytes(&bytes),
+            inner: SigningKeyInner::Ed25519(ed25519_dalek::SigningKey::from_bytes(&bytes)),
             signer_id: signer_id.into(),
+        }
+    }
+
+    /// Create an algorithm-agile signing key from raw seed bytes.
+    ///
+    /// - `Ed25519`: 32-byte seed
+    /// - `MlDsa65`: 32-byte FIPS 204 seed
+    /// - `HybridEd25519MlDsa65`: 64-byte seed (`ed25519_seed[32] || mldsa65_seed[32]`)
+    pub fn from_seed(
+        algorithm: SigningAlgorithm,
+        seed: &[u8],
+        signer_id: impl Into<String>,
+    ) -> Result<Self, CryptoError> {
+        let expected = algorithm.seed_len();
+        if seed.len() != expected {
+            return Err(CryptoError::InvalidKey(format!(
+                "expected {expected} seed bytes for {algorithm}, got {}",
+                seed.len()
+            )));
+        }
+        let inner = match algorithm {
+            SigningAlgorithm::Ed25519 => {
+                let mut arr = Zeroizing::new([0u8; ED25519_KEY_LEN]);
+                arr.copy_from_slice(seed);
+                SigningKeyInner::Ed25519(ed25519_dalek::SigningKey::from_bytes(&arr))
+            }
+            SigningAlgorithm::MlDsa65 => {
+                let mut arr = Zeroizing::new([0u8; ML_DSA_65_SEED_LEN]);
+                arr.copy_from_slice(seed);
+                let keypair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, arr.as_slice())
+                    .map_err(|e| CryptoError::InvalidKey(format!("invalid ML-DSA-65 seed: {e}")))?;
+                SigningKeyInner::MlDsa65 { seed: arr, keypair }
+            }
+            SigningAlgorithm::HybridEd25519MlDsa65 => {
+                let mut ed_seed = Zeroizing::new([0u8; ED25519_KEY_LEN]);
+                ed_seed.copy_from_slice(&seed[..ED25519_KEY_LEN]);
+                let mut pq_seed = Zeroizing::new([0u8; ML_DSA_65_SEED_LEN]);
+                pq_seed.copy_from_slice(&seed[ED25519_KEY_LEN..]);
+                let ed25519 = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+                let mldsa = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, pq_seed.as_slice())
+                    .map_err(|e| CryptoError::InvalidKey(format!("invalid ML-DSA-65 seed: {e}")))?;
+                SigningKeyInner::HybridEd25519MlDsa65 {
+                    ed25519,
+                    mldsa_seed: pq_seed,
+                    mldsa,
+                }
+            }
+        };
+        Ok(Self {
+            inner,
+            signer_id: signer_id.into(),
+        })
+    }
+
+    /// The cryptographic algorithm of this signing key.
+    #[must_use]
+    pub fn algorithm(&self) -> SigningAlgorithm {
+        match &self.inner {
+            SigningKeyInner::Ed25519(_) => SigningAlgorithm::Ed25519,
+            SigningKeyInner::MlDsa65 { .. } => SigningAlgorithm::MlDsa65,
+            SigningKeyInner::HybridEd25519MlDsa65 { .. } => SigningAlgorithm::HybridEd25519MlDsa65,
         }
     }
 
@@ -43,42 +258,105 @@ impl ActionSigningKey {
     }
 
     /// Derive the corresponding public verifying key with the default
-    /// `kid` ([`DEFAULT_KID`]). For an explicit `kid`, build the
-    /// verifying key directly via [`ActionVerifyingKey::from_bytes_with_kid`].
+    /// `kid` ([`DEFAULT_KID`]).
     #[must_use]
     pub fn verifying_key(&self) -> ActionVerifyingKey {
+        let inner = match &self.inner {
+            SigningKeyInner::Ed25519(sk) => VerifyingKeyInner::Ed25519(sk.verifying_key()),
+            SigningKeyInner::MlDsa65 { keypair, .. } => {
+                VerifyingKeyInner::MlDsa65(keypair.public_key().as_ref().to_vec())
+            }
+            SigningKeyInner::HybridEd25519MlDsa65 { ed25519, mldsa, .. } => {
+                VerifyingKeyInner::HybridEd25519MlDsa65 {
+                    ed25519: ed25519.verifying_key(),
+                    mldsa: mldsa.public_key().as_ref().to_vec(),
+                }
+            }
+        };
         ActionVerifyingKey {
-            inner: self.inner.verifying_key(),
+            inner,
             signer_id: self.signer_id.clone(),
             kid: DEFAULT_KID.to_owned(),
         }
     }
 
     /// Sign arbitrary bytes and return the signature as base64.
+    ///
+    /// For [`SigningAlgorithm::HybridEd25519MlDsa65`], the returned signature
+    /// is the base64 encoding of `ed25519_sig[64] || mldsa65_sig[3309]`.
     #[must_use]
     pub fn sign(&self, message: &[u8]) -> String {
-        let sig = self.inner.sign(message);
-        B64.encode(sig.to_bytes())
+        match &self.inner {
+            SigningKeyInner::Ed25519(sk) => {
+                let sig = sk.sign(message);
+                B64.encode(sig.to_bytes())
+            }
+            SigningKeyInner::MlDsa65 { keypair, .. } => {
+                let mut sig = vec![0u8; ML_DSA_65_SIG_LEN];
+                let len = keypair
+                    .sign(message, &mut sig)
+                    .expect("ML-DSA-65 signing with exact-sized buffer should not fail");
+                sig.truncate(len);
+                B64.encode(&sig)
+            }
+            SigningKeyInner::HybridEd25519MlDsa65 { ed25519, mldsa, .. } => {
+                let ed_sig = ed25519.sign(message);
+                let mut out = vec![0u8; HYBRID_SIG_LEN];
+                out[..ED25519_SIG_LEN].copy_from_slice(&ed_sig.to_bytes());
+                let pq_len = mldsa
+                    .sign(message, &mut out[ED25519_SIG_LEN..])
+                    .expect("ML-DSA-65 signing with exact-sized buffer should not fail");
+                out.truncate(ED25519_SIG_LEN + pq_len);
+                B64.encode(&out)
+            }
+        }
     }
 
-    /// Raw 32-byte secret seed material.
+    /// Raw 32-byte secret seed material for Ed25519 keys.
     ///
-    /// Used by the `acteon keys generate` CLI command to emit a
-    /// freshly created key in hex or base64 form so an operator can
-    /// stash it in a secret manager. Callers are responsible for
-    /// handling the returned bytes carefully — they are unencrypted
-    /// secret key material. The `ActionSigningKey` itself remains
-    /// zeroized on drop; this method copies the bytes out and the
-    /// caller's copy is **not** zeroized automatically.
+    /// For algorithm-agile callers (including ML-DSA-65 and Hybrid keys),
+    /// prefer [`Self::secret_bytes`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a [`SigningAlgorithm::HybridEd25519MlDsa65`] key
+    /// whose seed is 64 bytes. Use [`Self::secret_bytes`] instead.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 32] {
-        self.inner.to_bytes()
+        match &self.inner {
+            SigningKeyInner::Ed25519(sk) => sk.to_bytes(),
+            SigningKeyInner::MlDsa65 { seed, .. } => **seed,
+            SigningKeyInner::HybridEd25519MlDsa65 { .. } => {
+                panic!("use ActionSigningKey::secret_bytes() for 64-byte hybrid keys")
+            }
+        }
+    }
+
+    /// Raw secret seed material wrapped in [`Zeroizing`], supporting all
+    /// algorithms (32 bytes for Ed25519 or ML-DSA-65, 64 bytes for Hybrid).
+    #[must_use]
+    pub fn secret_bytes(&self) -> Zeroizing<Vec<u8>> {
+        match &self.inner {
+            SigningKeyInner::Ed25519(sk) => Zeroizing::new(sk.to_bytes().to_vec()),
+            SigningKeyInner::MlDsa65 { seed, .. } => Zeroizing::new(seed.as_slice().to_vec()),
+            SigningKeyInner::HybridEd25519MlDsa65 {
+                ed25519,
+                mldsa_seed,
+                ..
+            } => {
+                let mut buf = Vec::with_capacity(HYBRID_SEED_LEN);
+                buf.extend_from_slice(&ed25519.to_bytes());
+                buf.extend_from_slice(mldsa_seed.as_slice());
+                Zeroizing::new(buf)
+            }
+        }
     }
 }
 
 impl fmt::Debug for ActionSigningKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ActionSigningKey")
+            .field("algorithm", &self.algorithm())
             .field("signer_id", &self.signer_id)
             .field("key", &"[REDACTED]")
             .finish_non_exhaustive()
@@ -90,27 +368,39 @@ impl fmt::Debug for ActionSigningKey {
 /// keep working after the rotation work.
 pub const DEFAULT_KID: &str = "k0";
 
-/// An Ed25519 public verifying key associated with a `signer_id` and
-/// an opaque `kid` (key identifier).
+#[derive(Clone)]
+enum VerifyingKeyInner {
+    Ed25519(ed25519_dalek::VerifyingKey),
+    MlDsa65(Vec<u8>),
+    HybridEd25519MlDsa65 {
+        ed25519: ed25519_dalek::VerifyingKey,
+        mldsa: Vec<u8>,
+    },
+}
+
+/// A public verifying key (Ed25519, ML-DSA-65, or Hybrid Ed25519+ML-DSA-65)
+/// associated with a `signer_id` and an opaque `kid` (key identifier).
 ///
 /// The same `signer_id` may have multiple `ActionVerifyingKey`s
-/// registered under different `kid`s during a key rotation window.
-/// See [`Keyring`] for the multi-key lookup story.
+/// registered under different `kid`s during a key rotation window — including
+/// mixed-algorithm rotations from classical Ed25519 to post-quantum ML-DSA-65
+/// or Hybrid Ed25519+ML-DSA-65. See [`Keyring`] for the multi-key lookup story.
 #[derive(Clone)]
 pub struct ActionVerifyingKey {
-    inner: ed25519_dalek::VerifyingKey,
+    inner: VerifyingKeyInner,
     signer_id: String,
     kid: String,
 }
 
 impl ActionVerifyingKey {
-    /// Create from raw 32-byte public key material with the default
-    /// `kid` ([`DEFAULT_KID`]).
+    /// Create an Ed25519 verifying key from raw 32-byte public key material
+    /// with the default `kid` ([`DEFAULT_KID`]).
     pub fn from_bytes(bytes: [u8; 32], signer_id: impl Into<String>) -> Result<Self, CryptoError> {
         Self::from_bytes_with_kid(bytes, signer_id, DEFAULT_KID)
     }
 
-    /// Create from raw 32-byte public key material with an explicit `kid`.
+    /// Create an Ed25519 verifying key from raw 32-byte public key material
+    /// with an explicit `kid`.
     pub fn from_bytes_with_kid(
         bytes: [u8; 32],
         signer_id: impl Into<String>,
@@ -119,10 +409,64 @@ impl ActionVerifyingKey {
         let inner = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
             .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
         Ok(Self {
+            inner: VerifyingKeyInner::Ed25519(inner),
+            signer_id: signer_id.into(),
+            kid: kid.into(),
+        })
+    }
+
+    /// Create an algorithm-agile verifying key from raw public key bytes.
+    pub fn from_slice_with_algorithm(
+        algorithm: SigningAlgorithm,
+        bytes: &[u8],
+        signer_id: impl Into<String>,
+        kid: impl Into<String>,
+    ) -> Result<Self, CryptoError> {
+        let expected = algorithm.public_key_len();
+        if bytes.len() != expected {
+            return Err(CryptoError::InvalidKey(format!(
+                "expected {expected} public key bytes for {algorithm}, got {}",
+                bytes.len()
+            )));
+        }
+        let inner = match algorithm {
+            SigningAlgorithm::Ed25519 => {
+                let mut arr = [0u8; ED25519_KEY_LEN];
+                arr.copy_from_slice(bytes);
+                VerifyingKeyInner::Ed25519(
+                    ed25519_dalek::VerifyingKey::from_bytes(&arr)
+                        .map_err(|e| CryptoError::InvalidKey(e.to_string()))?,
+                )
+            }
+            SigningAlgorithm::MlDsa65 => VerifyingKeyInner::MlDsa65(bytes.to_vec()),
+            SigningAlgorithm::HybridEd25519MlDsa65 => {
+                let mut ed_arr = [0u8; ED25519_KEY_LEN];
+                ed_arr.copy_from_slice(&bytes[..ED25519_KEY_LEN]);
+                let ed25519 = ed25519_dalek::VerifyingKey::from_bytes(&ed_arr)
+                    .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
+                VerifyingKeyInner::HybridEd25519MlDsa65 {
+                    ed25519,
+                    mldsa: bytes[ED25519_KEY_LEN..].to_vec(),
+                }
+            }
+        };
+        Ok(Self {
             inner,
             signer_id: signer_id.into(),
             kid: kid.into(),
         })
+    }
+
+    /// The cryptographic algorithm of this verifying key.
+    #[must_use]
+    pub fn algorithm(&self) -> SigningAlgorithm {
+        match &self.inner {
+            VerifyingKeyInner::Ed25519(_) => SigningAlgorithm::Ed25519,
+            VerifyingKeyInner::MlDsa65(_) => SigningAlgorithm::MlDsa65,
+            VerifyingKeyInner::HybridEd25519MlDsa65 { .. } => {
+                SigningAlgorithm::HybridEd25519MlDsa65
+            }
+        }
     }
 
     /// The `signer_id` this key is associated with.
@@ -146,28 +490,82 @@ impl ActionVerifyingKey {
         self
     }
 
-    /// Raw 32-byte public key material — used when serializing the
-    /// active verifier set into the JWKS-style discovery endpoint.
+    /// Raw 32-byte public key material for Ed25519 keys.
+    ///
+    /// For algorithm-agile callers (including ML-DSA-65 and Hybrid keys),
+    /// use [`Self::public_key_vec`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a non-Ed25519 key. Use [`Self::public_key_vec`] instead.
     #[must_use]
     pub fn public_key_bytes(&self) -> [u8; 32] {
-        self.inner.to_bytes()
+        match &self.inner {
+            VerifyingKeyInner::Ed25519(vk) => vk.to_bytes(),
+            _ => panic!("use ActionVerifyingKey::public_key_vec() for post-quantum keys"),
+        }
+    }
+
+    /// Raw public key bytes for any algorithm (32 bytes for Ed25519,
+    /// 1952 bytes for ML-DSA-65, 1984 bytes for Hybrid Ed25519+ML-DSA-65).
+    #[must_use]
+    pub fn public_key_vec(&self) -> Vec<u8> {
+        match &self.inner {
+            VerifyingKeyInner::Ed25519(vk) => vk.to_bytes().to_vec(),
+            VerifyingKeyInner::MlDsa65(pk) => pk.clone(),
+            VerifyingKeyInner::HybridEd25519MlDsa65 { ed25519, mldsa } => {
+                let mut out = Vec::with_capacity(HYBRID_PUBKEY_LEN);
+                out.extend_from_slice(&ed25519.to_bytes());
+                out.extend_from_slice(mldsa);
+                out
+            }
+        }
     }
 
     /// Verify a base64-encoded signature against a message.
+    ///
+    /// For [`SigningAlgorithm::HybridEd25519MlDsa65`], **both** the Ed25519
+    /// and ML-DSA-65 signatures must validate.
     pub fn verify(&self, signature_b64: &str, message: &[u8]) -> Result<(), CryptoError> {
         let sig_bytes = B64
             .decode(signature_b64)
             .map_err(|_| CryptoError::SignatureInvalid)?;
-        let sig = Signature::from_slice(&sig_bytes).map_err(|_| CryptoError::SignatureInvalid)?;
-        self.inner
-            .verify(message, &sig)
-            .map_err(|_| CryptoError::SignatureInvalid)
+        match &self.inner {
+            VerifyingKeyInner::Ed25519(vk) => {
+                let sig =
+                    Signature::from_slice(&sig_bytes).map_err(|_| CryptoError::SignatureInvalid)?;
+                vk.verify(message, &sig)
+                    .map_err(|_| CryptoError::SignatureInvalid)
+            }
+            VerifyingKeyInner::MlDsa65(pk) => {
+                if sig_bytes.len() != ML_DSA_65_SIG_LEN {
+                    return Err(CryptoError::SignatureInvalid);
+                }
+                UnparsedPublicKey::new(&ML_DSA_65, pk.as_slice())
+                    .verify(message, &sig_bytes)
+                    .map_err(|_| CryptoError::SignatureInvalid)
+            }
+            VerifyingKeyInner::HybridEd25519MlDsa65 { ed25519, mldsa } => {
+                if sig_bytes.len() != HYBRID_SIG_LEN {
+                    return Err(CryptoError::SignatureInvalid);
+                }
+                let ed_sig = Signature::from_slice(&sig_bytes[..ED25519_SIG_LEN])
+                    .map_err(|_| CryptoError::SignatureInvalid)?;
+                ed25519
+                    .verify(message, &ed_sig)
+                    .map_err(|_| CryptoError::SignatureInvalid)?;
+                UnparsedPublicKey::new(&ML_DSA_65, mldsa.as_slice())
+                    .verify(message, &sig_bytes[ED25519_SIG_LEN..])
+                    .map_err(|_| CryptoError::SignatureInvalid)
+            }
+        }
     }
 }
 
 impl fmt::Debug for ActionVerifyingKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ActionVerifyingKey")
+            .field("algorithm", &self.algorithm())
             .field("signer_id", &self.signer_id)
             .field("kid", &self.kid)
             .finish_non_exhaustive()
@@ -322,52 +720,79 @@ pub fn generate_keypair_with_kid(
     signer_id: impl Into<String>,
     kid: impl Into<String>,
 ) -> (ActionSigningKey, ActionVerifyingKey) {
-    let id = signer_id.into();
-    let kid = kid.into();
-    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, seed.as_mut());
-    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
-    let vk = sk.verifying_key();
-    (
-        ActionSigningKey {
-            inner: sk,
-            signer_id: id.clone(),
-        },
-        ActionVerifyingKey {
-            inner: vk,
-            signer_id: id,
-            kid,
-        },
-    )
+    generate_keypair_for(SigningAlgorithm::Ed25519, signer_id, kid)
+        .expect("Ed25519 keypair generation is infallible")
 }
 
-/// Parse a 32-byte signing key from hex or base64.
+/// Generate a fresh keypair for the requested [`SigningAlgorithm`] with an
+/// explicit `kid`.
 ///
-/// Accepts either 64 hex characters or a base64 string that decodes
-/// to exactly 32 bytes, mirroring [`super::parse_master_key`].
+/// Supports classical `Ed25519`, post-quantum `ML-DSA-65`, and composite
+/// `Ed25519+ML-DSA-65` hybrid keys.
+pub fn generate_keypair_for(
+    algorithm: SigningAlgorithm,
+    signer_id: impl Into<String>,
+    kid: impl Into<String>,
+) -> Result<(ActionSigningKey, ActionVerifyingKey), CryptoError> {
+    let id = signer_id.into();
+    let kid = kid.into();
+    let mut seed = Zeroizing::new(vec![0u8; algorithm.seed_len()]);
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, seed.as_mut_slice());
+    let sk = ActionSigningKey::from_seed(algorithm, seed.as_slice(), id)?;
+    let vk = sk.verifying_key().with_kid(kid);
+    Ok((sk, vk))
+}
+
+fn decode_hex_or_base64(raw: &str) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let trimmed = raw.trim();
+    let is_exact_hex_len = matches!(
+        trimmed.len(),
+        64 | 128 | 3904 | 3968 // 32, 64, 1952, 1984 bytes in hex
+    );
+    let bytes = if is_exact_hex_len && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        hex::decode(trimmed).map_err(|e| CryptoError::InvalidKey(e.to_string()))?
+    } else {
+        B64.decode(trimmed)
+            .map_err(|e| CryptoError::InvalidKey(e.to_string()))?
+    };
+    Ok(Zeroizing::new(bytes))
+}
+
+/// Parse a signing key from hex or base64.
+///
+/// Auto-detects `Ed25519` (32-byte seed) or `Ed25519+ML-DSA-65` (64-byte seed).
+/// For pure `ML-DSA-65` (which also uses a 32-byte seed), use
+/// [`parse_signing_key_with_algorithm`].
 pub fn parse_signing_key(
     raw: &str,
     signer_id: impl Into<String>,
 ) -> Result<ActionSigningKey, CryptoError> {
-    let bytes = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
-        hex::decode(raw).map_err(|e| CryptoError::InvalidKey(e.to_string()))?
-    } else {
-        B64.decode(raw)
-            .map_err(|e| CryptoError::InvalidKey(e.to_string()))?
+    let bytes = decode_hex_or_base64(raw)?;
+    let algorithm = match bytes.len() {
+        ED25519_KEY_LEN => SigningAlgorithm::Ed25519,
+        HYBRID_SEED_LEN => SigningAlgorithm::HybridEd25519MlDsa65,
+        other => {
+            return Err(CryptoError::InvalidKey(format!(
+                "expected 32 (Ed25519) or 64 (Ed25519+ML-DSA-65) bytes, got {other}"
+            )));
+        }
     };
-    if bytes.len() != 32 {
-        return Err(CryptoError::InvalidKey(format!(
-            "expected 32 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    Ok(ActionSigningKey::from_bytes(arr, signer_id))
+    ActionSigningKey::from_seed(algorithm, bytes.as_slice(), signer_id)
 }
 
-/// Parse a 32-byte verifying (public) key from hex or base64 with the
-/// default [`DEFAULT_KID`].
+/// Parse a signing key from hex or base64 for an explicit [`SigningAlgorithm`].
+pub fn parse_signing_key_with_algorithm(
+    raw: &str,
+    algorithm: SigningAlgorithm,
+    signer_id: impl Into<String>,
+) -> Result<ActionSigningKey, CryptoError> {
+    let bytes = decode_hex_or_base64(raw)?;
+    ActionSigningKey::from_seed(algorithm, bytes.as_slice(), signer_id)
+}
+
+/// Parse a verifying (public) key from hex or base64 with the
+/// default [`DEFAULT_KID`]. Auto-detects `Ed25519` (32 bytes),
+/// `ML-DSA-65` (1952 bytes), or `Ed25519+ML-DSA-65` (1984 bytes).
 pub fn parse_verifying_key(
     raw: &str,
     signer_id: impl Into<String>,
@@ -375,29 +800,34 @@ pub fn parse_verifying_key(
     parse_verifying_key_with_kid(raw, signer_id, DEFAULT_KID)
 }
 
-/// Parse a 32-byte verifying (public) key from hex or base64 with an
-/// explicit `kid`. Used when loading rotation-aware keyring entries
-/// from configuration.
+/// Parse a verifying (public) key from hex or base64 with an
+/// explicit `kid`. Auto-detects `Ed25519` (32 bytes), `ML-DSA-65`
+/// (1952 bytes), or `Ed25519+ML-DSA-65` (1984 bytes).
 pub fn parse_verifying_key_with_kid(
     raw: &str,
     signer_id: impl Into<String>,
     kid: impl Into<String>,
 ) -> Result<ActionVerifyingKey, CryptoError> {
-    let bytes = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
-        hex::decode(raw).map_err(|e| CryptoError::InvalidKey(e.to_string()))?
-    } else {
-        B64.decode(raw)
-            .map_err(|e| CryptoError::InvalidKey(e.to_string()))?
-    };
-    if bytes.len() != 32 {
-        return Err(CryptoError::InvalidKey(format!(
-            "expected 32 bytes, got {}",
+    let bytes = decode_hex_or_base64(raw)?;
+    let algorithm = SigningAlgorithm::from_public_key_len(bytes.len()).ok_or_else(|| {
+        CryptoError::InvalidKey(format!(
+            "expected 32 (Ed25519), 1952 (ML-DSA-65), or 1984 (Ed25519+ML-DSA-65) bytes, got {}",
             bytes.len()
-        )));
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    ActionVerifyingKey::from_bytes_with_kid(arr, signer_id, kid)
+        ))
+    })?;
+    ActionVerifyingKey::from_slice_with_algorithm(algorithm, bytes.as_slice(), signer_id, kid)
+}
+
+/// Parse a verifying (public) key from hex or base64, enforcing that it
+/// matches the declared [`SigningAlgorithm`].
+pub fn parse_verifying_key_with_algorithm(
+    raw: &str,
+    algorithm: SigningAlgorithm,
+    signer_id: impl Into<String>,
+    kid: impl Into<String>,
+) -> Result<ActionVerifyingKey, CryptoError> {
+    let bytes = decode_hex_or_base64(raw)?;
+    ActionVerifyingKey::from_slice_with_algorithm(algorithm, bytes.as_slice(), signer_id, kid)
 }
 
 // =========================================================================
@@ -488,7 +918,7 @@ mod tests {
     #[test]
     fn parse_signing_key_hex() {
         let (sk, _) = generate_keypair("test");
-        let hex_str = hex::encode(sk.inner.to_bytes());
+        let hex_str = hex::encode(sk.to_bytes());
         let parsed = parse_signing_key(&hex_str, "test").expect("parse hex key");
         assert_eq!(parsed.signer_id(), "test");
 
@@ -501,7 +931,7 @@ mod tests {
     #[test]
     fn parse_signing_key_base64() {
         let (sk, _) = generate_keypair("b64-test");
-        let b64_str = B64.encode(sk.inner.to_bytes());
+        let b64_str = B64.encode(sk.to_bytes());
         let parsed = parse_signing_key(&b64_str, "b64-test").expect("parse b64 key");
         assert_eq!(parsed.signer_id(), "b64-test");
     }
@@ -509,7 +939,7 @@ mod tests {
     #[test]
     fn parse_verifying_key_hex() {
         let (sk, vk) = generate_keypair("pub-test");
-        let hex_str = hex::encode(vk.inner.to_bytes());
+        let hex_str = hex::encode(vk.public_key_bytes());
         let parsed = parse_verifying_key(&hex_str, "pub-test").expect("parse hex pubkey");
 
         let msg = b"verify me";
@@ -528,7 +958,7 @@ mod tests {
         let (sk, _) = generate_keypair("debug-test");
         let debug = format!("{sk:?}");
         assert!(debug.contains("[REDACTED]"));
-        assert!(!debug.contains(&hex::encode(sk.inner.to_bytes())));
+        assert!(!debug.contains(&hex::encode(sk.to_bytes())));
     }
 
     // =====================================================================
@@ -672,5 +1102,165 @@ mod tests {
             b"msg",
         );
         assert!(matches!(result, Err(CryptoError::SignatureInvalid)));
+    }
+
+    // -------------------------------------------------------------------------
+    // Post-quantum (FIPS 204 ML-DSA-65 & Hybrid Ed25519+ML-DSA-65) tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn signing_algorithm_parse_and_display() {
+        assert_eq!(
+            SigningAlgorithm::parse("Ed25519").unwrap(),
+            SigningAlgorithm::Ed25519
+        );
+        assert_eq!(
+            SigningAlgorithm::parse("ml-dsa-65").unwrap(),
+            SigningAlgorithm::MlDsa65
+        );
+        assert_eq!(
+            SigningAlgorithm::parse("mldsa65").unwrap(),
+            SigningAlgorithm::MlDsa65
+        );
+        assert_eq!(
+            SigningAlgorithm::parse("Ed25519+ML-DSA-65").unwrap(),
+            SigningAlgorithm::HybridEd25519MlDsa65
+        );
+        assert_eq!(
+            SigningAlgorithm::parse("hybrid-ed25519-mldsa65").unwrap(),
+            SigningAlgorithm::HybridEd25519MlDsa65
+        );
+        assert!(SigningAlgorithm::parse("rsa-2048").is_err());
+        assert!(!SigningAlgorithm::Ed25519.is_post_quantum());
+        assert!(SigningAlgorithm::MlDsa65.is_post_quantum());
+        assert!(SigningAlgorithm::HybridEd25519MlDsa65.is_post_quantum());
+    }
+
+    #[test]
+    fn mldsa65_sign_verify_roundtrip_and_tamper_rejection() {
+        let (sk, vk) = generate_keypair_for(SigningAlgorithm::MlDsa65, "pq-bot", "pq1").unwrap();
+        assert_eq!(sk.algorithm(), SigningAlgorithm::MlDsa65);
+        assert_eq!(vk.algorithm(), SigningAlgorithm::MlDsa65);
+        assert_eq!(vk.public_key_vec().len(), ML_DSA_65_PUBKEY_LEN);
+
+        let msg = b"canonical-action-bytes-for-ml-dsa-65";
+        let sig = sk.sign(msg);
+        assert_eq!(B64.decode(&sig).unwrap().len(), ML_DSA_65_SIG_LEN);
+
+        vk.verify(&sig, msg).expect("valid ML-DSA-65 signature");
+        assert!(vk.verify(&sig, b"tampered").is_err());
+
+        // Round-trip key serialization (seed & public key).
+        let seed_hex = hex::encode(sk.secret_bytes().as_slice());
+        let sk2 = parse_signing_key_with_algorithm(&seed_hex, SigningAlgorithm::MlDsa65, "pq-bot")
+            .unwrap();
+        let vk_b64 = B64.encode(vk.public_key_vec());
+        let vk2 = parse_verifying_key_with_kid(&vk_b64, "pq-bot", "pq1").unwrap();
+        assert_eq!(vk2.algorithm(), SigningAlgorithm::MlDsa65);
+        let sig2 = sk2.sign(msg);
+        vk2.verify(&sig2, msg)
+            .expect("deterministic seed roundtrip");
+
+        // Wrong key must reject.
+        let (_, other_vk) =
+            generate_keypair_for(SigningAlgorithm::MlDsa65, "pq-bot", "pq2").unwrap();
+        assert!(other_vk.verify(&sig, msg).is_err());
+    }
+
+    #[test]
+    fn hybrid_ed25519_mldsa65_requires_both_halves() {
+        let (sk, vk) =
+            generate_keypair_for(SigningAlgorithm::HybridEd25519MlDsa65, "hybrid-bot", "h1")
+                .unwrap();
+        assert_eq!(sk.algorithm(), SigningAlgorithm::HybridEd25519MlDsa65);
+        assert_eq!(vk.algorithm(), SigningAlgorithm::HybridEd25519MlDsa65);
+        assert_eq!(sk.secret_bytes().len(), HYBRID_SEED_LEN);
+        assert_eq!(vk.public_key_vec().len(), HYBRID_PUBKEY_LEN);
+
+        let msg = b"hybrid-action-payload";
+        let sig_b64 = sk.sign(msg);
+        let raw_sig = B64.decode(&sig_b64).unwrap();
+        assert_eq!(raw_sig.len(), HYBRID_SIG_LEN);
+
+        vk.verify(&sig_b64, msg).expect("valid hybrid signature");
+        assert!(vk.verify(&sig_b64, b"different").is_err());
+
+        // Corrupting the classical Ed25519 half MUST fail verification.
+        let mut bad_ed = raw_sig.clone();
+        bad_ed[0] ^= 0xff;
+        assert!(
+            vk.verify(&B64.encode(&bad_ed), msg).is_err(),
+            "corrupted Ed25519 half must be rejected"
+        );
+
+        // Corrupting the post-quantum ML-DSA-65 half MUST fail verification.
+        let mut bad_pq = raw_sig;
+        bad_pq[ED25519_SIG_LEN] ^= 0xff;
+        assert!(
+            vk.verify(&B64.encode(&bad_pq), msg).is_err(),
+            "corrupted ML-DSA-65 half must be rejected"
+        );
+
+        // Auto-detect parsing for 64-byte hybrid seed and 1984-byte hybrid public key.
+        let parsed_sk =
+            parse_signing_key(&B64.encode(sk.secret_bytes().as_slice()), "hybrid-bot").unwrap();
+        assert_eq!(
+            parsed_sk.algorithm(),
+            SigningAlgorithm::HybridEd25519MlDsa65
+        );
+        let parsed_vk =
+            parse_verifying_key_with_kid(&B64.encode(vk.public_key_vec()), "hybrid-bot", "h1")
+                .unwrap();
+        assert_eq!(
+            parsed_vk.algorithm(),
+            SigningAlgorithm::HybridEd25519MlDsa65
+        );
+        parsed_vk.verify(&parsed_sk.sign(msg), msg).unwrap();
+    }
+
+    #[test]
+    fn keyring_supports_mixed_classical_and_pqc_rotation() {
+        let (sk_ed, vk_ed) = generate_keypair_with_kid("ci-bot", "k1");
+        let (sk_hyb, vk_hyb) =
+            generate_keypair_for(SigningAlgorithm::HybridEd25519MlDsa65, "ci-bot", "k2").unwrap();
+        let (sk_pq, vk_pq) =
+            generate_keypair_for(SigningAlgorithm::MlDsa65, "ci-bot", "k3").unwrap();
+
+        let mut keyring = Keyring::new();
+        keyring.insert(vk_ed);
+        keyring.insert(vk_hyb);
+        keyring.insert(vk_pq);
+
+        let msg = b"zero-downtime-pqc-migration";
+        let sig_ed = sk_ed.sign(msg);
+        let sig_hyb = sk_hyb.sign(msg);
+        let sig_pq = sk_pq.sign(msg);
+
+        keyring
+            .verify_with_kid("ci-bot", "k1", &sig_ed, msg)
+            .unwrap();
+        keyring
+            .verify_with_kid("ci-bot", "k2", &sig_hyb, msg)
+            .unwrap();
+        keyring
+            .verify_with_kid("ci-bot", "k3", &sig_pq, msg)
+            .unwrap();
+
+        // Legacy kid-less verification also works across mixed algorithms.
+        keyring.verify("ci-bot", &sig_ed, msg).unwrap();
+        keyring.verify("ci-bot", &sig_hyb, msg).unwrap();
+        keyring.verify("ci-bot", &sig_pq, msg).unwrap();
+
+        // Cross-kid mismatch fails.
+        assert!(
+            keyring
+                .verify_with_kid("ci-bot", "k2", &sig_ed, msg)
+                .is_err()
+        );
+        assert!(
+            keyring
+                .verify_with_kid("ci-bot", "k1", &sig_pq, msg)
+                .is_err()
+        );
     }
 }

@@ -295,6 +295,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         exec_config.max_concurrent = concurrent;
     }
 
+    // Install aws-lc-rs (with X25519MLKEM768 post-quantum hybrid key exchange
+    // enabled first by default) as the process-wide rustls CryptoProvider before
+    // any TLS client, server, or backend connection is initialized.
+    acteon_crypto::tls::install_default_crypto_provider();
+
     // Build a shared HTTP client with TLS config for all outbound calls.
     let loaded_outbound_tls = if config.tls.enabled {
         if config.tls.client.danger_accept_invalid_certs {
@@ -304,12 +309,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                  This setting MUST NOT be used in production."
             );
         }
+        let client_min_version = acteon_crypto::tls::MinTlsVersion::parse(
+            &config.tls.client.min_version,
+        )
+        .ok_or_else(|| {
+            format!(
+                "invalid tls.client.min_version: {:?}",
+                config.tls.client.min_version
+            )
+        })?;
+        let client_pq_mode =
+            acteon_crypto::tls::PostQuantumTlsMode::parse(&config.tls.client.post_quantum)
+                .ok_or_else(|| {
+                    format!(
+                        "invalid tls.client.post_quantum: {:?}",
+                        config.tls.client.post_quantum
+                    )
+                })?;
         Some(std::sync::Arc::new(
-            acteon_crypto::tls::LoadedTlsClientConfig::load(
+            acteon_crypto::tls::LoadedTlsClientConfig::load_with_policy(
                 config.tls.client.cert_path.as_deref(),
                 config.tls.client.key_path.as_deref(),
                 config.tls.client.ca_bundle_path.as_deref(),
                 config.tls.client.danger_accept_invalid_certs,
+                client_min_version,
+                client_pq_mode,
             )?,
         ))
     } else {
@@ -318,7 +342,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_builder = || -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError> {
         match &loaded_outbound_tls {
             Some(loaded) => loaded.client_builder(),
-            None => Ok(reqwest::Client::builder()),
+            None => Ok(reqwest::Client::builder().use_rustls_tls()),
         }
     };
     let shared_http_client = http_builder()?.build()?;
@@ -2724,11 +2748,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut keyring = acteon_crypto::signing::Keyring::new();
         for entry in &config.signing.keyring {
             let raw_key = require_decrypt(&entry.public_key, master_key.as_ref())?;
-            let vk = acteon_crypto::signing::parse_verifying_key_with_kid(
-                &raw_key,
-                &entry.signer_id,
-                &entry.kid,
-            )?;
+            let vk = if let Some(ref alg_str) = entry.algorithm {
+                let alg = acteon_crypto::signing::SigningAlgorithm::parse(alg_str)?;
+                acteon_crypto::signing::parse_verifying_key_with_algorithm(
+                    &raw_key,
+                    alg,
+                    &entry.signer_id,
+                    &entry.kid,
+                )?
+            } else {
+                acteon_crypto::signing::parse_verifying_key_with_kid(
+                    &raw_key,
+                    &entry.signer_id,
+                    &entry.kid,
+                )?
+            };
             keyring.insert(vk);
         }
         // If a server signing key is configured, add its public key to the
@@ -2736,14 +2770,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // signatures.
         if let Some(ref server_key_raw) = config.signing.server_key {
             let decrypted = require_decrypt(server_key_raw, master_key.as_ref())?;
-            let sk = acteon_crypto::signing::parse_signing_key(
-                &decrypted,
-                config
-                    .signing
-                    .server_signer_id
-                    .as_deref()
-                    .unwrap_or("acteon-server"),
-            )?;
+            let server_signer_id = config
+                .signing
+                .server_signer_id
+                .as_deref()
+                .unwrap_or("acteon-server");
+            let sk = if let Some(ref alg_str) = config.signing.server_key_algorithm {
+                let alg = acteon_crypto::signing::SigningAlgorithm::parse(alg_str)?;
+                acteon_crypto::signing::parse_signing_key_with_algorithm(
+                    &decrypted,
+                    alg,
+                    server_signer_id,
+                )?
+            } else {
+                acteon_crypto::signing::parse_signing_key(&decrypted, server_signer_id)?
+            };
             keyring.insert(sk.verifying_key());
         }
         let mut verifier =
@@ -3056,15 +3097,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let key_path = config.tls.server.key_path.as_deref().unwrap();
         let min_version = acteon_crypto::tls::MinTlsVersion::parse(&config.tls.server.min_version)
             .unwrap_or_default();
-        let tls = acteon_crypto::tls::build_server_config(
+        let pq_mode =
+            acteon_crypto::tls::PostQuantumTlsMode::parse(&config.tls.server.post_quantum)
+                .ok_or_else(|| {
+                    format!(
+                        "invalid tls.server.post_quantum: {:?}",
+                        config.tls.server.post_quantum
+                    )
+                })?;
+        let tls = acteon_crypto::tls::build_server_config_with_pqc(
             cert_path,
             key_path,
             config.tls.server.client_ca_path.as_deref(),
             min_version,
+            pq_mode,
         )
         .map_err(|e| format!("TLS server config: {e}"))?;
-        info!(address = %addr, cert = cert_path,
-            mtls = config.tls.server.client_ca_path.is_some(), "acteon-server listening (HTTPS)");
+        info!(
+            address = %addr,
+            cert = cert_path,
+            mtls = config.tls.server.client_ca_path.is_some(),
+            post_quantum = pq_mode.as_str(),
+            "acteon-server listening (HTTPS)"
+        );
         Some(tls)
     } else {
         info!(address = %addr, "acteon-server listening");
