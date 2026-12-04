@@ -190,6 +190,25 @@ Propagation is eventual and can take multiple bounded scan turns. As with
 [silences](silences.md), periodic reconciliation
 recovers lost change notifications.
 
+Creation, updates and deletion atomically commit the record and its publication
+revision. Concurrent creates return 409 instead of overwriting the winning
+definition. Updates reload and reauthorize before reapplying changed fields;
+deletion cannot erase a newer record based on an obsolete read. Repeated
+contention returns 409. After committing, the writer refreshes its complete
+snapshot; failed refreshes are retried by the background task. All writers must
+be upgraded to enforce these publication and mutation guarantees.
+
+New interval identities reject colons and control characters in namespace,
+tenant and name, preventing ambiguity in the persisted composite key. Existing
+legacy identities remain accessible through their exact scope for updates and
+deletion; an aliased lookup for another scope is refused.
+
+For embedded Rust applications, builder intervals and
+`upsert_time_interval_cache` are authoritative local definitions that survive
+refreshes. They override durable intervals with the same scope and name.
+Removing a local definition reveals the durable definition again. Use
+`persist_time_interval` for shared configuration without a subsequent cache patch.
+
 ## Related features
 
 - [Silences](silences.md) — one-off, time-bounded label-pattern mutes.

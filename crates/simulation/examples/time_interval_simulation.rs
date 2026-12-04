@@ -77,7 +77,6 @@ rules:
     };
     let gw = harness.node(0).unwrap().gateway();
     gw.persist_time_interval(&always_on).await?;
-    gw.upsert_time_interval_cache(always_on.clone())?;
     info!("✓ Registered time interval 'always-on' (empty predicate = match always)\n");
 
     let action = Action::new(
@@ -140,7 +139,6 @@ rules:
     };
     let gw = harness.node(0).unwrap().gateway();
     gw.persist_time_interval(&never_match).await?;
-    gw.upsert_time_interval_cache(never_match)?;
     info!("✓ Registered 'always-on' interval scoped to year 1970\n");
 
     info!("→ Dispatching alert (rule matches, mute interval idle)...");
@@ -209,7 +207,6 @@ rules:
     };
     let gw = harness.node(0).unwrap().gateway();
     gw.persist_time_interval(&business_hours).await?;
-    gw.upsert_time_interval_cache(business_hours)?;
     info!("✓ Registered 'business-hours' interval scoped to 1970 (always inactive)\n");
 
     info!("→ Dispatching alert (active window not matched → muted)...");
@@ -252,7 +249,6 @@ rules:
     };
     let gw = harness.node(0).unwrap().gateway();
     gw.persist_time_interval(&always_active).await?;
-    gw.upsert_time_interval_cache(always_active)?;
     info!("✓ Registered 'business-hours' interval (always-active stub)\n");
 
     info!("→ Dispatching alert (active window matches → executes)...");

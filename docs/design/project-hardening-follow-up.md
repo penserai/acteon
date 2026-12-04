@@ -22,7 +22,7 @@ the integrated validation gates below are satisfied.
 | H10 | SSE connection limits are atomic | Complete | Concurrent admission never exceeds cap; release/cancellation restores capacity |
 | H11 | Foreground lists use scoped bounded queries | Pending | Inventory all production list scans; cursor/filter compatibility, examined-record budgets and multi-backend tests |
 | H12 | CI coverage and runner trust do not depend on a magic branch name | Complete | Remove consolidation exceptions; preserve integration/Kafka/all SDK gates and verify workflow structure |
-| S01 | Configuration service owns revisioned templates/profiles/silences/intervals/quotas | In progress | Narrow mutation/read/sync interfaces and coherent generation-fenced snapshots; no unrestricted parallel cache ownership |
+| S01 | Configuration service owns revisioned templates/profiles/silences/intervals/quotas | Complete | Narrow mutation/read/sync interfaces and coherent generation-fenced snapshots; no unrestricted parallel cache ownership |
 | S02 | Contract coverage ties API/schema inventory to executable consumers | Pending | Complete operation/DTO denominator, checked test identifiers and fixture consumption; negative drift checks |
 | S03 | Dependency incompatibilities are recorded and enforced | Complete | Explain tokio-util compatibility/removal criterion, constrained automation, supported Rust/Azure validation |
 
@@ -258,3 +258,47 @@ shared state conformance suite, then repair every backend's literal matching.
   mutation ownership and coherent post-commit refresh. Review source ownership
   for local template/profile/silence/interval definitions before closing S01.
   H07, H11 and S02 also remain; 11 of the 15 original requirements are complete.
+
+### Schedule publication and configuration source ownership
+
+- S01: silences and time intervals now use a durable service that atomically
+  publishes canonical records and revisions. Creation cannot overwrite a winner;
+  updates and deletion compare the observed value/version. HTTP retries reload,
+  reauthorize and reapply their patch. Delayed responses refresh a complete
+  fenced snapshot instead of replaying a per-record cache patch.
+- Future-start silence expiration preserves its start, identity and audit fields
+  while making its interval inactive. Interval reads reject legacy composite-key
+  aliases belonging to a different scope; new identities reject ambiguous
+  delimiters. Existing exact identities remain readable and removable.
+- All five configuration domains distinguish authoritative local definitions from
+  durable observations. Templates/profiles share one composed render snapshot;
+  silences and intervals use exact scoped identities. Local definitions survive
+  refresh, and removing one reveals the durable value. Mutable cache guards are
+  replaced by a narrow local-edit interface. Simulations use durable publication
+  directly and no longer create accidental local overrides after persistence.
+- Six state mutation tests, four HTTP race/expiration tests and three new source
+  ownership tests cover interrupted commits, competing edits, ID reuse, aliases,
+  late refreshes and local-definition lifetime. Shared conformance passes against
+  real Redis, PostgreSQL and DynamoDB. Exact-tenant local silence insertion and
+  removal are covered together, including identical IDs in different tenants.
+- Integrated validation passes formatting, workspace Clippy, 4,194 tests (54
+  environment-gated tests ignored), all-target compilation and frontend lint/build.
+  Both updated simulation examples pass their end-to-end assertions. Route,
+  permission and fixture inventories pass; those inventories do not close S02.
+- S01 is complete. Twelve of the fifteen original requirements are complete;
+  H07, H11 and S02 remain, and the overall implementation goal stays active.
+
+### Remaining foreground query inventory
+
+- H11 includes API lists for quotas, templates/profiles, retention, events,
+  recurring actions, bus topics/subscriptions/schemas/agents/conversations and
+  approvals, plus A2A push DLQ collection and discovery. Filtering a complete
+  scan or truncating its response does not bound the underlying work.
+- Include gateway entry points `list_chains`, `list_pending_approvals`,
+  `list_tasks`, `list_worker_tasks` and `poll_worker_tasks`, rather than checking
+  only server handlers. Review schema-version reads, recurring admission counts
+  and legacy migration reads reached from foreground requests as well.
+- Separate startup/recovery/maintenance scans from foreground query guarantees.
+  Administrative quota pagination must still expose oversized legacy scopes for
+  repair. Scope indexes and legacy records require a compatible discovery path;
+  do not silently hide canonical records when introducing bounded reads.

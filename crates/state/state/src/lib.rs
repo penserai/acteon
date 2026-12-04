@@ -7,6 +7,7 @@ pub mod quotas;
 pub mod recurring;
 pub mod repair;
 pub mod scan;
+pub mod schedules;
 pub mod store;
 pub mod sync_version;
 pub mod templates;

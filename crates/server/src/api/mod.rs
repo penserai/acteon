@@ -38,6 +38,7 @@ pub mod replay;
 pub mod retention;
 pub mod routes;
 pub mod rules;
+mod schedule_mutations;
 pub mod schemas;
 pub mod signing_keys;
 pub mod silences;
