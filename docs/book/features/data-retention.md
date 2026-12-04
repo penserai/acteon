@@ -54,6 +54,9 @@ let gateway = GatewayBuilder::new()
         audit_ttl_seconds: Some(2_592_000),  // 30 days
         state_ttl_seconds: Some(604_800),     // 7 days
         event_ttl_seconds: Some(259_200),     // 3 days
+        timeline_ttl_seconds: None,
+        cdc_ledger_ttl_seconds: None,
+        cdc_archive_ttl_seconds: None,
         compliance_hold: false,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -66,6 +69,24 @@ let gateway = GatewayBuilder::new()
 ### Via the REST API
 
 Create, read, update, and delete retention policies through the `/v1/retention` endpoints. See the [API Reference](#api-reference) below.
+
+Persisted policies, their namespace/tenant pointer, and scoped discovery entry
+commit atomically. Concurrent creates for the same scope return one success and
+one `409 Conflict`; a failed commit cannot leave an unindexed new policy. Updates
+and deletes check the exact record read during authorization. A conflicting
+mutation reloads and reauthorizes before retrying, up to eight attempts, then
+returns `409` if contention continues.
+
+Legacy records remain readable. Updating an orphan repairs a missing scope
+pointer. If the pointer belongs to another policy, the update returns `409` so
+operators can inspect and reconcile the duplicate. Deleting that orphan preserves
+the surviving policy's pointer and cached entry. New namespaces and tenants must
+be nonempty and cannot contain `:` or control characters; existing legacy scopes
+remain editable through their observed records. All replicas must use the atomic
+writers before relying on these guarantees.
+
+A storage error after commit can mean the response was lost even though the
+mutation succeeded. Read the policy or list the scope before retrying creation.
 
 ### Via TOML Configuration
 
@@ -216,13 +237,14 @@ Update an existing retention policy. Only provided fields are changed.
 }
 ```
 
-Updatable fields: `enabled`, `audit_ttl_seconds`, `state_ttl_seconds`, `event_ttl_seconds`, `compliance_hold`, `description`, `labels`.
+Updatable fields: `enabled`, `audit_ttl_seconds`, `state_ttl_seconds`, `event_ttl_seconds`, `timeline_ttl_seconds`, `cdc_ledger_ttl_seconds`, `cdc_archive_ttl_seconds`, `compliance_hold`, `description`, `labels`.
 
 **Response (200):** Updated `RetentionPolicy` object.
 
 ### `DELETE /v1/retention/{id}` -- Delete
 
-Permanently delete a retention policy. The tenant reverts to the gateway default TTL.
+Permanently delete a retention policy. Deleting the indexed policy removes its
+scope pointer; deleting a legacy duplicate preserves the surviving pointer.
 
 **Response (204):** No content.
 

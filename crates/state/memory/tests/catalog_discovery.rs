@@ -261,7 +261,7 @@ async fn cursor_is_bound_to_scope_and_kind_and_invalid_hints_fail_closed() {
         );
     }
     assert!(
-        catalog_index::page(&store, &scope(), KeyKind::Retention, None, 1)
+        catalog_index::page(&store, &scope(), KeyKind::State, None, 1)
             .await
             .is_err()
     );

@@ -7,6 +7,7 @@ pub mod publication;
 pub mod quotas;
 pub mod recurring;
 pub mod repair;
+pub mod retention;
 pub mod scan;
 pub mod schedules;
 pub mod store;

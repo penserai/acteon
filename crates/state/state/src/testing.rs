@@ -6,6 +6,7 @@ pub mod faults;
 mod literal_scan;
 mod quota_publication;
 mod repair_queue;
+mod retention;
 mod schedules;
 mod template_catalog;
 pub use bounded_scan::run_bounded_scan_conformance_tests;
@@ -39,6 +40,7 @@ pub async fn run_store_conformance_tests(store: &dyn StateStore) -> Result<(), S
     quota_publication::run(store).await?;
     template_catalog::run(store).await?;
     schedules::run(store).await?;
+    retention::run(store).await?;
     catalog_discovery::run(store).await?;
     literal_scan::run(store).await?;
     test_get_missing(store).await?;

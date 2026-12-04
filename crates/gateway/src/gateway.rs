@@ -1618,6 +1618,23 @@ impl Gateway {
         self.retention_policies.write().remove(&key)
     }
 
+    /// Remove a deleted policy without evicting another policy in the same scope.
+    /// Used when reconciling legacy duplicate canonical records.
+    pub fn remove_retention_policy_by_id(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        id: &str,
+    ) -> Option<acteon_core::RetentionPolicy> {
+        let key = format!("{namespace}:{tenant}");
+        let mut policies = self.retention_policies.write();
+        if policies.get(&key).is_some_and(|policy| policy.id == id) {
+            policies.remove(&key)
+        } else {
+            None
+        }
+    }
+
     // -- Template management methods moved to template_management.rs ----------
 
     /// Compute the effective audit TTL for a given namespace and tenant.
