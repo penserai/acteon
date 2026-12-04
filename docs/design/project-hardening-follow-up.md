@@ -409,7 +409,7 @@ shared state conformance suite, then repair every backend's literal matching.
 | Owner | Remaining query work |
 | --- | --- |
 | `server/api/quotas.rs` | Completed: scoped bounded HTTP paging, query/credential-bound continuation, oversized legacy bucket discovery and SDK/CLI/MCP/UI consumers. |
-| `server/api/templates.rs` | Switch template/profile lists from global scans to the scoped catalog and connect SDK/CLI/MCP/UI consumers, including playground profile discovery. |
+| `server/api/templates.rs` | Completed: scoped bounded template/profile pages and SDK/CLI/MCP/UI continuation, including paged playground suggestions with preserved selections. |
 | `server/api/retention.rs` | Completed: atomic observed-value mutations, authoritative audit reads and bounded credential/query-bound HTTP pages, with SDK/CLI/MCP/UI continuations. |
 | `server/api/events.rs`, `server/api/recurring.rs` | Replace scoped full scans with candidate pages; replace recurring admission's full count with a concurrency-safe bounded mechanism. |
 | `gateway/gateway.rs`, `gateway/group_manager.rs`, `gateway/task_engine.rs` | Bound chain, approval, group and task list candidates while preserving their filters and documented ordering. |
@@ -581,3 +581,38 @@ unfinished; the other twelve plan items retain their recorded evidence.
   suites pass (Python 301 tests plus 16 subtests, Node 242, full Go/Java suites),
   along with Python/Node lint/type checks, Python formatting and Node package
   smoke checks. All 16 desktop/mobile quota pagination and mutation cases pass.
+
+
+### Bounded template and profile discovery (H11 in progress)
+
+- Template and profile list endpoints now use the shared catalog HTTP pager:
+  one bounded storage page, current credential authorization, catalog/query-bound
+  continuation, offset carried across pages, and explicit discovery failures.
+  Both lists surface `next_cursor`, `examined` and `index_migration`; empty pages
+  and repeated migration cursors remain continuations.
+- Rust, Python (sync/async), Node, Go, Java, Ops, CLI and MCP expose the same
+  continuation. Existing SDK entry points retain first-page behavior. UI list
+  caches and details include identity; a credential change remounts the page.
+  Mutations reset navigation. The playground pages profile suggestions while
+  preserving the typed selection, so first-page discovery cannot hide profiles.
+- The shared fixture exercises actual HTTP responses and all five SDK transports,
+  including opaque Unicode cursor encoding. Server tests cover forty legacy
+  rows per kind, foreign-scope exclusion, bounded migration/offset work, query
+  and catalog cursor binding, and continuing after cursor-row deletion. Browser
+  tests exercise both viewport sizes, empty/repeated continuation, restart,
+  deletion, errors, credential changes and playground rendering.
+- The executable example `template_pagination` demonstrates continuation with
+  its own 100-request budget. Documentation states the changed bounded-list
+  behavior, offset compatibility and migration semantics explicitly.
+- H11 remains open for events/recurring, gateway/queue, bus/A2A and request-driven
+  refresh/recovery. S02 still requires a complete executable operation/DTO
+  denominator; 21 checked fixture families do not establish that denominator.
+  The goal remains active with 13/15 requirements complete.
+
+- Validation: formatting, workspace Clippy, all 4,256 Rust tests (56 ignored),
+  all-target compilation (including the example), UI lint/build and strict
+  documentation pass. Full SDK suites pass: Python 305 tests plus 16 subtests,
+  Node 244 tests, Go and Java. Python/Node lint and type checks, Python formatting
+  and the installed Node package smoke check pass. All 12 desktop/mobile
+  template/profile pagination cases pass. The existing shared storage pager
+  remains unchanged from its four-backend conformance validation in #526.

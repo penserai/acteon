@@ -14,6 +14,17 @@ public class ListProfilesResponse {
     @JsonProperty("count")
     private int count;
 
+    @JsonProperty("next_cursor")
+    private String nextCursor;
+    @JsonProperty("examined")
+    private int examined;
+    @JsonProperty("index_migration")
+    private boolean indexMigration;
+
+    public String getNextCursor() { return nextCursor; }
+    public int getExamined() { return examined; }
+    public boolean isIndexMigration() { return indexMigration; }
+
     public List<TemplateProfileInfo> getProfiles() { return profiles; }
     public int getCount() { return count; }
 }

@@ -1593,19 +1593,17 @@ class ActeonClient(
                 retryable=data.get("retryable", False),
             )
 
-    def list_templates(self) -> "ListTemplatesResponse":
-        """List payload templates.
-
-        Args:
-
-        Returns:
-            List of templates.
-
-        Raises:
-            ConnectionError: If unable to connect to the server.
-            HttpError: If the server returns an error.
+    def list_templates(
+        self, *, limit: int | None = None, offset: int | None = None, cursor: str | None = None
+    ) -> "ListTemplatesResponse":
+        """Fetch one bounded page. Follow next_cursor even when empty,
+        preserving limit and offset throughout discovery.
         """
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = {
+            k: v
+            for k, v in {"limit": limit, "offset": offset, "cursor": cursor}.items()
+            if v is not None
+        }
 
         response = self._request("GET", "/v1/templates", params=params)
 
@@ -1709,19 +1707,17 @@ class ActeonClient(
                 retryable=data.get("retryable", False),
             )
 
-    def list_profiles(self) -> "ListProfilesResponse":
-        """List template profiles.
-
-        Args:
-
-        Returns:
-            List of profiles.
-
-        Raises:
-            ConnectionError: If unable to connect to the server.
-            HttpError: If the server returns an error.
+    def list_profiles(
+        self, *, limit: int | None = None, offset: int | None = None, cursor: str | None = None
+    ) -> "ListProfilesResponse":
+        """Fetch one bounded page. Follow next_cursor even when empty,
+        preserving limit and offset throughout discovery.
         """
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = {
+            k: v
+            for k, v in {"limit": limit, "offset": offset, "cursor": cursor}.items()
+            if v is not None
+        }
 
         response = self._request("GET", "/v1/templates/profiles", params=params)
 
@@ -3304,9 +3300,17 @@ class AsyncActeonClient(
                 retryable=data.get("retryable", False),
             )
 
-    async def list_templates(self) -> "ListTemplatesResponse":
-        """List payload templates."""
-        params: dict[str, Any] = {}
+    async def list_templates(
+        self, *, limit: int | None = None, offset: int | None = None, cursor: str | None = None
+    ) -> "ListTemplatesResponse":
+        """Fetch one bounded page. Follow next_cursor even when empty,
+        preserving limit and offset throughout discovery.
+        """
+        params: dict[str, Any] = {
+            k: v
+            for k, v in {"limit": limit, "offset": offset, "cursor": cursor}.items()
+            if v is not None
+        }
 
         response = await self._request("GET", "/v1/templates", params=params)
         if response.status_code == 200:
@@ -3364,9 +3368,17 @@ class AsyncActeonClient(
                 retryable=data.get("retryable", False),
             )
 
-    async def list_profiles(self) -> "ListProfilesResponse":
-        """List template profiles."""
-        params: dict[str, Any] = {}
+    async def list_profiles(
+        self, *, limit: int | None = None, offset: int | None = None, cursor: str | None = None
+    ) -> "ListProfilesResponse":
+        """Fetch one bounded page. Follow next_cursor even when empty,
+        preserving limit and offset throughout discovery.
+        """
+        params: dict[str, Any] = {
+            k: v
+            for k, v in {"limit": limit, "offset": offset, "cursor": cursor}.items()
+            if v is not None
+        }
 
         response = await self._request("GET", "/v1/templates/profiles", params=params)
         if response.status_code == 200:

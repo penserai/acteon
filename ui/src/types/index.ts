@@ -1024,11 +1024,17 @@ export interface TemplateProfile {
 export interface TemplateListResponse {
   templates: Template[]
   count: number
+  next_cursor?: string | null
+  examined?: number
+  index_migration?: boolean
 }
 
 export interface TemplateProfileListResponse {
   profiles: TemplateProfile[]
   count: number
+  next_cursor?: string | null
+  examined?: number
+  index_migration?: boolean
 }
 
 export interface CreateTemplateRequest {

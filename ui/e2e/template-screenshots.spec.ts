@@ -551,8 +551,8 @@ test.describe('Template Screenshots', () => {
     await page.getByRole('tab', { name: 'Playground' }).click()
     await page.waitForTimeout(500)
 
-    // Select the email-alert profile from the dropdown
-    await page.locator('#playground-profile').selectOption('email-alert')
+    // Choose the email-alert profile by name
+    await page.locator('#playground-profile').fill('email-alert')
     await page.waitForTimeout(200)
 
     // Fill in realistic test payload

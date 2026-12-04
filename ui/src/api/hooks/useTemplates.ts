@@ -1,3 +1,4 @@
+import { useIdentity } from './useIdentity'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPost, apiPut, apiDelete } from '../client'
 import type {
@@ -17,19 +18,23 @@ import type {
 
 // ---- Templates ----
 
-export function useTemplates() {
+export function useTemplates(cursor?: string, pageIndex = 0) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['templates'],
-    queryFn: () => apiGet<TemplateListResponse>('/v1/templates'),
+    queryKey: ['templates', identity, 'list', cursor, pageIndex],
+    queryFn: () => apiGet<TemplateListResponse>('/v1/templates', { limit: 100, cursor }),
+    enabled: !!identity,
+    staleTime: 0,
     refetchInterval: 30000,
   })
 }
 
 export function useTemplate(id: string | undefined) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['templates', id],
+    queryKey: ['templates', identity, 'detail', id],
     queryFn: () => apiGet<Template>(`/v1/templates/${id}`),
-    enabled: !!id,
+    enabled: !!id && !!identity,
   })
 }
 
@@ -61,19 +66,23 @@ export function useDeleteTemplate() {
 
 // ---- Profiles ----
 
-export function useTemplateProfiles() {
+export function useTemplateProfiles(cursor?: string, pageIndex = 0) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['template-profiles'],
-    queryFn: () => apiGet<TemplateProfileListResponse>('/v1/templates/profiles'),
+    queryKey: ['template-profiles', identity, 'list', cursor, pageIndex],
+    queryFn: () => apiGet<TemplateProfileListResponse>('/v1/templates/profiles', { limit: 100, cursor }),
+    enabled: !!identity,
+    staleTime: 0,
     refetchInterval: 30000,
   })
 }
 
 export function useTemplateProfile(id: string | undefined) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['template-profiles', id],
+    queryKey: ['template-profiles', identity, 'detail', id],
     queryFn: () => apiGet<TemplateProfile>(`/v1/templates/profiles/${id}`),
-    enabled: !!id,
+    enabled: !!id && !!identity,
   })
 }
 

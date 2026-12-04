@@ -3136,12 +3136,18 @@ class ListTemplatesResponse:
 
     templates: list[TemplateInfo]
     count: int
+    next_cursor: str | None = None
+    examined: int = 0
+    index_migration: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ListTemplatesResponse":
         return cls(
             templates=[TemplateInfo.from_dict(t) for t in data["templates"]],
             count=data["count"],
+            next_cursor=data.get("next_cursor"),
+            examined=data.get("examined", 0),
+            index_migration=data.get("index_migration", False),
         )
 
 
@@ -3247,12 +3253,18 @@ class ListProfilesResponse:
 
     profiles: list[TemplateProfileInfo]
     count: int
+    next_cursor: str | None = None
+    examined: int = 0
+    index_migration: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ListProfilesResponse":
         return cls(
             profiles=[TemplateProfileInfo.from_dict(p) for p in data["profiles"]],
             count=data["count"],
+            next_cursor=data.get("next_cursor"),
+            examined=data.get("examined", 0),
+            index_migration=data.get("index_migration", False),
         )
 
 

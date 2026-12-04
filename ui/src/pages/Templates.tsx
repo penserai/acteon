@@ -1,3 +1,4 @@
+import { useIdentity } from '../api/hooks/useIdentity'
 import { useState } from 'react'
 import { PageHeader } from '../components/layout/PageHeader'
 import { Tabs } from '../components/ui/Tabs'
@@ -7,6 +8,11 @@ import { PlaygroundTab } from './templates/PlaygroundTab'
 import styles from './Templates.module.css'
 
 export function Templates() {
+  const { data: identity } = useIdentity()
+  return <TemplatesContent key={JSON.stringify(identity)} />
+}
+
+function TemplatesContent() {
   const [activeTab, setActiveTab] = useState('templates')
 
   return (

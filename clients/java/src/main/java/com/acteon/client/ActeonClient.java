@@ -2645,11 +2645,19 @@ public class ActeonClient implements AutoCloseable {
     }
 
     /**
-     * Lists payload templates with optional namespace and tenant filters.
+     * Lists the first template page in the authenticated scope.
      */
     public ListTemplatesResponse listTemplates() throws ActeonException {
+        return listTemplates(null, null, null);
+    }
+
+    /** Fetch one bounded page. Follow nextCursor even when empty, preserving limit and offset. */
+    public ListTemplatesResponse listTemplates(Integer limit, Integer offset, String cursor) throws ActeonException {
         try {
             List<String> params = new ArrayList<>();
+            if (limit != null) params.add("limit=" + limit);
+            if (offset != null) params.add("offset=" + offset);
+            if (cursor != null) params.add("cursor=" + URLEncoder.encode(cursor, StandardCharsets.UTF_8));
 
             String path = "/v1/templates";
             if (!params.isEmpty()) {
@@ -2786,11 +2794,19 @@ public class ActeonClient implements AutoCloseable {
     }
 
     /**
-     * Lists template profiles with optional namespace and tenant filters.
+     * Lists the first profile page in the authenticated scope.
      */
     public ListProfilesResponse listProfiles() throws ActeonException {
+        return listProfiles(null, null, null);
+    }
+
+    /** Fetch one bounded page. Follow nextCursor even when empty, preserving limit and offset. */
+    public ListProfilesResponse listProfiles(Integer limit, Integer offset, String cursor) throws ActeonException {
         try {
             List<String> params = new ArrayList<>();
+            if (limit != null) params.add("limit=" + limit);
+            if (offset != null) params.add("offset=" + offset);
+            if (cursor != null) params.add("cursor=" + URLEncoder.encode(cursor, StandardCharsets.UTF_8));
 
             String path = "/v1/templates/profiles";
             if (!params.isEmpty()) {
