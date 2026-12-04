@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useIdentity } from '../api/hooks/useIdentity'
 import { createDataTableColumnHelper } from '../components/ui/tableFeatures'
 import {
   Plus, Pencil, Trash2, Clock,
@@ -39,7 +40,17 @@ const col = createDataTableColumnHelper<RetentionPolicy>()
 // ---- Component ----
 
 export function RetentionPolicies() {
+  const identity = useIdentity()
+  if (identity.error) return <p role="alert">{identity.error.message}</p>
+  if (!identity.data) return <p>Loading retention policies…</p>
+  return <RetentionPoliciesContent key={JSON.stringify(identity.data)} />
+}
+
+function RetentionPoliciesContent() {
   const { toast } = useToast()
+
+  const [history, setHistory] = useState<(string | undefined)[]>([])
+  const cursor = history.at(-1)
 
   // Filter state
 
@@ -57,7 +68,7 @@ export function RetentionPolicies() {
   const [deleteTarget, setDeleteTarget] = useState<RetentionPolicy | null>(null)
 
   // Data
-  const { data, isLoading } = useRetentionPolicies()
+  const { data, isPending: isLoading, isFetching, error, refetch } = useRetentionPolicies(cursor, history.length)
 
   const { data: selectedPolicy } = useRetentionPolicy(selectedId ?? undefined)
 
@@ -72,6 +83,7 @@ export function RetentionPolicies() {
       onSuccess: () => {
         toast('success', 'Retention policy deleted')
         setDeleteTarget(null)
+        setHistory([])
         if (selectedId === deleteTarget.id) setSelectedId(null)
       },
       onError: (e) => toast('error', 'Delete failed', (e as Error).message),
@@ -167,9 +179,15 @@ export function RetentionPolicies() {
       />
 
       <div className={shared.filterBar}>
+        <Button variant="secondary" disabled={isFetching} onClick={() => { setHistory([]); if (!cursor) void refetch() }}>Restart list</Button>
+        <Button variant="secondary" disabled={!history.length || isFetching} onClick={() => setHistory(pages => pages.slice(0, -1))}>Previous page</Button>
+        <Button variant="secondary" disabled={!data?.next_cursor || isFetching || !!error} onClick={() => setHistory(pages => [...pages, data?.next_cursor ?? undefined])}>Next page</Button>
+        <span>{data?.count ?? 0} policies on this page</span>
       </div>
+      {error && <p role="alert">Unable to load retention policies: {error.message}</p>}
+      {data?.next_cursor && !data.policies.length && <p role="status">No policies on this page. Continue to the next page.</p>}
 
-      <DataTable
+      {!error && <DataTable
         data={data?.policies ?? []}
         columns={columns}
         loading={isLoading}
@@ -177,9 +195,9 @@ export function RetentionPolicies() {
           setSelectedId(row.id)
           setDetailTab('overview')
         }}
-        emptyTitle="No retention policies"
-        emptyDescription="Create a retention policy to configure TTL for audit logs, state, and events."
-      />
+        emptyTitle={data?.next_cursor ? 'More pages available' : 'No retention policies on this page'}
+        emptyDescription={data?.next_cursor ? 'Continue to the next page to finish discovery.' : 'Restart the list to include recently added policies.'}
+      />}
 
       {/* Create modal */}
       <RetentionFormModal
@@ -190,6 +208,7 @@ export function RetentionPolicies() {
             onSuccess: (res) => {
               toast('success', 'Retention policy created', `ID: ${res.id}`)
               setShowCreate(false)
+              setHistory([])
             },
             onError: (e) => toast('error', 'Create failed', (e as Error).message),
           })
@@ -220,6 +239,7 @@ export function RetentionPolicies() {
             onSuccess: () => {
               toast('success', 'Retention policy updated')
               setEditTarget(null)
+              setHistory([])
             },
             onError: (e) => toast('error', 'Update failed', (e as Error).message),
           })

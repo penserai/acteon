@@ -14,7 +14,11 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use acteon_core::RetentionPolicy;
-use acteon_state::{KeyKind, retention};
+use acteon_state::retention;
+
+mod list;
+#[cfg(test)]
+mod list_tests;
 
 use super::AppState;
 use super::schemas::ErrorResponse;
@@ -149,25 +153,34 @@ pub struct ListRetentionResponse {
     pub policies: Vec<RetentionResponse>,
     /// Total count of results returned.
     pub count: usize,
+    /// Continue even if policies is empty. Null means traversal is complete.
+    pub next_cursor: Option<String>,
+    /// Candidates examined in this request (not the global result count).
+    pub examined: usize,
+    /// Discovery is rebuilding; empty pages may still have a continuation.
+    pub index_migration: bool,
 }
 
 /// Query parameters for listing retention policies.
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ListRetentionParams {
-    /// Filter by namespace (optional).
+    /// Namespace supplied by authenticated context.
     #[serde(default)]
     #[param(ignore)]
     pub namespace: Option<String>,
-    /// Filter by tenant (optional).
+    /// Tenant supplied by authenticated context.
     #[serde(default)]
     #[param(ignore)]
     pub tenant: Option<String>,
-    /// Maximum number of results (default: 100).
+    /// Maximum candidates per page, 1..=100 (default: 100).
     #[serde(default = "default_limit")]
     pub limit: usize,
-    /// Number of results to skip (default: 0).
+    /// Results to skip across bounded pages. Keep unchanged with a cursor.
     #[serde(default)]
     pub offset: usize,
+    /// Opaque continuation. Keep limit and offset unchanged between pages.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 fn default_limit() -> usize {
@@ -302,11 +315,13 @@ pub async fn create_retention(
     path = "/v1/retention",
     tag = "Retention",
     summary = "List retention policies",
-    description = "Returns retention policies, optionally filtered by namespace and tenant.",
+    description = "Returns one bounded page within the credential scope. Follow next_cursor even when policies is empty. count is this page only; migration may examine legacy global candidates. Keep limit and offset unchanged across pages.",
     params(ListRetentionParams),
     responses(
         (status = 200, description = "Retention policy list", body = ListRetentionResponse),
-        (status = 500, description = "Internal server error", body = ErrorResponse),
+        (status = 400, description = "Invalid or mismatched cursor or limit", body = ErrorResponse),
+        (status = 403, description = "Scope not authorized", body = ErrorResponse),
+        (status = 503, description = "Bounded discovery unavailable", body = ErrorResponse),
     )
 )]
 pub async fn list_retention(
@@ -314,63 +329,10 @@ pub async fn list_retention(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     ScopedQuery(params): ScopedQuery<ListRetentionParams>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.as_ref();
-    let state_store = gw.state_store();
-
-    let results = match state_store.scan_keys_by_kind(KeyKind::Retention).await {
-        Ok(r) => r,
-        Err(e) => {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
-    };
-
-    let mut policies: Vec<RetentionResponse> = Vec::new();
-    let mut skipped = 0usize;
-
-    for (_key, value) in results {
-        let Ok(policy) = serde_json::from_str::<RetentionPolicy>(&value) else {
-            continue;
-        };
-
-        // Tenant authorization: only surface policies the caller's grants
-        // cover (hierarchical). Prevents cross-tenant enumeration.
-        if !identity.can_manage_scope(&policy.tenant, &policy.namespace) {
-            continue;
-        }
-
-        // Apply namespace filter.
-        if let Some(ref ns) = params.namespace
-            && policy.namespace != *ns
-        {
-            continue;
-        }
-
-        // Apply tenant filter.
-        if let Some(ref t) = params.tenant
-            && policy.tenant != *t
-        {
-            continue;
-        }
-
-        // Offset-based pagination.
-        if skipped < params.offset {
-            skipped += 1;
-            continue;
-        }
-
-        if policies.len() >= params.limit {
-            break;
-        }
-
-        policies.push(policy_to_response(&policy));
+    match list::page(state.gateway.state_store().as_ref(), &identity, &params).await {
+        Ok(page) => (StatusCode::OK, Json(page)).into_response(),
+        Err(response) => response,
     }
-
-    let count = policies.len();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!(ListRetentionResponse { policies, count })),
-    )
-        .into_response()
 }
 
 /// `GET /v1/retention/{id}` -- get a single retention policy.
@@ -516,7 +478,7 @@ impl UpdateRetentionRequest {
     path = "/v1/retention/{id}",
     tag = "Retention",
     summary = "Delete a retention policy",
-    description = "Removes a retention policy from both the state store and the gateway.",
+    description = "Removes the durable policy; subsequent audit decisions observe current scope authority.",
     params(("id" = String, Path, description = "Retention policy ID")),
     responses(
         (status = 204, description = "Retention policy deleted"),

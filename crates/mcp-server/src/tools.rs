@@ -434,7 +434,14 @@ pub struct ListQuotasParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ListRetentionParams {}
+pub struct ListRetentionParams {
+    /// Maximum candidates per page (1..=100). Keep unchanged with cursor.
+    pub limit: Option<usize>,
+    /// Results to skip across pages. Keep unchanged with cursor.
+    pub offset: Option<usize>,
+    /// Follow `next_cursor` even when the prior page has no policies.
+    pub cursor: Option<String>,
+}
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListCircuitBreakersParams {
@@ -606,6 +613,12 @@ pub struct ManageRetentionParams {
     /// JSON data for create or update operations.
     #[serde(default)]
     pub data: Option<serde_json::Value>,
+    /// List page size (1..=100); keep unchanged with cursor.
+    pub limit: Option<usize>,
+    /// List offset; keep unchanged with cursor.
+    pub offset: Option<usize>,
+    /// List continuation; follow even when policies is empty.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1351,12 +1364,22 @@ impl ActeonMcpServer {
     }
 
     /// List data retention policies.
-    #[tool(description = "List data retention policies for tenants.")]
+    #[tool(
+        description = "List one bounded page of retention policies in the credential scope. Follow next_cursor even if policies is empty, preserving limit and offset."
+    )]
     async fn list_retention(
         &self,
-        Parameters(_p): Parameters<ListRetentionParams>,
+        Parameters(p): Parameters<ListRetentionParams>,
     ) -> Result<CallToolResult, McpError> {
-        match self.ops.list_retention().await {
+        match self
+            .ops
+            .list_retention_page(&acteon_ops::acteon_client::RetentionQuery {
+                limit: p.limit,
+                offset: p.offset,
+                cursor: p.cursor,
+            })
+            .await
+        {
             Ok(resp) => {
                 let json = serde_json::to_string_pretty(&resp).map_err(mcp_err)?;
                 Ok(CallToolResult::success(vec![Content::text(json)]))
@@ -1686,14 +1709,22 @@ impl ActeonMcpServer {
 
     /// Manage data retention policies (CRUD).
     #[tool(
-        description = "Manage data retention policies. Actions: list, get, create, update, delete. id for get/update/delete; data JSON for create/update."
+        description = "Manage data retention policies. Actions: list, get, create, update, delete. id for get/update/delete; data JSON for create/update. For list, follow next_cursor even on empty pages, keeping limit and offset unchanged."
     )]
     async fn manage_retention(
         &self,
         Parameters(p): Parameters<ManageRetentionParams>,
     ) -> Result<CallToolResult, McpError> {
         match p.action.as_str() {
-            "list" => match self.ops.list_retention().await {
+            "list" => match self
+                .ops
+                .list_retention_page(&acteon_ops::acteon_client::RetentionQuery {
+                    limit: p.limit,
+                    offset: p.offset,
+                    cursor: p.cursor,
+                })
+                .await
+            {
                 Ok(resp) => {
                     let json = serde_json::to_string_pretty(&resp).map_err(mcp_err)?;
                     Ok(CallToolResult::success(vec![Content::text(json)]))

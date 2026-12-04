@@ -7,7 +7,8 @@ use crate::{StateError, StateStore, retention};
 pub(super) async fn run(store: &dyn StateStore) -> Result<(), StateError> {
     verify(store)
         .await
-        .map_err(|error| StateError::Backend(error.to_string()))
+        .map_err(|error| StateError::Backend(error.to_string()))?;
+    verify_pages(store).await
 }
 
 async fn verify(store: &dyn StateStore) -> Result<(), retention::RetentionError> {
@@ -124,4 +125,90 @@ async fn assert_cold_scope(store: &dyn StateStore, policy: &RetentionPolicy) {
     })
     .await
     .expect("internal retention migration makes durable progress");
+}
+
+/// Discovery remains bounded and continues after the row named by a cursor is
+/// deleted. Duplicate legacy scopes must remain administratively discoverable.
+async fn verify_pages(store: &dyn StateStore) -> Result<(), StateError> {
+    use crate::{BatchChange, BatchCondition, ConditionalMutation, KeyKind, catalog_index};
+    let scope = acteon_core::TenantContext::new("retention-page", "duplicates");
+    let mut keys = Vec::new();
+    for n in 0..7 {
+        let key = retention::policy_key(&format!("retention-page-{n}"));
+        let value = serde_json::json!({"id":key.id, "namespace":scope.namespace,
+            "tenant":if n == 6 { "foreign" } else { &scope.tenant }})
+        .to_string();
+        assert!(
+            catalog_index::commit(
+                store,
+                &[ConditionalMutation {
+                    key: &key,
+                    condition: BatchCondition::Absent,
+                    change: BatchChange::Put(&value),
+                }]
+            )
+            .await?
+        );
+        keys.push(key);
+    }
+    let mut cursor = None;
+    let mut found = std::collections::BTreeSet::new();
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let page = catalog_index::page(store, &scope, KeyKind::Retention, cursor.as_deref(), 2)
+                .await?;
+            assert!(page.entries.len() <= 2);
+            if !page.index_migration {
+                assert!(page.examined <= 3);
+            }
+            for (canonical, _) in page.entries {
+                assert!(found.insert(canonical.clone()), "no duplicate rows");
+                let key = keys
+                    .iter()
+                    .find(|key| key.canonical() == canonical)
+                    .unwrap();
+                assert_ne!(key, keys.last().unwrap(), "foreign scope never returned");
+                let (raw, version) = store.get_versioned(key).await?.unwrap();
+                assert!(
+                    catalog_index::commit(
+                        store,
+                        &[ConditionalMutation {
+                            key,
+                            condition: BatchCondition::Matches {
+                                value: &raw,
+                                version
+                            },
+                            change: BatchChange::Delete,
+                        }]
+                    )
+                    .await?
+                );
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok::<_, StateError>(())
+    })
+    .await
+    .expect("retention paging eventually completes")?;
+    assert_eq!(found.len(), 6);
+    let foreign = keys.last().unwrap();
+    let (raw, version) = store.get_versioned(foreign).await?.unwrap();
+    assert!(
+        catalog_index::commit(
+            store,
+            &[ConditionalMutation {
+                key: foreign,
+                condition: BatchCondition::Matches {
+                    value: &raw,
+                    version
+                },
+                change: BatchChange::Delete,
+            }]
+        )
+        .await?
+    );
+    Ok(())
 }

@@ -1938,10 +1938,11 @@ export class ActeonClient {
   }
 
   /**
-   * List retention policies.
+   * Fetch one bounded page. Follow nextCursor even when policies is empty; keep limit and offset unchanged.
    */
-  async listRetention(limit?: number, offset?: number): Promise<ListRetentionResponse> {
+  async listRetention(limit?: number, offset?: number, cursor?: string): Promise<ListRetentionResponse> {
     const params = new URLSearchParams();
+    if (cursor !== undefined) params.set("cursor", cursor);
 
     if (limit !== undefined) params.set("limit", limit.toString());
     if (offset !== undefined) params.set("offset", offset.toString());

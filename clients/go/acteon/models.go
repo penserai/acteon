@@ -1141,9 +1141,9 @@ type RetentionPolicy struct {
 	Namespace            string            `json:"namespace"`
 	Tenant               string            `json:"tenant"`
 	Enabled              bool              `json:"enabled"`
-	AuditTTLSeconds      int64             `json:"audit_ttl_seconds"`
-	StateTTLSeconds      int64             `json:"state_ttl_seconds"`
-	EventTTLSeconds      int64             `json:"event_ttl_seconds"`
+	AuditTTLSeconds      *int64            `json:"audit_ttl_seconds"`
+	StateTTLSeconds      *int64            `json:"state_ttl_seconds"`
+	EventTTLSeconds      *int64            `json:"event_ttl_seconds"`
 	TimelineTTLSeconds   *int64            `json:"timeline_ttl_seconds,omitempty"`
 	CdcLedgerTTLSeconds  *int64            `json:"cdc_ledger_ttl_seconds,omitempty"`
 	CdcArchiveTTLSeconds *int64            `json:"cdc_archive_ttl_seconds,omitempty"`
@@ -1156,8 +1156,11 @@ type RetentionPolicy struct {
 
 // ListRetentionResponse is the response from listing retention policies.
 type ListRetentionResponse struct {
-	Policies []RetentionPolicy `json:"policies"`
-	Count    int               `json:"count"`
+	NextCursor     *string           `json:"next_cursor,omitempty"`
+	Examined       int               `json:"examined"`
+	IndexMigration bool              `json:"index_migration"`
+	Policies       []RetentionPolicy `json:"policies"`
+	Count          int               `json:"count"`
 }
 
 // =============================================================================

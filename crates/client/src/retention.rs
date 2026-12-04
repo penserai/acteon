@@ -118,8 +118,28 @@ pub struct RetentionPolicy {
 pub struct ListRetentionResponse {
     /// List of retention policies.
     pub policies: Vec<RetentionPolicy>,
-    /// Total count of results.
+    /// Count on this page, not a global total.
     pub count: usize,
+    /// Follow even on an empty page; absent/null ends traversal.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// Candidate work performed by this request.
+    #[serde(default)]
+    pub examined: usize,
+    /// Discovery is rebuilding its index.
+    #[serde(default)]
+    pub index_migration: bool,
+}
+
+/// Bounded retention discovery. Keep limit and offset unchanged with a cursor.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct RetentionQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 impl ActeonClient {
@@ -151,12 +171,21 @@ impl ActeonClient {
         }
     }
 
-    /// List retention policies, within the authenticated credential context.
+    /// First bounded page in the credential context. Follow `next_cursor` with `list_retention_page`.
     pub async fn list_retention(&self) -> Result<ListRetentionResponse, Error> {
+        self.list_retention_page(&RetentionQuery::default()).await
+    }
+
+    /// Fetch one bounded page; empty migration/offset pages can continue.
+    pub async fn list_retention_page(
+        &self,
+        query: &RetentionQuery,
+    ) -> Result<ListRetentionResponse, Error> {
         let url = format!("{}/v1/retention", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
+            .query(query)
             .send()
             .await
             .map_err(|e| Error::Connection(e.to_string()))?;

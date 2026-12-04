@@ -1919,9 +1919,9 @@ class RetentionPolicy:
     namespace: str
     tenant: str
     enabled: bool
-    audit_ttl_seconds: int
-    state_ttl_seconds: int
-    event_ttl_seconds: int
+    audit_ttl_seconds: int | None
+    state_ttl_seconds: int | None
+    event_ttl_seconds: int | None
     compliance_hold: bool
     created_at: str
     updated_at: str
@@ -1938,9 +1938,9 @@ class RetentionPolicy:
             namespace=data["namespace"],
             tenant=data["tenant"],
             enabled=data["enabled"],
-            audit_ttl_seconds=data["audit_ttl_seconds"],
-            state_ttl_seconds=data["state_ttl_seconds"],
-            event_ttl_seconds=data["event_ttl_seconds"],
+            audit_ttl_seconds=data.get("audit_ttl_seconds"),
+            state_ttl_seconds=data.get("state_ttl_seconds"),
+            event_ttl_seconds=data.get("event_ttl_seconds"),
             timeline_ttl_seconds=data.get("timeline_ttl_seconds"),
             cdc_ledger_ttl_seconds=data.get("cdc_ledger_ttl_seconds"),
             cdc_archive_ttl_seconds=data.get("cdc_archive_ttl_seconds"),
@@ -1958,12 +1958,18 @@ class ListRetentionResponse:
 
     policies: list[RetentionPolicy]
     count: int
+    next_cursor: str | None = None
+    examined: int = 0
+    index_migration: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ListRetentionResponse":
         return cls(
             policies=[RetentionPolicy.from_dict(p) for p in data["policies"]],
             count=data["count"],
+            next_cursor=data.get("next_cursor"),
+            examined=data.get("examined", 0),
+            index_migration=data.get("index_migration", False),
         )
 
 

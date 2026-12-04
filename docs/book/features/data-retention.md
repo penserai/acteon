@@ -211,14 +211,16 @@ Create a new retention policy. Only one policy per namespace:tenant pair is allo
 
 ### `GET /v1/retention` -- List
 
-List all retention policies, optionally filtered by namespace and tenant.
+Read one bounded page of policies in the authenticated credential context.
+Follow `next_cursor` even when the page is empty.
 
 **Query parameters:**
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `limit` | integer | No | Maximum number of results (default: 100) |
-| `offset` | integer | No | Number of results to skip (default: 0) |
+| `limit` | integer | No | Maximum candidates per page, 1..=100 (default: 100) |
+| `offset` | integer | No | Results to skip across pages (default: 0); keep unchanged with cursor |
+| `cursor` | string | No | Opaque continuation; keep limit and offset unchanged |
 
 **Response (200):**
 
@@ -236,9 +238,75 @@ List all retention policies, optionally filtered by namespace and tenant.
       "updated_at": "2026-02-14T12:00:00Z"
     }
   ],
-  "count": 1
+  "count": 1,
+  "next_cursor": null,
+  "examined": 1,
+  "index_migration": false
 }
 ```
+
+#### Pagination and consumers
+
+`GET /v1/retention` returns one candidate page within the authenticated
+credential's exact namespace and tenant. `limit` must be between 1 and 100
+(default 100). `count` is the number of policies returned on this page, not a
+global total. The response also includes:
+
+- `next_cursor`: opaque continuation; null ends the traversal.
+- `examined`: candidates examined by this request, including discarded records
+  and migration work. Native lookahead can examine one extra candidate.
+- `index_migration`: discovery is rebuilding an index. Redis SCAN uses its
+  candidate count as a work hint during migration; `examined` reports actual work.
+
+Always follow a non-null cursor, **even when `policies` is empty**. Legacy index
+migration and offset skipping can both produce empty continuation pages. Each
+request performs one bounded discovery page under a two-second storage deadline;
+it never scans all policies to satisfy an offset. Migration may read a bounded
+page from the legacy global catalog to establish scoped hints, but responses
+contain only records owned by the authenticated context.
+
+Keep `limit` and `offset` unchanged when sending a cursor. The original offset
+(default zero) is consumed across pages and its remaining value travels in the
+cursor. Changing the query, caller, scope, role or grants invalidates continuation
+with HTTP 400. Current authorization is checked on every request. Discovery
+failures return HTTP 503, rather than an apparently complete empty list.
+Cursors are continuation data, not authorization tokens or snapshots. Deleting
+a previously returned row does not invalidate continuation; newly inserted rows
+before that position require a fresh traversal.
+
+```bash
+curl -H "Authorization: Bearer $ACTEON_API_KEY" \
+  'http://localhost:8080/v1/retention?limit=25&offset=0'
+# Set CURSOR to the exact next_cursor from the response, then continue:
+curl -G -H "Authorization: Bearer $ACTEON_API_KEY" \
+  --data-urlencode 'limit=25' --data-urlencode 'offset=0' \
+  --data-urlencode "cursor=$CURSOR" 'http://localhost:8080/v1/retention'
+```
+
+The SDKs expose continuation explicitly: Rust `list_retention_page(RetentionQuery)`,
+Python `list_retention(..., cursor=...)`, Node `listRetention(limit, offset, cursor)`,
+Go `ListRetentionPage(ctx, limit, offset, cursor)`, and Java's three-argument
+`listRetention` overload. Existing first-page methods remain available, but
+consumers must inspect the returned cursor. Missing pagination metadata on older
+servers defaults to a completed legacy response.
+
+The CLI accepts `retention list --limit ... --offset ... --cursor ...` and prints
+continuation in both text and JSON output. Both MCP retention list entry points
+accept these fields. The admin UI offers previous/next pages and restart, and
+keeps continuation available on empty pages. Upgraded servers require upgraded
+consumers to discover all policies; older consumers that ignore `next_cursor`
+will only see the first bounded page.
+
+
+Run `cargo run -p acteon-simulation --example retention_pagination` against a
+running server (`ACTEON_URL` and optional `ACTEON_API_KEY`). The example follows
+empty pages, limits itself to 100 requests, and reports a continuation if that
+budget is exhausted.
+
+Optional audit/state/event TTL fields are preserved as absent values in every
+SDK. Python now decodes omitted fields as `None`; Node declares them optional;
+Go uses `*int64` on `RetentionPolicy` to distinguish absence from an explicit zero.
+Go callers accessing these response fields must check for nil before dereferencing.
 
 ### `GET /v1/retention/{id}` -- Get Detail
 
