@@ -21,3 +21,12 @@
 .infoText {
   @apply text-sm text-gray-500;
 }
+
+.entries { @apply grid gap-3 my-4; }
+.entry { @apply border rounded-lg p-4 flex flex-col gap-2; border-color: var(--border-default); background: var(--bg-surface); }
+.actions { @apply flex flex-wrap items-center gap-3 my-3; }
+.detail { @apply flex flex-col gap-4; }
+.detail pre { @apply text-xs p-3 rounded overflow-auto max-h-64; background: var(--bg-surface); }
+.detail code, .entry code { overflow-wrap: anywhere; }
+.review { @apply border rounded p-4; border-color: var(--border-default); }
+.statsCard { @apply flex-wrap; }

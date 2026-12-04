@@ -211,6 +211,7 @@ impl DeadLetterSink for StateDeadLetterSink {
         self.push_entry(DeadLetterEntry {
             id: uuid::Uuid::new_v4().to_string(),
             action,
+            failed_provider: None,
             error,
             attempts,
             timestamp: self.clock.now().into(),

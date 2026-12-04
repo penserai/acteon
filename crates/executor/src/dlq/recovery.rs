@@ -62,11 +62,15 @@ pub enum DeadLetterStatus {
     Acknowledged {
         claim: DeadLetterClaim,
         receipt: String,
+        #[serde(default)]
+        resolved_by: String,
         completed_at: SystemTime,
     },
     Discarded {
         claim: DeadLetterClaim,
         reason: String,
+        #[serde(default)]
+        resolved_by: String,
         completed_at: SystemTime,
     },
 }
@@ -110,6 +114,14 @@ pub enum DeadLetterCommand {
     Discard {
         claim: DeadLetterClaim,
         reason: String,
+    },
+    /// Explicit operator reconciliation of an uncertain or recorded replay.
+    /// The caller must authorize `resolved_by`; this never authorizes execution.
+    Reconcile {
+        expected_claim: DeadLetterClaim,
+        resolved_by: String,
+        evidence: String,
+        discard: bool,
     },
 }
 
@@ -285,21 +297,7 @@ impl DeadLetterRecord {
                 }
             }
             DeadLetterCommand::CompleteReplay { claim, outcome } => {
-                if let DeadLetterStatus::Replayed { claim: prior, .. } = &self.status {
-                    return if prior == claim && self.replay_outcome.as_ref() == Some(outcome) {
-                        Ok(false)
-                    } else {
-                        Err(conflict())
-                    };
-                }
-                if !matches!(&self.status, DeadLetterStatus::Replaying { claim: prior, .. } if prior == claim)
-                {
-                    return Err(conflict());
-                }
-                DeadLetterStatus::Replayed {
-                    claim: claim.clone(),
-                    completed_at: now,
-                }
+                return self.complete_replay(claim, outcome, now);
             }
             DeadLetterCommand::Acknowledge { claim, receipt } => {
                 validate_evidence(receipt)?;
@@ -321,6 +319,7 @@ impl DeadLetterRecord {
                 DeadLetterStatus::Acknowledged {
                     claim: claim.clone(),
                     receipt: receipt.clone(),
+                    resolved_by: claim.owner.clone(),
                     completed_at: now,
                 }
             }
@@ -344,14 +343,118 @@ impl DeadLetterRecord {
                 DeadLetterStatus::Discarded {
                     claim: claim.clone(),
                     reason: reason.clone(),
+                    resolved_by: claim.owner.clone(),
                     completed_at: now,
                 }
             }
+            DeadLetterCommand::Reconcile {
+                expected_claim,
+                resolved_by,
+                evidence,
+                discard,
+            } => {
+                return self.reconcile(expected_claim, resolved_by, evidence, *discard, now);
+            }
         };
-        if let DeadLetterCommand::CompleteReplay { outcome, .. } = command {
-            self.replay_outcome = Some(outcome.clone());
-        }
         self.status = next;
+        Ok(true)
+    }
+
+    fn complete_replay(
+        &mut self,
+        claim: &DeadLetterClaim,
+        outcome: &serde_json::Value,
+        now: SystemTime,
+    ) -> Result<bool, DeadLetterRecoveryError> {
+        // An operator may resolve an uncertain attempt while its provider call
+        // is still returning. Preserve the late result without reopening the
+        // entry or changing the operator's evidence and retention deadline.
+        if let DeadLetterStatus::Acknowledged { claim: prior, .. }
+        | DeadLetterStatus::Discarded { claim: prior, .. } = &self.status
+        {
+            if prior != claim {
+                return Err(conflict());
+            }
+            if let Some(recorded) = &self.replay_outcome {
+                return if recorded == outcome {
+                    Ok(false)
+                } else {
+                    Err(conflict())
+                };
+            }
+            self.replay_outcome = Some(outcome.clone());
+            return Ok(true);
+        }
+        if let DeadLetterStatus::Replayed { claim: prior, .. } = &self.status {
+            return if prior == claim && self.replay_outcome.as_ref() == Some(outcome) {
+                Ok(false)
+            } else {
+                Err(conflict())
+            };
+        }
+        if !matches!(&self.status, DeadLetterStatus::Replaying { claim: prior, .. } if prior == claim)
+        {
+            return Err(conflict());
+        }
+        self.replay_outcome = Some(outcome.clone());
+        self.status = DeadLetterStatus::Replayed {
+            claim: claim.clone(),
+            completed_at: now,
+        };
+        Ok(true)
+    }
+
+    fn reconcile(
+        &mut self,
+        expected: &DeadLetterClaim,
+        actor: &str,
+        evidence: &str,
+        discard: bool,
+        now: SystemTime,
+    ) -> Result<bool, DeadLetterRecoveryError> {
+        validate_evidence(evidence)?;
+        if actor.is_empty() || actor.len() > 1024 {
+            return Err(DeadLetterRecoveryError::Invalid(
+                "authenticated resolver required".into(),
+            ));
+        }
+        match &self.status {
+            DeadLetterStatus::Acknowledged {
+                claim,
+                receipt,
+                resolved_by,
+                ..
+            } if !discard && claim == expected && receipt == evidence && resolved_by == actor => {
+                return Ok(false);
+            }
+            DeadLetterStatus::Discarded {
+                claim,
+                reason,
+                resolved_by,
+                ..
+            } if discard && claim == expected && reason == evidence && resolved_by == actor => {
+                return Ok(false);
+            }
+            DeadLetterStatus::Replaying { claim, .. }
+            | DeadLetterStatus::Replayed { claim, .. }
+                if claim == expected => {}
+            _ => return Err(conflict()),
+        }
+        self.status = if discard {
+            DeadLetterStatus::Discarded {
+                claim: expected.clone(),
+                reason: evidence.to_owned(),
+                resolved_by: actor.to_owned(),
+                completed_at: now,
+            }
+        } else {
+            DeadLetterStatus::Acknowledged {
+                claim: expected.clone(),
+                receipt: evidence.to_owned(),
+                resolved_by: actor.to_owned(),
+                completed_at: now,
+            }
+        };
         Ok(true)
     }
 }

@@ -2407,7 +2407,8 @@ func (c *Client) DlqStats(ctx context.Context) (*DlqStatsResponse, error) {
 	return &stats, nil
 }
 
-// DlqDrain drains all entries from the dead-letter queue.
+// DlqDrain calls the removed legacy endpoint.
+// Deprecated: Current servers return 410; use DlqEntries and explicit recovery.
 func (c *Client) DlqDrain(ctx context.Context) (*DlqDrainResponse, error) {
 	resp, err := c.doRequest(ctx, http.MethodPost, "/v1/dlq/drain", nil)
 	if err != nil {

@@ -16,7 +16,7 @@ the integrated validation gates below are satisfied.
 | H04 | Concurrent template/profile mutations preserve uniqueness and references | Complete | Concurrent create, update/delete, and cross-replica reference tests with version-fenced mutation ownership |
 | H05 | Configuration snapshots cannot replace newer accepted changes | Complete | Barrier-controlled scan/mutation races; templates and profiles installed as one revision |
 | H06 | HTTP and HTTPS share bounded graceful shutdown | Complete | Active request, SSE, TLS handshake and worker shutdown tests under one overall deadline |
-| H07 | DLQ supports recoverable inspection, claim/ack, replay and discard | In progress | Scoped API/SDK/UI contracts; no payload loss on response loss/decryption/storage failure; stable entry identity and retention |
+| H07 | DLQ supports recoverable inspection, claim/ack, replay and discard | Complete | Scoped API/SDK/UI contracts; no payload loss on response loss/decryption/storage failure; stable entry identity and retention |
 | H08 | Webhook logs and transport errors never expose URL secrets | Complete | Captured-log and failure-response tests with path/query secrets across execute, multipart, and health |
 | H09 | Health checks have bounded concurrency/deadlines and cached freshness | Complete | Slow/hung provider and concurrent-reader tests; explicit freshness contract in API and UI |
 | H10 | SSE connection limits are atomic | Complete | Concurrent admission never exceeds cap; release/cancellation restores capacity |
@@ -334,3 +334,44 @@ shared state conformance suite, then repair every backend's literal matching.
 - Required formatting, workspace Clippy, 4,204 tests (56 environment-gated tests
   ignored), all-target compilation and frontend lint/build pass. Route,
   permission and fixture inventories pass. H07, H11 and S02 remain open.
+
+
+### Scoped dead-letter recovery across API, clients and UI
+
+- H07: the built-in DLQ now uses the configured state backend. HTTP drain returns
+  410 without mutation. Bounded metadata pages, detail inspection, caller-bound
+  leased claims, replay, acknowledgment, discard and independent reconciliation
+  preserve original failure identity, time and payload. Empty pages retain their
+  continuation; statistics explicitly distinguish exact counts from lower bounds.
+- Replay uses the existing dispatch admission path with current credentials,
+  grants, signatures, rate limits, quotas, anti-replay protection and execution
+  permits. It retains the original input before templates/enrichment/rerouting,
+  so signatures remain checkable and transformations are not applied twice.
+  Only a newly committed replay intent can execute; response loss or cancellation
+  cannot authorize a resend. Recorded failed outcomes remain distinct from
+  provider success.
+- Operators can resolve abandoned intents with evidence and the exact public
+  attempt correlation. Claimant and resolver remain separate. A late provider
+  result survives a concurrent resolution without reopening the entry or
+  extending its retention deadline, including through the encryption adapter.
+- Seven real HTTP recovery tests cover restart, scope/role/grant/owner checks,
+  anti-replay preflight refusal, signed template input, cancellation, and lost
+  intent/result commit acknowledgments. Nine core recovery tests and ten
+  encryption-boundary tests pass; independent Redis, PostgreSQL and DynamoDB
+  clients pass the recovery contract. The standalone recovery simulation passes.
+- All five SDKs expose typed operations and consume shared fixtures through real
+  request transports. Rust, Python sync/async, Node, Go and Java preserve encoded
+  IDs, query cursors, claims, explicit permit references, recorded outcomes and
+  HTTP 409 uncertainty without retries. Python: 297 tests plus 16 subtests;
+  Node: 240 tests and packed-package validation; Java: 167 tests; Go suite passes.
+- CLI and MCP use the same recovery operations. Desktop and mobile browser tests
+  pass for empty continuation pages, a lost claim response, uncertain replay,
+  explicit reconciliation and metadata-only viewer access. The UI removes bulk
+  drain, reviews effects before replay and shows unresolved count lower bounds.
+- Required formatting, workspace Clippy, 4,215 Rust tests (56 environment-gated
+  tests ignored), all-target compilation and UI lint/build pass. The strict
+  documentation build, 244-operation catalog, permission inventory and 18-family
+  fixture inventory pass. These inventory checks do not close S02.
+- PRs #519, #520 and #521 were merged after all 25 checks passed on each exact
+  head. H07 is complete; thirteen of the fifteen original requirements are
+  complete. H11 and S02 remain, and the overall implementation goal stays active.

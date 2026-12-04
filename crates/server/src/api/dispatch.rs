@@ -66,6 +66,30 @@ pub struct DispatchQuery {
     pub durable: bool,
 }
 
+pub(super) type DispatchHttpResponse = (StatusCode, Json<serde_json::Value>);
+
+/// A recovery observer may fence execution after normal preflight succeeds and
+/// persist its result. Ordinary dispatch never installs an observer.
+#[async_trait::async_trait]
+pub(super) trait DispatchObserver: Send + Sync {
+    async fn before_dispatch(&self) -> Result<Option<DispatchHttpResponse>, ServerError>;
+    async fn after_dispatch(
+        &self,
+        response: DispatchHttpResponse,
+    ) -> Result<DispatchHttpResponse, ServerError>;
+}
+
+pub(super) struct DispatchInput {
+    pub state: AppState,
+    pub identity: CallerIdentity,
+    pub query: DispatchQuery,
+    pub authentication:
+        Option<axum::Extension<crate::auth::projection::AuthenticatedExecutionConfiguration>>,
+    pub headers: axum::http::HeaderMap,
+    pub context: acteon_core::TenantContext,
+    pub request: ActionRequest,
+}
+
 /// Successful response shape selected by the durable dispatch query flag.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 #[serde(untagged)]
@@ -124,6 +148,40 @@ pub async fn dispatch(
     RequestScope(context): RequestScope,
     Json(request): Json<ActionRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    dispatch_observed(
+        DispatchInput {
+            state,
+            identity,
+            query,
+            authentication,
+            headers,
+            context,
+            request,
+        },
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) async fn dispatch_observed(
+    input: DispatchInput,
+    observer: Option<&dyn DispatchObserver>,
+) -> Result<DispatchHttpResponse, ServerError> {
+    let DispatchInput {
+        state,
+        identity,
+        query,
+        authentication,
+        headers,
+        context,
+        request,
+    } = input;
+    if observer.is_some() && (query.durable || query.dry_run) {
+        return Err(ServerError::Config(
+            "recovery requires ordinary effectful dispatch".into(),
+        ));
+    }
     let action = request.into_action(&context);
     let permits = match execution_permits(
         &headers,
@@ -331,6 +389,12 @@ pub async fn dispatch(
     let mut action = action;
     action.trace_context = super::trace_context::capture_trace_context();
 
+    if let Some(observer) = observer
+        && let Some(response) = observer.before_dispatch().await?
+    {
+        return Ok(response);
+    }
+
     let gw = state.gateway.as_ref();
     if query.durable {
         use acteon_gateway::{
@@ -399,14 +463,18 @@ pub async fn dispatch(
         gw.dispatch(action, Some(&caller)).await
     };
 
-    match result {
-        Ok(outcome) => Ok((StatusCode::OK, Json(serde_json::json!(outcome)))),
-        Err(e) => Ok((
+    let response = match result {
+        Ok(outcome) => (StatusCode::OK, Json(serde_json::json!(outcome))),
+        Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!(ErrorResponse {
                 error: e.to_string()
             })),
-        )),
+        ),
+    };
+    match observer {
+        Some(observer) => observer.after_dispatch(response).await,
+        None => Ok(response),
     }
 }
 

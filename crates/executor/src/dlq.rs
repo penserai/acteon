@@ -8,11 +8,14 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub mod recovery;
+mod source;
 pub mod store;
 use recovery::{
     DeadLetterCommand, DeadLetterPage, DeadLetterRecord, DeadLetterRecoveryError,
     DeadLetterTransition,
 };
+pub(crate) use source::original_action;
+pub use source::with_original_action;
 
 /// An entry in the dead-letter queue representing a permanently failed action.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +24,10 @@ pub struct DeadLetterEntry {
     pub id: String,
     /// The action that could not be executed successfully.
     pub action: Action,
+    /// Actual selected provider when the gateway transformed or rerouted the
+    /// original request. Replay still starts from `action` and current policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_provider: Option<String>,
     /// Human-readable description of the final error.
     pub error: String,
     /// Number of execution attempts made before the action was abandoned.
@@ -245,6 +252,7 @@ impl DeadLetterQueue {
         let entry = DeadLetterEntry {
             id: uuid::Uuid::new_v4().to_string(),
             action,
+            failed_provider: None,
             error,
             attempts,
             timestamp: self.clock.now().into(),

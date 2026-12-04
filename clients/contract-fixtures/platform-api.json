@@ -1023,6 +1023,33 @@
       "response": "json"
     },
     {
+      "name": "dlq_acknowledge_entry",
+      "method": "POST",
+      "path": "/v1/dlq/entries/{id}/acknowledge",
+      "parameters": [
+        "id"
+      ],
+      "response": "json"
+    },
+    {
+      "name": "dlq_claim_entry",
+      "method": "POST",
+      "path": "/v1/dlq/entries/{id}/claim",
+      "parameters": [
+        "id"
+      ],
+      "response": "json"
+    },
+    {
+      "name": "dlq_discard_entry",
+      "method": "POST",
+      "path": "/v1/dlq/entries/{id}/discard",
+      "parameters": [
+        "id"
+      ],
+      "response": "json"
+    },
+    {
       "name": "dlq_dlq_drain",
       "method": "POST",
       "path": "/v1/dlq/drain",
@@ -1034,6 +1061,40 @@
       "method": "GET",
       "path": "/v1/dlq/stats",
       "parameters": [],
+      "response": "json"
+    },
+    {
+      "name": "dlq_get_entry",
+      "method": "GET",
+      "path": "/v1/dlq/entries/{id}",
+      "parameters": [
+        "id"
+      ],
+      "response": "json"
+    },
+    {
+      "name": "dlq_list_entries",
+      "method": "GET",
+      "path": "/v1/dlq/entries",
+      "parameters": [],
+      "response": "json"
+    },
+    {
+      "name": "dlq_replay_entry",
+      "method": "POST",
+      "path": "/v1/dlq/entries/{id}/replay",
+      "parameters": [
+        "id"
+      ],
+      "response": "json"
+    },
+    {
+      "name": "dlq_resolve_entry",
+      "method": "POST",
+      "path": "/v1/dlq/entries/{id}/resolve",
+      "parameters": [
+        "id"
+      ],
       "response": "json"
     },
     {

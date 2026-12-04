@@ -909,11 +909,16 @@ List and configure audit and DLQ data retention policies.
 
 ### `GET /v1/dlq/stats`
 
-Dead-letter queue message count and failure breakdown.
+Bounded authorized unresolved count. `count_is_exact=false` marks a lower bound;
+`recoverable` identifies whether the configured sink supports explicit recovery.
 
 ### `POST /v1/dlq/drain`
 
-Drain dead-letter queue records for redelivery.
+Removed: returns HTTP 410 without changing entries. Use the scoped
+`GET /v1/dlq/entries` and `/entries/{id}` inspection routes, then the
+`claim`, `replay`, `acknowledge`, `discard` or `resolve` operations. See
+[dead-letter recovery](../features/dlq-retention.md) for request bodies,
+continuation cursors, current execution permits and uncertain replay handling.
 
 ### `GET /v1/providers/health`
 
@@ -1043,7 +1048,10 @@ Cancel an active swarm execution run.
 | `POST` | `/admin/circuit-breakers/{provider}/trip` | Force-open circuit breaker |
 | `POST` | `/admin/circuit-breakers/{provider}/reset` | Force-close circuit breaker |
 | `GET` | `/v1/dlq/stats` | DLQ statistics |
-| `POST` | `/v1/dlq/drain` | Drain DLQ entries |
+| `GET` | `/v1/dlq/entries` | Bounded retained failure metadata |
+| `GET` | `/v1/dlq/entries/{id}` | Original input and recorded result |
+| `POST` | `/v1/dlq/entries/{id}/{operation}` | Claim, replay, acknowledge, discard or resolve |
+| `POST` | `/v1/dlq/drain` | Removed; HTTP 410 |
 | `GET` | `/v1/approvals` | List approvals |
 | `POST` | `/v1/approvals/{id}/approve` | Approve action |
 | `POST` | `/v1/approvals/{id}/reject` | Reject action |

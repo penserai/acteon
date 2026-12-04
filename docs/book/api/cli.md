@@ -315,14 +315,23 @@ acteon groups flush <group-key>
 
 ### `dlq`
 
-Inspect and drain the dead-letter queue:
+Inspect and explicitly recover the dead-letter queue:
 
 ```bash
 # View DLQ statistics and failure counts
 acteon dlq stats
 
-# Drain DLQ records for reprocessing
-acteon dlq drain --limit 100
+# Follow next_cursor even if a page is empty
+acteon dlq list --limit 50
+acteon dlq get <failure-id>
+# Reuse request-id if the claim response is lost
+acteon dlq claim <failure-id> --request-id <uuid>
+acteon dlq replay <failure-id> --claim-token <token>
+# Supply --permits with JSON references when current execution admission needs them
+acteon dlq acknowledge <failure-id> --claim-token <token> --receipt "verified provider receipt"
+acteon dlq discard <failure-id> --claim-token <token> --reason "superseded"
+# Reconcile an uncertain/recorded attempt without executing it
+acteon dlq resolve <failure-id> --attempt-id <attempt> --resolution acknowledged --evidence "verified externally"
 ```
 
 ### `compliance`

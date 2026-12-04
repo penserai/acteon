@@ -114,8 +114,15 @@ class PlatformOperation(StrEnum):
     CONFIG_GET_CONFIG = "config_get_config"
     DISPATCH_DISPATCH = "dispatch_dispatch"
     DISPATCH_DISPATCH_BATCH = "dispatch_dispatch_batch"
+    DLQ_ACKNOWLEDGE_ENTRY = "dlq_acknowledge_entry"
+    DLQ_CLAIM_ENTRY = "dlq_claim_entry"
+    DLQ_DISCARD_ENTRY = "dlq_discard_entry"
     DLQ_DLQ_DRAIN = "dlq_dlq_drain"
     DLQ_DLQ_STATS = "dlq_dlq_stats"
+    DLQ_GET_ENTRY = "dlq_get_entry"
+    DLQ_LIST_ENTRIES = "dlq_list_entries"
+    DLQ_REPLAY_ENTRY = "dlq_replay_entry"
+    DLQ_RESOLVE_ENTRY = "dlq_resolve_entry"
     EMBEDDINGS_SIMILARITY = "embeddings_similarity"
     EVENTS_GET_EVENT = "events_get_event"
     EVENTS_LIST_EVENTS = "events_list_events"
@@ -908,6 +915,24 @@ OPERATIONS = {
         (),
         "json",
     ),
+    PlatformOperation.DLQ_ACKNOWLEDGE_ENTRY: (
+        "POST",
+        "/v1/dlq/entries/{id}/acknowledge",
+        ("id",),
+        "json",
+    ),
+    PlatformOperation.DLQ_CLAIM_ENTRY: (
+        "POST",
+        "/v1/dlq/entries/{id}/claim",
+        ("id",),
+        "json",
+    ),
+    PlatformOperation.DLQ_DISCARD_ENTRY: (
+        "POST",
+        "/v1/dlq/entries/{id}/discard",
+        ("id",),
+        "json",
+    ),
     PlatformOperation.DLQ_DLQ_DRAIN: (
         "POST",
         "/v1/dlq/drain",
@@ -918,6 +943,30 @@ OPERATIONS = {
         "GET",
         "/v1/dlq/stats",
         (),
+        "json",
+    ),
+    PlatformOperation.DLQ_GET_ENTRY: (
+        "GET",
+        "/v1/dlq/entries/{id}",
+        ("id",),
+        "json",
+    ),
+    PlatformOperation.DLQ_LIST_ENTRIES: (
+        "GET",
+        "/v1/dlq/entries",
+        (),
+        "json",
+    ),
+    PlatformOperation.DLQ_REPLAY_ENTRY: (
+        "POST",
+        "/v1/dlq/entries/{id}/replay",
+        ("id",),
+        "json",
+    ),
+    PlatformOperation.DLQ_RESOLVE_ENTRY: (
+        "POST",
+        "/v1/dlq/entries/{id}/resolve",
+        ("id",),
         "json",
     ),
     PlatformOperation.EMBEDDINGS_SIMILARITY: (

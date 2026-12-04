@@ -8,6 +8,7 @@ use clap::Parser;
 use rmcp::{ServiceExt, transport::stdio};
 use tracing_subscriber::{EnvFilter, fmt};
 
+mod dlq;
 mod prompts;
 mod resources;
 mod server;

@@ -469,93 +469,116 @@ mod tests {
 
     #[tokio::test]
     async fn encrypted_imports_and_replay_receipts_are_idempotent_and_survive_acknowledgement() {
-        use acteon_executor::dlq::recovery::DeadLetterStatus;
-        let inner = Arc::new(DeadLetterQueue::new());
-        let sink = EncryptingDeadLetterSink::new(inner.clone(), test_encryptor());
-        let original = DeadLetterEntry {
-            id: uuid::Uuid::new_v4().to_string(),
-            action: test_action(serde_json::json!({"secret":"original"})),
-            error: "failed".into(),
-            attempts: 2,
-            timestamp: std::time::SystemTime::now(),
-        };
-        sink.push_entry(original.clone()).await.unwrap();
-        sink.push_entry(original.clone()).await.unwrap();
-        assert_eq!(inner.len(), 1);
-        let claimed = sink
-            .transition(
+        for resolve_first in [false, true] {
+            use acteon_executor::dlq::recovery::DeadLetterStatus;
+            let inner = Arc::new(DeadLetterQueue::new());
+            let sink = EncryptingDeadLetterSink::new(inner.clone(), test_encryptor());
+            let original = DeadLetterEntry {
+                failed_provider: None,
+                id: uuid::Uuid::new_v4().to_string(),
+                action: test_action(serde_json::json!({"secret":"original"})),
+                error: "failed".into(),
+                attempts: 2,
+                timestamp: std::time::SystemTime::now(),
+            };
+            sink.push_entry(original.clone()).await.unwrap();
+            sink.push_entry(original.clone()).await.unwrap();
+            assert_eq!(inner.len(), 1);
+            let claimed = sink
+                .transition(
+                    &selection(),
+                    &original.id,
+                    &DeadLetterCommand::Claim {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        owner: "operator".into(),
+                        lease_seconds: 30,
+                    },
+                )
+                .await
+                .unwrap();
+            let DeadLetterStatus::Claimed { claim, .. } = claimed.record.status else {
+                panic!("expected claim");
+            };
+            let started = sink
+                .transition(
+                    &selection(),
+                    &original.id,
+                    &DeadLetterCommand::StartReplay {
+                        claim: claim.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(started.applied);
+            assert_eq!(started.record.entry.action.payload, original.action.payload);
+            if resolve_first {
+                sink.transition(
+                    &selection(),
+                    &original.id,
+                    &DeadLetterCommand::Acknowledge {
+                        claim: claim.clone(),
+                        receipt: "confirmed".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            let outcome = serde_json::json!({"secret_response":"sensitive provider response"});
+            let complete = DeadLetterCommand::CompleteReplay {
+                claim: claim.clone(),
+                outcome: outcome.clone(),
+            };
+            assert!(
+                sink.transition(&selection(), &original.id, &complete)
+                    .await
+                    .unwrap()
+                    .applied
+            );
+            assert!(
+                !sink
+                    .transition(&selection(), &original.id, &complete)
+                    .await
+                    .unwrap()
+                    .applied
+            );
+            sink.transition(
                 &selection(),
                 &original.id,
-                &DeadLetterCommand::Claim {
-                    request_id: uuid::Uuid::new_v4().to_string(),
-                    owner: "operator".into(),
-                    lease_seconds: 30,
+                &DeadLetterCommand::Acknowledge {
+                    claim,
+                    receipt: "confirmed".into(),
                 },
             )
             .await
             .unwrap();
-        let DeadLetterStatus::Claimed { claim, .. } = claimed.record.status else {
-            panic!("expected claim");
-        };
-        let started = sink
-            .transition(
-                &selection(),
-                &original.id,
-                &DeadLetterCommand::StartReplay {
-                    claim: claim.clone(),
-                },
-            )
-            .await
-            .unwrap();
-        assert!(started.applied);
-        assert_eq!(started.record.entry.action.payload, original.action.payload);
-        let outcome = serde_json::json!({"secret_response":"sensitive provider response"});
-        let complete = DeadLetterCommand::CompleteReplay {
-            claim: claim.clone(),
-            outcome: outcome.clone(),
-        };
-        assert!(
-            sink.transition(&selection(), &original.id, &complete)
+            let raw = inner
+                .inspect(&selection(), &original.id)
                 .await
                 .unwrap()
-                .applied
-        );
-        assert!(
-            !sink
-                .transition(&selection(), &original.id, &complete)
+                .unwrap();
+            assert!(acteon_crypto::is_encrypted(
+                raw.replay_outcome.as_ref().unwrap().as_str().unwrap()
+            ));
+            assert!(
+                !serde_json::to_string(&raw)
+                    .unwrap()
+                    .contains("sensitive provider response")
+            );
+            let clear = sink
+                .inspect(&selection(), &original.id)
                 .await
                 .unwrap()
-                .applied
-        );
-        sink.transition(
-            &selection(),
-            &original.id,
-            &DeadLetterCommand::Acknowledge {
-                claim,
-                receipt: "confirmed".into(),
-            },
-        )
-        .await
-        .unwrap();
-        let raw = inner
-            .inspect(&selection(), &original.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(acteon_crypto::is_encrypted(
-            raw.replay_outcome.as_ref().unwrap().as_str().unwrap()
-        ));
-        assert!(
-            !serde_json::to_string(&raw)
-                .unwrap()
-                .contains("sensitive provider response")
-        );
-        let clear = sink
-            .inspect(&selection(), &original.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(clear.replay_outcome, Some(outcome));
-        assert_eq!(clear.entry.timestamp, original.timestamp);
+                .unwrap();
+            assert_eq!(clear.replay_outcome.as_ref(), Some(&outcome));
+            assert_eq!(clear.entry.timestamp, original.timestamp);
+            assert!(clear.resolved());
+            assert!(
+                !sink
+                    .transition(&selection(), &original.id, &complete)
+                    .await
+                    .unwrap()
+                    .applied
+            );
+        }
     }
 }

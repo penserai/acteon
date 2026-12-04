@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import AsyncIterator, Iterator
-from typing import Any, NoReturn, Optional
+from typing import Any, Literal, NoReturn, Optional
 from urllib.parse import quote
 
 import httpx
@@ -10,6 +10,7 @@ import httpx
 from .a2a import _A2AClientMixin, _AsyncA2AClientMixin
 from .agent_services import _AgentServicesMixin, _AsyncAgentServicesMixin
 from .bus import _AsyncBusClientMixin, _BusClientMixin
+from .dlq import DlqClaimResponse, DlqPageResponse, DlqRecord
 from .errors import ApiError, ConnectionError, HttpError
 from .governance import _AsyncGovernanceMixin, _GovernanceMixin
 from .models import (
@@ -123,6 +124,12 @@ def _permit_headers(permits: list[PermitReference] | None) -> dict[str, str] | N
     if permits is None:
         return None
     return {"x-acteon-execution-permits": json.dumps([p.to_dict() for p in permits])}
+
+
+def _dlq_path(entry_id: str) -> str:
+    if entry_id in ("", ".", ".."):
+        raise ValueError("invalid dead-letter ID")
+    return "/v1/dlq/entries/" + quote(entry_id, safe="")
 
 
 class ActeonClient(
@@ -2149,6 +2156,91 @@ class ActeonClient(
     # DLQ (Dead-Letter Queue)
     # =========================================================================
 
+    def dlq_entries(
+        self, *, cursor: str | None = None, limit: int = 50, include_resolved: bool = False
+    ) -> DlqPageResponse:
+        """Read a bounded page; follow next_cursor even if entries is empty."""
+        params: dict[str, Any] = {"limit": limit, "include_resolved": str(include_resolved).lower()}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = self._request("GET", "/v1/dlq/entries", params=params)
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqPageResponse.from_dict(response.json())
+
+    def dlq_entry(self, entry_id: str) -> DlqRecord:
+        """Inspect retained input and replay receipts."""
+        response = self._request("GET", _dlq_path(entry_id))
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqRecord.from_dict(response.json())
+
+    def dlq_claim(
+        self, entry_id: str, request_id: str, *, lease_seconds: int = 60
+    ) -> DlqClaimResponse:
+        """Reuse request_id when recovering a lost claim response."""
+        response = self._request(
+            "POST",
+            _dlq_path(entry_id) + "/claim",
+            json={"request_id": request_id, "lease_seconds": lease_seconds},
+        )
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqClaimResponse.from_dict(response.json())
+
+    def dlq_replay(
+        self, entry_id: str, claim_token: str, *, permits: list[PermitReference] | None = None
+    ) -> DlqRecord:
+        """Use current dispatch admission; inspect/reconcile uncertain attempts."""
+        response = self._request(
+            "POST",
+            _dlq_path(entry_id) + "/replay",
+            json={"claim_token": claim_token},
+            extra_headers=_permit_headers(permits),
+        )
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqRecord.from_dict(response.json())
+
+    def dlq_acknowledge(self, entry_id: str, claim_token: str, receipt: str) -> DlqRecord:
+        """Record resolution evidence, preserving retained input."""
+        response = self._request(
+            "POST",
+            _dlq_path(entry_id) + "/acknowledge",
+            json={"claim_token": claim_token, "receipt": receipt},
+        )
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqRecord.from_dict(response.json())
+
+    def dlq_discard(self, entry_id: str, claim_token: str, reason: str) -> DlqRecord:
+        """Explicitly discard a claimed entry with a reason."""
+        response = self._request(
+            "POST",
+            _dlq_path(entry_id) + "/discard",
+            json={"claim_token": claim_token, "reason": reason},
+        )
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqRecord.from_dict(response.json())
+
+    def dlq_resolve(
+        self,
+        entry_id: str,
+        attempt_id: str,
+        resolution: Literal["acknowledged", "discarded"],
+        evidence: str,
+    ) -> DlqRecord:
+        """Record independent reconciliation evidence; never dispatch."""
+        response = self._request(
+            "POST",
+            _dlq_path(entry_id) + "/resolve",
+            json={"attempt_id": attempt_id, "resolution": resolution, "evidence": evidence},
+        )
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqRecord.from_dict(response.json())
+
     def dlq_stats(self) -> DlqStatsResponse:
         """Get dead-letter queue statistics.
 
@@ -2167,18 +2259,7 @@ class ActeonClient(
             raise HttpError(response.status_code, "Failed to get DLQ stats")
 
     def dlq_drain(self) -> DlqDrainResponse:
-        """Drain all entries from the dead-letter queue.
-
-        Removes and returns all entries from the DLQ for manual processing
-        or resubmission.
-
-        Returns:
-            The drained entries and count.
-
-        Raises:
-            ConnectionError: If unable to connect to the server.
-            HttpError: If the DLQ is not enabled (404) or the server returns an error.
-        """
+        """Legacy endpoint: current servers return 410. Use explicit recovery."""
         response = self._request("POST", "/v1/dlq/drain")
 
         if response.status_code == 200:
@@ -3493,6 +3574,91 @@ class AsyncActeonClient(
     # DLQ (Dead-Letter Queue)
     # =========================================================================
 
+    async def dlq_entries(
+        self, *, cursor: str | None = None, limit: int = 50, include_resolved: bool = False
+    ) -> DlqPageResponse:
+        """Read a bounded page; follow next_cursor even if entries is empty."""
+        params: dict[str, Any] = {"limit": limit, "include_resolved": str(include_resolved).lower()}
+        if cursor is not None:
+            params["cursor"] = cursor
+        response = await self._request("GET", "/v1/dlq/entries", params=params)
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqPageResponse.from_dict(response.json())
+
+    async def dlq_entry(self, entry_id: str) -> DlqRecord:
+        """Inspect retained input and replay receipts."""
+        response = await self._request("GET", _dlq_path(entry_id))
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqRecord.from_dict(response.json())
+
+    async def dlq_claim(
+        self, entry_id: str, request_id: str, *, lease_seconds: int = 60
+    ) -> DlqClaimResponse:
+        """Reuse request_id when recovering a lost claim response."""
+        response = await self._request(
+            "POST",
+            _dlq_path(entry_id) + "/claim",
+            json={"request_id": request_id, "lease_seconds": lease_seconds},
+        )
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqClaimResponse.from_dict(response.json())
+
+    async def dlq_replay(
+        self, entry_id: str, claim_token: str, *, permits: list[PermitReference] | None = None
+    ) -> DlqRecord:
+        """Use current dispatch admission; inspect/reconcile uncertain attempts."""
+        response = await self._request(
+            "POST",
+            _dlq_path(entry_id) + "/replay",
+            json={"claim_token": claim_token},
+            extra_headers=_permit_headers(permits),
+        )
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqRecord.from_dict(response.json())
+
+    async def dlq_acknowledge(self, entry_id: str, claim_token: str, receipt: str) -> DlqRecord:
+        """Record resolution evidence, preserving retained input."""
+        response = await self._request(
+            "POST",
+            _dlq_path(entry_id) + "/acknowledge",
+            json={"claim_token": claim_token, "receipt": receipt},
+        )
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqRecord.from_dict(response.json())
+
+    async def dlq_discard(self, entry_id: str, claim_token: str, reason: str) -> DlqRecord:
+        """Explicitly discard a claimed entry with a reason."""
+        response = await self._request(
+            "POST",
+            _dlq_path(entry_id) + "/discard",
+            json={"claim_token": claim_token, "reason": reason},
+        )
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqRecord.from_dict(response.json())
+
+    async def dlq_resolve(
+        self,
+        entry_id: str,
+        attempt_id: str,
+        resolution: Literal["acknowledged", "discarded"],
+        evidence: str,
+    ) -> DlqRecord:
+        """Record independent reconciliation evidence; never dispatch."""
+        response = await self._request(
+            "POST",
+            _dlq_path(entry_id) + "/resolve",
+            json={"attempt_id": attempt_id, "resolution": resolution, "evidence": evidence},
+        )
+        if response.status_code != 200:
+            raise HttpError(response.status_code, response.text)
+        return DlqRecord.from_dict(response.json())
+
     async def dlq_stats(self) -> DlqStatsResponse:
         """Get dead-letter queue statistics."""
         response = await self._request("GET", "/v1/dlq/stats")
@@ -3502,7 +3668,7 @@ class AsyncActeonClient(
             raise HttpError(response.status_code, "Failed to get DLQ stats")
 
     async def dlq_drain(self) -> DlqDrainResponse:
-        """Drain all entries from the dead-letter queue."""
+        """Legacy endpoint: current servers return 410. Use explicit recovery."""
         response = await self._request("POST", "/v1/dlq/drain")
         if response.status_code == 200:
             return DlqDrainResponse.from_dict(response.json())

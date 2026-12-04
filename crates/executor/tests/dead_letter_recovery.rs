@@ -26,6 +26,7 @@ fn selection() -> DeadLetterSelection {
 }
 fn entry(clock: &dyn Clock) -> DeadLetterEntry {
     DeadLetterEntry {
+        failed_provider: None,
         id: uuid::Uuid::new_v4().to_string(),
         action: Action::new(
             "prod",
@@ -630,4 +631,165 @@ async fn dynamodb_recovery_contract() {
         .send()
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn reconciliation_fences_attempts_and_retains_claimant_and_resolver() {
+    let clock = clock();
+    for sink in sinks(&clock) {
+        let original = entry(clock.as_ref());
+        sink.push_entry(original.clone()).await.unwrap();
+        let token = claim(sink.as_ref(), &original.id, &claim_command("alice")).await;
+        let resolve = DeadLetterCommand::Reconcile {
+            expected_claim: token.clone(),
+            resolved_by: "bob".into(),
+            evidence: "independently verified".into(),
+            discard: false,
+        };
+        assert!(
+            sink.transition(&selection(), &original.id, &resolve)
+                .await
+                .is_err()
+        );
+        sink.transition(
+            &selection(),
+            &original.id,
+            &DeadLetterCommand::StartReplay {
+                claim: token.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let stale = DeadLetterCommand::Reconcile {
+            expected_claim: DeadLetterClaim {
+                token: "stale".into(),
+                owner: "alice".into(),
+            },
+            resolved_by: "bob".into(),
+            evidence: "independently verified".into(),
+            discard: false,
+        };
+        assert!(
+            sink.transition(&selection(), &original.id, &stale)
+                .await
+                .is_err()
+        );
+        let result = sink
+            .transition(&selection(), &original.id, &resolve)
+            .await
+            .unwrap();
+        let DeadLetterStatus::Acknowledged {
+            claim, resolved_by, ..
+        } = result.record.status
+        else {
+            panic!("not acknowledged");
+        };
+        assert_eq!(claim, token);
+        assert_eq!(resolved_by, "bob");
+        assert!(
+            !sink
+                .transition(&selection(), &original.id, &resolve)
+                .await
+                .unwrap()
+                .applied
+        );
+        assert!(
+            sink.transition(
+                &selection(),
+                &original.id,
+                &DeadLetterCommand::StartReplay { claim: token }
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            sink.inspect(&selection(), &original.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .entry
+                .action
+                .payload,
+            original.action.payload
+        );
+    }
+}
+
+#[tokio::test]
+async fn late_provider_result_retains_resolution_without_reopening_or_extending_retention() {
+    let clock = clock();
+    for sink in sinks(&clock) {
+        let original = entry(clock.as_ref());
+        sink.push_entry(original.clone()).await.unwrap();
+        let claim = claim(sink.as_ref(), &original.id, &claim_command("alice")).await;
+        sink.transition(
+            &selection(),
+            &original.id,
+            &DeadLetterCommand::StartReplay {
+                claim: claim.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let resolved = sink
+            .transition(
+                &selection(),
+                &original.id,
+                &DeadLetterCommand::Reconcile {
+                    expected_claim: claim.clone(),
+                    resolved_by: "bob".into(),
+                    evidence: "verified independently".into(),
+                    discard: true,
+                },
+            )
+            .await
+            .unwrap()
+            .record;
+        clock
+            .advance_to(clock.monotonic() + Duration::from_secs(5))
+            .unwrap();
+        let outcome = serde_json::json!({"provider_receipt":"late result"});
+        let complete = DeadLetterCommand::CompleteReplay {
+            claim: claim.clone(),
+            outcome: outcome.clone(),
+        };
+        let late = sink
+            .transition(&selection(), &original.id, &complete)
+            .await
+            .unwrap();
+        assert!(late.applied);
+        assert_eq!(
+            serde_json::to_value(&late.record.status).unwrap(),
+            serde_json::to_value(&resolved.status).unwrap()
+        );
+        assert_eq!(late.record.replay_outcome, Some(outcome));
+        assert!(
+            !sink
+                .transition(&selection(), &original.id, &complete)
+                .await
+                .unwrap()
+                .applied
+        );
+        assert!(
+            sink.transition(
+                &selection(),
+                &original.id,
+                &DeadLetterCommand::CompleteReplay {
+                    claim: claim.clone(),
+                    outcome: serde_json::json!({"different":true})
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            sink.transition(
+                &selection(),
+                &original.id,
+                &DeadLetterCommand::StartReplay { claim }
+            )
+            .await
+            .is_err()
+        );
+    }
 }

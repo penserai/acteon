@@ -1,3 +1,7 @@
+import { dlqEntryPath, parseDlqRecord, parseDlqPage, parseDlqClaim,
+  type DlqRecord, type DlqPageResponse, type DlqClaimResponse, type ListDlqParams,
+  type DlqClaimRequest, type DlqAcknowledgeRequest, type DlqDiscardRequest, type DlqResolveRequest,
+} from "./dlq_recovery.js";
 import { parseRegistryProjection, parseRegistryMutationReceipt, type RegistryProjection, type GovernanceRegistryMutationRequest, type GovernanceRegistryProjectionView, type GovernanceRegistryMutationReceipt } from "./governance.js";
 import { AGENT_EXECUTION_CONTEXT_HEADER, AGENT_SOURCE_CONTEXT_HEADER, agentExecutionContext, agentPeerAuthorizationReceipt, agentPeerCancelReceipt, agentPeerContinuationReceipt, agentPeerOptions, agentPeerReceipt, agentProviderAbort, agentSource, agentTask, agentServiceBase, agentServiceRpcBase, agentServicePushConfig, agentServicePushConfigPage, agentServiceTaskPage, assertUnboundPeerResponse, type AgentPeerAuthorizationReceipt, type AgentPeerCancelReceipt, type AgentPeerContinuationReceipt, type AgentPeerSelectionOption, type AgentPeerSendReceipt, type AgentServiceA2aFrame, type AgentServiceListOptions, type AgentServicePushConfig, type AgentServicePushConfigInput, type AgentServicePushConfigPage, type AgentServiceReceipt, type AgentServiceStopReceipt, type AgentServiceTaskPage } from "./agent_services.js";
 import { parseProviderHistoryReceipt, type ProviderHistoryReceipt, type ProviderReconciliationCorrelation, type ProviderReconciliationRequest } from "./governance.js";
@@ -2475,6 +2479,50 @@ export class ActeonClient {
   // DLQ (Dead-Letter Queue)
   // =========================================================================
 
+  /** Inspect a bounded page; follow nextCursor even when entries is empty. */
+  async dlqEntries(options: ListDlqParams = {}): Promise<DlqPageResponse> {
+    const params = new URLSearchParams();
+    if (options.cursor !== undefined) params.set("cursor", options.cursor);
+    params.set("limit", String(options.limit ?? 50));
+    params.set("include_resolved", String(options.includeResolved ?? false));
+    return parseDlqPage(await this.dlqResponse(await this.request("GET", "/v1/dlq/entries", { params })));
+  }
+  async dlqEntry(id: string): Promise<DlqRecord> {
+    return parseDlqRecord(await this.dlqResponse(await this.request("GET", dlqEntryPath(id))));
+  }
+  /** Reuse requestId to recover a lost claim response. */
+  async dlqClaim(id: string, request: DlqClaimRequest): Promise<DlqClaimResponse> {
+    return parseDlqClaim(await this.dlqResponse(await this.request("POST", `${dlqEntryPath(id)}/claim`, {
+      body: { request_id: request.requestId, lease_seconds: request.leaseSeconds ?? 60 },
+    })));
+  }
+  /** Uses current dispatch admission. An uncertain attempt must be reconciled, never blindly resent. */
+  async dlqReplay(id: string, claimToken: string, permits?: PermitReference[]): Promise<DlqRecord> {
+    return parseDlqRecord(await this.dlqResponse(await this.request("POST", `${dlqEntryPath(id)}/replay`, {
+      body: { claim_token: claimToken }, extraHeaders: permitHeaders(permits),
+    })));
+  }
+  async dlqAcknowledge(id: string, request: DlqAcknowledgeRequest): Promise<DlqRecord> {
+    return parseDlqRecord(await this.dlqResponse(await this.request("POST", `${dlqEntryPath(id)}/acknowledge`, {
+      body: { claim_token: request.claimToken, receipt: request.receipt },
+    })));
+  }
+  async dlqDiscard(id: string, request: DlqDiscardRequest): Promise<DlqRecord> {
+    return parseDlqRecord(await this.dlqResponse(await this.request("POST", `${dlqEntryPath(id)}/discard`, {
+      body: { claim_token: request.claimToken, reason: request.reason },
+    })));
+  }
+  /** Records independent reconciliation evidence; never dispatches. */
+  async dlqResolve(id: string, request: DlqResolveRequest): Promise<DlqRecord> {
+    return parseDlqRecord(await this.dlqResponse(await this.request("POST", `${dlqEntryPath(id)}/resolve`, {
+      body: { attempt_id: request.attemptId, resolution: request.resolution, evidence: request.evidence },
+    })));
+  }
+  private async dlqResponse(response: Response): Promise<Record<string, unknown>> {
+    if (!response.ok) throw new HttpError(response.status, await response.text());
+    return await response.json() as Record<string, unknown>;
+  }
+
   /**
    * Get dead-letter queue statistics.
    */
@@ -2490,8 +2538,7 @@ export class ActeonClient {
   }
 
   /**
-   * Drain all entries from the dead-letter queue.
-   * Removes and returns all entries for manual processing or resubmission.
+   * @deprecated Current servers return 410. Use dlqEntries and explicit recovery operations.
    */
   async dlqDrain(): Promise<DlqDrainResponse> {
     const response = await this.request("POST", "/v1/dlq/drain");

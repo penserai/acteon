@@ -1299,8 +1299,20 @@ type ChainHistoryResponse struct {
 
 // DlqStatsResponse is the response from the DLQ stats endpoint.
 type DlqStatsResponse struct {
-	Enabled bool `json:"enabled"`
-	Count   int  `json:"count"`
+	Enabled      bool `json:"enabled"`
+	Count        int  `json:"count"`
+	Recoverable  bool `json:"recoverable"`
+	CountIsExact bool `json:"count_is_exact"`
+}
+
+func (s *DlqStatsResponse) UnmarshalJSON(data []byte) error {
+	type wire DlqStatsResponse
+	value := wire{CountIsExact: true}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	*s = DlqStatsResponse(value)
+	return nil
 }
 
 // DlqEntry is a single dead-letter queue entry.

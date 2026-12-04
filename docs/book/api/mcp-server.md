@@ -166,8 +166,7 @@ The MCP server exposes 46 specialized tools to connected agents, organized acros
 | `list_silences` | None | List active alert silences |
 | `create_silence` | `matchers`, `starts_at`, `ends_at`, `comment` | Create time-bounded alert silence |
 | `delete_silence` | `id` | Expire or remove an alert silence |
-| `dlq_stats` | _(none)_ | Dead-letter queue statistics and unhandled error counts |
-| `dlq_drain` | `limit?` | Drain DLQ entries for reprocessing |
+| `manage_dlq` | `action`, `id?`, `data?`, `permits?` | Stats/list/get/claim/replay/acknowledge/discard/resolve; see [recovery protocol](../features/dlq-retention.md). Drain is removed. |
 | `list_circuit_breakers` | _(none)_ | Check circuit breaker status across all providers |
 | `trip_circuit_breaker` | `provider` | Administratively trip provider circuit breaker |
 | `reset_circuit_breaker` | `provider` | Reset provider circuit breaker to Closed |
