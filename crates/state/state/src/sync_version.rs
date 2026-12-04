@@ -12,15 +12,17 @@
 //! that counter (an O(1) `get`) each tick and only performs the expensive
 //! scan+rebuild when the version differs from the one it last synced.
 //!
-//! ## Ordering contract
+//! ## Publication contract
 //!
-//! Callers MUST complete the data write (the `set`/`delete` of the resource)
-//! **before** calling [`bump_sync_version`]. That ordering guarantees that any
-//! node which observes a given version has the corresponding data visible to
-//! its subsequent scan, so recording the observed version can never skip an
-//! unseen change. Bumps are otherwise best-effort: a lost bump (e.g. a
-//! transient store error after the data write) is self-healed by the sync's
-//! periodic full-reconcile fallback.
+//! Production configuration mutations use the template or schedule service to
+//! commit records and their publication revision in one conditional batch.
+//! Readers fence the complete scan against that revision before installation.
+//!
+//! [`bump_sync_version`] remains available for legacy or out-of-band writers.
+//! Such callers MUST finish the data write before incrementing the counter.
+//! Separate writes are not atomic: interruption can leave an unannounced change.
+//! Periodic reconciliation repairs cache freshness, but cannot provide the
+//! mutation guarantees of the configuration services.
 
 use crate::key::{KeyKind, StateKey};
 use crate::{StateError, StateStore};
@@ -63,7 +65,8 @@ pub fn sync_version_key(domain: SyncDomain) -> StateKey {
 }
 
 /// Bump a domain's sync version after a mutating write. Call this only once the
-/// data write has committed (see the module ordering contract).
+/// data write has committed (see the module publication contract). Prefer the
+/// configuration services, which commit data and revision atomically.
 ///
 /// # Errors
 /// Returns the underlying [`StateError`] if the counter increment fails.

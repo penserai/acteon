@@ -66,6 +66,15 @@ pub enum GatewayError {
     AuditWriteFailed(String),
 }
 
+impl From<acteon_state::schedules::ScheduleError> for GatewayError {
+    fn from(error: acteon_state::schedules::ScheduleError) -> Self {
+        match error {
+            acteon_state::schedules::ScheduleError::Store(error) => Self::State(error),
+            other => Self::Configuration(other.to_string()),
+        }
+    }
+}
+
 impl GatewayError {
     /// Returns a redacted, safe error message suitable for return to API
     /// consumers while preventing information leakage (internal IPs, stack

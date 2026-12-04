@@ -68,7 +68,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let gw = harness.node(0).unwrap().gateway();
     gw.persist_silence(&silence).await?;
-    gw.upsert_silence_cache(silence.clone())?;
     info!("✓ Created silence: severity=warning for prod/acme (1h)");
     info!("  ID: {}", silence.id);
     info!("  Comment: {}\n", silence.comment);
@@ -145,7 +144,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let gw = harness.node(0).unwrap().gateway();
     gw.persist_silence(&silence).await?;
-    gw.upsert_silence_cache(silence)?;
     info!("✓ Created silence: severity=warning AND service=cdn-edge\n");
 
     // Both match → silenced.
@@ -212,7 +210,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let gw = harness.node(0).unwrap().gateway();
     gw.persist_silence(&silence).await?;
-    gw.upsert_silence_cache(silence)?;
     info!("✓ Created silence: service=~\"cdn-.*\"\n");
 
     for (service, expect_silenced) in [
@@ -271,7 +268,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let gw = harness.node(0).unwrap().gateway();
     gw.persist_silence(&silence).await?;
-    gw.upsert_silence_cache(silence)?;
     info!("✓ Created silence on tenant=acme for severity=info\n");
 
     // Dispatch to child tenant acme.us-east → covered by parent silence.
@@ -335,7 +331,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let gw = harness.node(0).unwrap().gateway();
     gw.persist_silence(&silence).await?;
-    gw.upsert_silence_cache(silence)?;
     info!("✓ Created silence: severity=warning");
 
     let action = Action::new(
@@ -353,9 +348,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(outcome, ActionOutcome::Silenced { .. }));
     info!("  ✓ Silenced");
 
-    // Expire the silence by removing from cache.
-    gw.remove_silence_cache("prod", "acme", "silence-expire");
-    info!("→ Silence expired (removed from cache)");
+    // Soft-expire durable state and refresh the composed snapshot.
+    gw.expire_silence("silence-expire").await?;
+    info!("→ Silence expired (durable soft expiration)");
 
     // After expire → executes.
     let action2 = Action::new(

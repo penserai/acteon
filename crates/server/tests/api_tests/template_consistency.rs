@@ -13,7 +13,7 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-fn replica(store: Arc<dyn StateStore>) -> (Router, Arc<Gateway>) {
+pub(super) fn replica(store: Arc<dyn StateStore>) -> (Router, Arc<Gateway>) {
     let mut state = build_test_state(vec![]);
     let gateway = Arc::new(
         GatewayBuilder::new()
@@ -27,7 +27,12 @@ fn replica(store: Arc<dyn StateStore>) -> (Router, Arc<Gateway>) {
     (build_app(state), gateway)
 }
 
-async fn request(app: Router, method: &str, path: &str, value: Value) -> (StatusCode, Value) {
+pub(super) async fn request(
+    app: Router,
+    method: &str,
+    path: &str,
+    value: Value,
+) -> (StatusCode, Value) {
     let response = app
         .oneshot(
             Request::builder()

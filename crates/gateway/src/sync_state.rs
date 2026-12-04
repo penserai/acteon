@@ -6,17 +6,19 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use acteon_state::{StateError, StateStore, SyncDomain};
-use parking_lot::{MappedRwLockReadGuard, MappedRwLockWriteGuard, RwLock};
+use parking_lot::{MappedRwLockReadGuard, RwLock};
 
 const SYNC_RECONCILE_EVERY_N_TICKS: u64 = 60;
 
 pub(crate) type ScopedTemplates = HashMap<String, acteon_core::Template>;
 type ScopedProfiles = HashMap<String, acteon_core::TemplateProfile>;
 
+mod ownership;
 mod quotas;
+pub(crate) use ownership::ConfigurationValue;
 pub(crate) use quotas::QuotaCache;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct TemplateCatalog {
     pub(crate) templates: HashMap<(String, String), ScopedTemplates>,
     pub(crate) profiles: HashMap<(String, String), ScopedProfiles>,
@@ -38,6 +40,8 @@ pub(crate) struct SyncTicket {
 
 struct Snapshot<T> {
     value: T,
+    local: T,
+    durable: T,
     generation: u64,
     version: Option<i64>,
 }
@@ -48,11 +52,13 @@ pub(crate) struct Revisioned<T> {
     ticks: AtomicU64,
 }
 
-impl<T> Revisioned<T> {
+impl<T: ConfigurationValue> Revisioned<T> {
     pub(crate) fn new(domain: SyncDomain, value: T) -> Self {
         Self {
             domain,
             snapshot: RwLock::new(Snapshot {
+                local: value.clone(),
+                durable: T::default(),
                 value,
                 generation: 0,
                 version: None,
@@ -65,12 +71,17 @@ impl<T> Revisioned<T> {
         parking_lot::RwLockReadGuard::map(self.snapshot.read(), |snapshot| &snapshot.value)
     }
 
-    /// Invalidating the scan generation and editing the value share one lock.
-    pub(crate) fn write(&self) -> MappedRwLockWriteGuard<'_, T> {
+    /// Local ownership, the composed snapshot and its fence change together.
+    /// Callers cannot mutate a distributed observation through this interface.
+    pub(crate) fn edit_local<R>(&self, edit: impl FnOnce(&mut T) -> R) -> R {
         let mut snapshot = self.snapshot.write();
+        let result = edit(&mut snapshot.local);
+        let mut value = snapshot.durable.clone();
+        value.overlay(&snapshot.local);
+        snapshot.value = value;
         snapshot.generation += 1;
         snapshot.version = None;
-        parking_lot::RwLockWriteGuard::map(snapshot, |snapshot| &mut snapshot.value)
+        result
     }
 
     pub(crate) async fn begin_sync(
@@ -114,7 +125,10 @@ impl<T> Revisioned<T> {
             snapshot.version = None;
             return Ok(false);
         }
-        snapshot.value = value;
+        let mut composed = value.clone();
+        composed.overlay(&snapshot.local);
+        snapshot.durable = value;
+        snapshot.value = composed;
         snapshot.version = Some(version);
         snapshot.generation += 1;
         Ok(true)

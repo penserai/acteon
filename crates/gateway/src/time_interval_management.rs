@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use tracing::{debug, warn};
 
 use acteon_core::TimeInterval;
-use acteon_state::{KeyKind, StateKey};
+use acteon_state::KeyKind;
 
 use crate::error::GatewayError;
 use crate::gateway::Gateway;
@@ -71,10 +71,6 @@ fn tenant_covers(interval_tenant: &str, action_tenant: &str) -> bool {
 /// `namespace` only and match the tenant per-interval at lookup time so
 /// that hierarchical tenant matching works (mirroring silences).
 type IntervalCache = HashMap<String, Vec<TimeInterval>>;
-
-fn time_interval_state_key(id: &str) -> StateKey {
-    StateKey::new("_system", "_time_intervals", KeyKind::TimeInterval, id)
-}
 
 /// Stable cache ID for a time interval. Names are unique per
 /// `(namespace, tenant)` so the cache key combines them.
@@ -243,7 +239,9 @@ impl Gateway {
         TimeIntervalDecision::Proceed
     }
 
-    /// Insert or replace a time interval in the in-memory cache.
+    /// Register an authoritative in-process interval. It survives distributed
+    /// refreshes and overrides the same scoped name. Use `persist_time_interval`
+    /// for shared state; do not follow it with this method.
     ///
     /// # Errors
     ///
@@ -251,22 +249,25 @@ impl Gateway {
     pub fn upsert_time_interval_cache(&self, interval: TimeInterval) -> Result<(), String> {
         interval.validate()?;
         let namespace = interval.namespace.clone();
-        let mut cache = self.configuration.time_intervals.write();
-        let list = cache.entry(namespace).or_default();
-        list.retain(|t| !(t.tenant == interval.tenant && t.name == interval.name));
-        list.push(interval);
+        self.configuration.time_intervals.edit_local(|cache| {
+            let list = cache.entry(namespace).or_default();
+            list.retain(|t| !(t.tenant == interval.tenant && t.name == interval.name));
+            list.push(interval);
+        });
         Ok(())
     }
 
-    /// Remove a time interval from the in-memory cache by `(ns, tenant, name)`.
+    /// Remove a local interval definition by `(ns, tenant, name)`. A durable
+    /// definition, if present, becomes visible again; persisted state is unchanged.
     pub fn remove_time_interval_cache(&self, namespace: &str, tenant: &str, name: &str) {
-        let mut cache = self.configuration.time_intervals.write();
-        if let Some(list) = cache.get_mut(namespace) {
-            list.retain(|t| !(t.tenant == tenant && t.name == name));
-            if list.is_empty() {
-                cache.remove(namespace);
+        self.configuration.time_intervals.edit_local(|cache| {
+            if let Some(list) = cache.get_mut(namespace) {
+                list.retain(|t| !(t.tenant == tenant && t.name == name));
+                if list.is_empty() {
+                    cache.remove(namespace);
+                }
             }
-        }
+        });
     }
 
     /// Persist a time interval to the state store.
@@ -275,22 +276,10 @@ impl Gateway {
     ///
     /// Returns an error if serialization or the state store write fails.
     pub async fn persist_time_interval(&self, interval: &TimeInterval) -> Result<(), GatewayError> {
-        let id = time_interval_cache_id(&interval.namespace, &interval.tenant, &interval.name);
-        let key = time_interval_state_key(&id);
-        let value = serde_json::to_string(interval).map_err(|e| {
-            GatewayError::Configuration(format!("time interval serialize failed: {e}"))
-        })?;
-        self.state
-            .set(&key, &value, None)
-            .await
-            .map_err(GatewayError::from)?;
-        // Data committed; bump the sync version so peer nodes refresh their
-        // time-interval caches (issue: poll→reactive sync). Best-effort.
-        let _ = acteon_state::bump_sync_version(
-            self.state.as_ref(),
-            acteon_state::SyncDomain::TimeIntervals,
-        )
-        .await;
+        acteon_state::schedules::upsert(self.state.as_ref(), interval).await?;
+        if let Err(error) = self.load_time_intervals_from_state_store().await {
+            warn!(%error, "time interval committed; background refresh will retry");
+        }
         Ok(())
     }
 
@@ -305,14 +294,18 @@ impl Gateway {
         tenant: &str,
         name: &str,
     ) -> Result<(), GatewayError> {
-        let id = time_interval_cache_id(namespace, tenant, name);
-        let key = time_interval_state_key(&id);
-        self.state.delete(&key).await.map_err(GatewayError::from)?;
-        let _ = acteon_state::bump_sync_version(
-            self.state.as_ref(),
-            acteon_state::SyncDomain::TimeIntervals,
-        )
-        .await;
+        if let Some(observed) =
+            acteon_state::schedules::load_interval(self.state.as_ref(), namespace, tenant, name)
+                .await?
+            && !acteon_state::schedules::delete_observed(self.state.as_ref(), &observed).await?
+        {
+            return Err(GatewayError::Configuration(
+                "time interval changed during deletion; retry".into(),
+            ));
+        }
+        if let Err(error) = self.load_time_intervals_from_state_store().await {
+            warn!(%error, "time interval deleted; background refresh will retry");
+        }
         Ok(())
     }
 
@@ -327,16 +320,11 @@ impl Gateway {
         tenant: &str,
         name: &str,
     ) -> Result<Option<TimeInterval>, GatewayError> {
-        let id = time_interval_cache_id(namespace, tenant, name);
-        let key = time_interval_state_key(&id);
-        match self.state.get(&key).await.map_err(GatewayError::from)? {
-            Some(value) => serde_json::from_str::<TimeInterval>(&value)
-                .map(Some)
-                .map_err(|e| {
-                    GatewayError::Configuration(format!("time interval parse failed: {e}"))
-                }),
-            None => Ok(None),
-        }
+        Ok(
+            acteon_state::schedules::load_interval(self.state.as_ref(), namespace, tenant, name)
+                .await?
+                .map(|observed| observed.value().clone()),
+        )
     }
 
     /// List all time intervals in the cache, optionally filtered.

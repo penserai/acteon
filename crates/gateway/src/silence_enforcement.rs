@@ -31,7 +31,7 @@ fn silence_tenant_covers(silence_tenant: &str, action_tenant: &str) -> bool {
         && action_tenant.starts_with(silence_tenant)
         && action_tenant.as_bytes()[silence_tenant.len()] == b'.'
 }
-use acteon_state::{KeyKind, StateKey};
+use acteon_state::KeyKind;
 
 use crate::error::GatewayError;
 use crate::gateway::Gateway;
@@ -133,14 +133,6 @@ fn matcher_matches_with_cache(
     }
 }
 
-/// Key prefix used for silence state-store entries.
-///
-/// Layout: `silence:{silence_id}` under a shared system namespace so that
-/// the reaper can `scan_keys_by_kind(Silence)` to enumerate all silences.
-fn silence_state_key(id: &str) -> StateKey {
-    StateKey::new("_system", "_silences", KeyKind::Silence, id)
-}
-
 /// Best-effort label extractor from an action's metadata.
 fn action_labels(metadata: &ActionMetadata) -> &HashMap<String, String> {
     &metadata.labels
@@ -217,10 +209,9 @@ impl Gateway {
         None
     }
 
-    /// Insert or replace a silence in the in-memory cache.
-    ///
-    /// Callers are responsible for persisting the underlying silence to
-    /// the state store; this method only updates the cache.
+    /// Register an authoritative in-process silence definition. It survives
+    /// distributed refreshes and overrides the same scoped silence ID.
+    /// Use `persist_silence` for shared state; do not follow it with this method.
     ///
     /// # Errors
     ///
@@ -228,23 +219,28 @@ impl Gateway {
     pub fn upsert_silence_cache(&self, silence: Silence) -> Result<(), String> {
         let cached = CachedSilence::new(silence)?;
         let namespace = cached.silence.namespace.clone();
-        let mut silences = self.configuration.silences.write();
-        let list = silences.entry(namespace).or_default();
-        // Remove any existing entry with the same ID, then push the new one.
-        list.retain(|s| s.silence.id != cached.silence.id);
-        list.push(cached);
+        self.configuration.silences.edit_local(|silences| {
+            let list = silences.entry(namespace).or_default();
+            // Local identity includes the exact tenant, just as composition does.
+            list.retain(|s| {
+                s.silence.id != cached.silence.id || s.silence.tenant != cached.silence.tenant
+            });
+            list.push(cached);
+        });
         Ok(())
     }
 
-    /// Remove a silence from the in-memory cache by ID.
-    pub fn remove_silence_cache(&self, namespace: &str, _tenant: &str, silence_id: &str) {
-        let mut silences = self.configuration.silences.write();
-        if let Some(list) = silences.get_mut(namespace) {
-            list.retain(|s| s.silence.id != silence_id);
-            if list.is_empty() {
-                silences.remove(namespace);
+    /// Remove a local definition by exact scope and ID. A durable definition,
+    /// if present, becomes visible again; persisted state is not deleted.
+    pub fn remove_silence_cache(&self, namespace: &str, tenant: &str, silence_id: &str) {
+        self.configuration.silences.edit_local(|silences| {
+            if let Some(list) = silences.get_mut(namespace) {
+                list.retain(|s| s.silence.id != silence_id || s.silence.tenant != tenant);
+                if list.is_empty() {
+                    silences.remove(namespace);
+                }
             }
-        }
+        });
     }
 
     /// Load all silences from the state store into the in-memory cache.
@@ -302,20 +298,37 @@ impl Gateway {
     ///
     /// Returns an error if JSON serialization or the state store write fails.
     pub async fn persist_silence(&self, silence: &Silence) -> Result<(), GatewayError> {
-        let key = silence_state_key(&silence.id);
-        let value = serde_json::to_string(silence)
-            .map_err(|e| GatewayError::Configuration(format!("silence serialize failed: {e}")))?;
-        self.state
-            .set(&key, &value, None)
-            .await
-            .map_err(GatewayError::from)?;
-        // Data committed; bump the sync version so peer nodes refresh their
-        // silence caches (issue: poll→reactive sync). Best-effort.
-        let _ = acteon_state::bump_sync_version(
+        acteon_state::schedules::upsert(self.state.as_ref(), silence).await?;
+        if let Err(error) = self.load_silences_from_state_store().await {
+            warn!(%error, "silence committed; background refresh will retry");
+        }
+        Ok(())
+    }
+
+    /// Soft-expire a durable silence and refresh the composed snapshot.
+    /// Retains its original start, creator and audit identity, including when
+    /// the silence has not started yet.
+    ///
+    /// # Errors
+    /// Returns an error on missing state, concurrent replacement or storage failure.
+    pub async fn expire_silence(&self, silence_id: &str) -> Result<(), GatewayError> {
+        let observed = acteon_state::schedules::load_silence(self.state.as_ref(), silence_id)
+            .await?
+            .ok_or_else(|| GatewayError::Configuration("silence not found".into()))?;
+        if !acteon_state::schedules::expire_silence(
             self.state.as_ref(),
-            acteon_state::SyncDomain::Silences,
+            &observed,
+            self.clock.now(),
         )
-        .await;
+        .await?
+        {
+            return Err(GatewayError::Configuration(
+                "silence changed during expiration; retry".into(),
+            ));
+        }
+        if let Err(error) = self.load_silences_from_state_store().await {
+            warn!(%error, "silence expired; background refresh will retry");
+        }
         Ok(())
     }
 
@@ -325,13 +338,17 @@ impl Gateway {
     ///
     /// Returns an error if the state store delete fails.
     pub async fn delete_silence(&self, silence_id: &str) -> Result<(), GatewayError> {
-        let key = silence_state_key(silence_id);
-        self.state.delete(&key).await.map_err(GatewayError::from)?;
-        let _ = acteon_state::bump_sync_version(
-            self.state.as_ref(),
-            acteon_state::SyncDomain::Silences,
-        )
-        .await;
+        if let Some(observed) =
+            acteon_state::schedules::load_silence(self.state.as_ref(), silence_id).await?
+            && !acteon_state::schedules::delete_observed(self.state.as_ref(), &observed).await?
+        {
+            return Err(GatewayError::Configuration(
+                "silence changed during deletion; retry".into(),
+            ));
+        }
+        if let Err(error) = self.load_silences_from_state_store().await {
+            warn!(%error, "silence deleted; background refresh will retry");
+        }
         Ok(())
     }
 
@@ -341,13 +358,11 @@ impl Gateway {
     ///
     /// Returns an error if the state store read or JSON parsing fails.
     pub async fn get_silence(&self, silence_id: &str) -> Result<Option<Silence>, GatewayError> {
-        let key = silence_state_key(silence_id);
-        match self.state.get(&key).await.map_err(GatewayError::from)? {
-            Some(value) => serde_json::from_str::<Silence>(&value)
-                .map(Some)
-                .map_err(|e| GatewayError::Configuration(format!("silence parse failed: {e}"))),
-            None => Ok(None),
-        }
+        Ok(
+            acteon_state::schedules::load_silence(self.state.as_ref(), silence_id)
+                .await?
+                .map(|observed| observed.value().clone()),
+        )
     }
 
     /// List silences in the in-memory cache, optionally filtered by

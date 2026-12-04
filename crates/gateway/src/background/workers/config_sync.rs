@@ -137,7 +137,7 @@ impl BackgroundProcessor {
     }
 }
 
-async fn scan_cache<T: Send + Sync>(
+async fn scan_cache<T: crate::sync_state::ConfigurationValue + Send + Sync>(
     state: &dyn acteon_state::StateStore,
     cache: &crate::sync_state::Revisioned<T>,
     progress: &mut CacheSyncProgress,

@@ -535,6 +535,7 @@ impl GatewayBuilder {
     ///
     /// Templates are stored in a nested map keyed by `(namespace, tenant)` → `name`.
     /// Duplicate names for the same scope replace the previous template.
+    /// These are local definitions that override durable records and survive sync.
     #[must_use]
     pub fn template(mut self, template: acteon_core::Template) -> Self {
         let scope = (template.namespace.clone(), template.tenant.clone());
@@ -549,6 +550,7 @@ impl GatewayBuilder {
     ///
     /// Profiles are stored in a nested map keyed by `(namespace, tenant)` → `name`.
     /// Duplicate names for the same scope replace the previous profile.
+    /// These are local definitions that override durable records and survive sync.
     #[must_use]
     pub fn template_profile(mut self, profile: acteon_core::TemplateProfile) -> Self {
         let scope = (profile.namespace.clone(), profile.tenant.clone());
@@ -580,20 +582,17 @@ impl GatewayBuilder {
         self
     }
 
-    /// Seed the gateway silence cache with a set of silences.
-    ///
-    /// In production, silences are also loaded from the state store at
-    /// startup via [`Gateway::load_silences_from_state_store`](crate::Gateway::load_silences_from_state_store).
-    /// This setter is primarily for tests and for initial bootstrapping.
+    /// Configure local silences. They survive distributed refreshes and override
+    /// durable definitions with the same scope and ID. For shared configuration,
+    /// use the durable mutation API instead of registering local definitions.
     #[must_use]
     pub fn silences(mut self, silences: Vec<acteon_core::Silence>) -> Self {
         self.silences = silences;
         self
     }
 
-    /// Seed the gateway with a list of time intervals. In production these
-    /// are also loaded from the state store at startup via
-    /// [`Gateway::load_time_intervals_from_state_store`](crate::Gateway::load_time_intervals_from_state_store).
+    /// Configure local time intervals. They survive distributed refreshes and
+    /// override durable definitions with the same scope and name.
     #[must_use]
     pub fn time_intervals(mut self, intervals: Vec<acteon_core::TimeInterval>) -> Self {
         self.time_intervals = intervals;

@@ -236,9 +236,11 @@ acteon audit list --outcome silenced --from 2026-04-10T00:00:00Z
 ## HA / distributed deployments
 
 Silences are eventually consistent across gateway instances. When an
-operator creates a silence via one instance, the change is visible on
-that instance immediately and propagates to peer instances via a
-background sync task that rebuilds the cache from the state store.
+operator creates a silence via one instance, the server commits the record and
+its publication revision in one atomic transaction, then refreshes that
+instance's complete snapshot. A failed refresh leaves the durable commit intact
+and the background task retries. Peer instances refresh through the same
+revision-fenced synchronization path.
 
 Each silence write bumps a durable sync-version counter, and the
 background task only rebuilds the cache when that counter has changed
@@ -253,6 +255,19 @@ discards the scan and retries on a later tick. This prevents an older scan from
 restoring an expired silence or overwriting a newly accepted local change.
 Storage/version-read failures preserve the current cache.
 
+Concurrent updates reload and reauthorize the latest record before reapplying
+the requested fields. Expiration uses the same conditional mutation fence, so a
+stale request cannot overwrite a recreated silence in another scope. Repeated
+contention returns 409. Expiring a future-start silence preserves its original
+start, creator and identity while making its time window inactive. Upgrade all
+writers before relying on atomic publication and conditional mutation guarantees.
+
+In embedded Rust applications, `GatewayBuilder::silences` and
+`upsert_silence_cache` register authoritative local definitions. They survive
+refreshes and override the same scoped ID; removing a local definition reveals
+any durable definition underneath it. To share changes between instances, use
+`persist_silence` or `expire_silence` without adding a separate cache patch.
+
 | Setting | Default | Description |
 |---|---|---|
 | `background.enable_silence_sync` | `true` | Enable periodic silence cache refresh from the state store |
@@ -261,8 +276,8 @@ Storage/version-read failures preserve the current cache.
 For production HA deployments, leave `enable_silence_sync` enabled.
 The 10-second interval controls when refresh work starts. Large scans span
 multiple bounded turns; concurrent edits and storage failures can delay
-publication. A failed version bump is repaired by a periodic full reconciliation
-(every 60 sync attempts). The interval is therefore not a propagation deadline.
+publication. Periodic full reconciliation (every 60 sync attempts) also detects
+legacy or out-of-band writes. The interval is not a propagation deadline.
 Disabling sync is only appropriate for single-instance deployments.
 
 ## Simulation example

@@ -789,3 +789,12 @@ applies an older per-record cache patch. Propagation to other gateways is eventu
 bounded scans may span several turns, changed versions cause a retry, and
 periodic reconciliation recovers missed notifications. Durable mutation checks
 do not depend on a replica's cache freshness.
+
+For embedded Rust applications, builder templates/profiles and the local
+`set_template` / `set_template_profile` methods are authoritative definitions.
+Refreshes compose persisted state with these local overrides under the same
+snapshot lock. Local definitions survive empty or changed distributed snapshots
+and override the same scope and name. Removing a local definition reveals the
+durable value again; it does not delete persisted state. Server CRUD and static
+reloads use the durable mutation service and complete snapshot refresh instead
+of registering local overrides.

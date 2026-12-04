@@ -75,19 +75,20 @@ impl Gateway {
             .collect()
     }
 
-    /// Add or replace a template in the nested map.
+    /// Add or replace an authoritative local template. It survives distributed
+    /// refreshes and overrides the same scoped name without changing persistence.
     pub fn set_template(&self, template: acteon_core::Template) {
         let scope = (template.namespace.clone(), template.tenant.clone());
-        self.configuration
-            .templates
-            .write()
-            .templates
-            .entry(scope)
-            .or_default()
-            .insert(template.name.clone(), template);
+        self.configuration.templates.edit_local(|catalog| {
+            catalog
+                .templates
+                .entry(scope)
+                .or_default()
+                .insert(template.name.clone(), template);
+        });
     }
 
-    /// Remove a template by scope and name.
+    /// Remove a local template by scope and name, revealing any durable definition.
     pub fn remove_template(
         &self,
         namespace: &str,
@@ -95,14 +96,15 @@ impl Gateway {
         name: &str,
     ) -> Option<acteon_core::Template> {
         let scope = (namespace.to_owned(), tenant.to_owned());
-        let mut catalog = self.configuration.templates.write();
-        let guard = &mut catalog.templates;
-        let inner = guard.get_mut(&scope)?;
-        let removed = inner.remove(name);
-        if inner.is_empty() {
-            guard.remove(&scope);
-        }
-        removed
+        self.configuration.templates.edit_local(|catalog| {
+            let guard = &mut catalog.templates;
+            let inner = guard.get_mut(&scope)?;
+            let removed = inner.remove(name);
+            if inner.is_empty() {
+                guard.remove(&scope);
+            }
+            removed
+        })
     }
 
     /// Check whether a template exists in a given scope — O(1).
@@ -166,19 +168,20 @@ impl Gateway {
             .and_then(|inner| inner.get(name).cloned())
     }
 
-    /// Add or replace a template profile in the nested map.
+    /// Add or replace an authoritative local profile. It survives distributed
+    /// refreshes and overrides the same scoped name without changing persistence.
     pub fn set_template_profile(&self, profile: acteon_core::TemplateProfile) {
         let scope = (profile.namespace.clone(), profile.tenant.clone());
-        self.configuration
-            .templates
-            .write()
-            .profiles
-            .entry(scope)
-            .or_default()
-            .insert(profile.name.clone(), profile);
+        self.configuration.templates.edit_local(|catalog| {
+            catalog
+                .profiles
+                .entry(scope)
+                .or_default()
+                .insert(profile.name.clone(), profile);
+        });
     }
 
-    /// Remove a template profile by scope and name.
+    /// Remove a local profile by scope and name, revealing any durable definition.
     pub fn remove_template_profile(
         &self,
         namespace: &str,
@@ -186,14 +189,15 @@ impl Gateway {
         name: &str,
     ) -> Option<acteon_core::TemplateProfile> {
         let scope = (namespace.to_owned(), tenant.to_owned());
-        let mut catalog = self.configuration.templates.write();
-        let guard = &mut catalog.profiles;
-        let inner = guard.get_mut(&scope)?;
-        let removed = inner.remove(name);
-        if inner.is_empty() {
-            guard.remove(&scope);
-        }
-        removed
+        self.configuration.templates.edit_local(|catalog| {
+            let guard = &mut catalog.profiles;
+            let inner = guard.get_mut(&scope)?;
+            let removed = inner.remove(name);
+            if inner.is_empty() {
+                guard.remove(&scope);
+            }
+            removed
+        })
     }
 
     /// Get scoped templates for a namespace + tenant pair — O(1).

@@ -21,7 +21,9 @@ use crate::auth::identity::CallerIdentity;
 use crate::auth::role::Permission;
 
 use super::AppState;
+use super::schedule_mutations;
 use super::schemas::ErrorResponse;
+use acteon_state::schedules;
 
 // ---------------------------------------------------------------------------
 // Request / response types
@@ -182,6 +184,7 @@ fn silence_to_response(silence: &Silence, now: DateTime<Utc>) -> SilenceResponse
     request_body(content = CreateSilenceRequest, description = "Silence definition"),
     responses(
         (status = 201, description = "Silence created", body = SilenceResponse),
+        (status = 409, description = "Concurrent schedule mutation", body = ErrorResponse),
         (status = 400, description = "Validation error", body = ErrorResponse),
         (status = 403, description = "Caller not authorized for this tenant", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
@@ -267,12 +270,10 @@ pub async fn create_silence(
     }
 
     let gw = state.gateway.as_ref();
-    if let Err(e) = gw.persist_silence(&silence).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    if let Err(error) = schedules::create(gw.state_store().as_ref(), &silence).await {
+        return schedule_mutations::error(error);
     }
-    if let Err(e) = gw.upsert_silence_cache(silence.clone()) {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e);
-    }
+    schedule_mutations::refresh_silences(gw).await;
 
     info!(silence_id = %silence.id, namespace = %silence.namespace, tenant = %silence.tenant, "silence created");
     (
@@ -409,6 +410,7 @@ pub async fn get_silence(
     request_body(content = UpdateSilenceRequest, description = "Partial update"),
     responses(
         (status = 200, description = "Updated silence", body = SilenceResponse),
+        (status = 409, description = "Concurrent schedule mutation", body = ErrorResponse),
         (status = 400, description = "Validation error", body = ErrorResponse),
         (status = 403, description = "Caller not authorized", body = ErrorResponse),
         (status = 404, description = "Silence not found", body = ErrorResponse),
@@ -428,48 +430,45 @@ pub async fn update_silence(
     }
 
     let gw = state.gateway.as_ref();
-    let mut silence = match gw.get_silence(&id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return error_response(StatusCode::NOT_FOUND, &format!("silence not found: {id}"));
+    let store = gw.state_store().as_ref();
+    for _ in 0..8 {
+        let observed = match schedules::load_silence(store, &id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "silence not found"),
+            Err(error) => return schedule_mutations::error(error),
+        };
+        if !identity.can_manage_scope(&observed.value().tenant, &observed.value().namespace) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden: no grant covers this silence",
+            );
         }
-        Err(e) => {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        let mut silence = observed.value().clone();
+        if let Some(end) = req.ends_at {
+            silence.ends_at = end;
         }
-    };
-
-    if !identity.can_manage_scope(&silence.tenant, &silence.namespace) {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden: no grant covers this silence",
-        );
+        if let Some(comment) = &req.comment {
+            silence.comment.clone_from(comment);
+        }
+        silence.updated_at = Utc::now();
+        match schedules::replace_observed(store, &observed, &silence).await {
+            Ok(false) => {}
+            Err(error) => return schedule_mutations::error(error),
+            Ok(true) => {
+                schedule_mutations::refresh_silences(gw).await;
+                info!(silence_id = %id, "silence updated");
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!(silence_to_response(&silence, Utc::now()))),
+                )
+                    .into_response();
+            }
+        }
     }
-
-    if let Some(end) = req.ends_at {
-        silence.ends_at = end;
-    }
-    if let Some(comment) = req.comment {
-        silence.comment = comment;
-    }
-    silence.updated_at = Utc::now();
-
-    if let Err(e) = silence.validate() {
-        return error_response(StatusCode::BAD_REQUEST, &e);
-    }
-
-    if let Err(e) = gw.persist_silence(&silence).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    if let Err(e) = gw.upsert_silence_cache(silence.clone()) {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e);
-    }
-
-    info!(silence_id = %id, "silence updated");
-    (
-        StatusCode::OK,
-        Json(serde_json::json!(silence_to_response(&silence, Utc::now()))),
+    error_response(
+        StatusCode::CONFLICT,
+        "silence changed repeatedly; retry the request",
     )
-        .into_response()
 }
 
 /// `DELETE /v1/silences/{id}` -- expire a silence immediately (soft).
@@ -478,10 +477,11 @@ pub async fn update_silence(
     path = "/v1/silences/{id}",
     tag = "Silences",
     summary = "Expire a silence",
-    description = "Soft-expires the silence by setting `ends_at = now` and persisting. The record itself is NOT deleted, so audit references to the silence ID remain resolvable via `GET /v1/silences/{id}` and `GET /v1/silences?include_expired=true`. Matching dispatches immediately stop being silenced because the cache entry is removed and `is_active_at` now returns false. A background reaper (Phase 1.5) will eventually purge tombstoned records after their retention window.",
+    description = "Soft-expires the silence by atomically publishing `ends_at = now` and its revision, then refreshing the local snapshot. The record remains resolvable via `GET /v1/silences/{id}` and `GET /v1/silences?include_expired=true`, preserving its original identity, start time and audit fields. The expired record is inactive, including when its original start time is in the future. Other replicas observe the publication during configuration sync.",
     params(("id" = String, Path, description = "Silence ID")),
     responses(
         (status = 204, description = "Silence expired"),
+        (status = 409, description = "Concurrent schedule mutation", body = ErrorResponse),
         (status = 403, description = "Caller not authorized", body = ErrorResponse),
         (status = 404, description = "Silence not found", body = ErrorResponse),
     )
@@ -499,40 +499,33 @@ pub async fn delete_silence(
     }
 
     let gw = state.gateway.as_ref();
-    let mut silence = match gw.get_silence(&id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return error_response(StatusCode::NOT_FOUND, &format!("silence not found: {id}"));
+    let store = gw.state_store().as_ref();
+    for _ in 0..8 {
+        let observed = match schedules::load_silence(store, &id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "silence not found"),
+            Err(error) => return schedule_mutations::error(error),
+        };
+        if !identity.can_manage_scope(&observed.value().tenant, &observed.value().namespace) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "forbidden: no grant covers this silence",
+            );
         }
-        Err(e) => {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        match schedules::expire_silence(store, &observed, Utc::now()).await {
+            Ok(false) => {}
+            Err(error) => return schedule_mutations::error(error),
+            Ok(true) => {
+                schedule_mutations::refresh_silences(gw).await;
+                info!(silence_id = %id, "silence expired (soft)");
+                return StatusCode::NO_CONTENT.into_response();
+            }
         }
-    };
-
-    if !identity.can_manage_scope(&silence.tenant, &silence.namespace) {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden: no grant covers this silence",
-        );
     }
-
-    // Soft-expire: set ends_at = now, persist the updated record, and
-    // refresh the cache entry in place. The dispatch path ignores the
-    // entry naturally via `is_active_at`, but `list_silences?include_expired=true`
-    // and `get_silence/{id}` can still see it so audit references remain
-    // resolvable.
-    let now = Utc::now();
-    silence.ends_at = now;
-    silence.updated_at = now;
-    if let Err(e) = gw.persist_silence(&silence).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    if let Err(e) = gw.upsert_silence_cache(silence.clone()) {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e);
-    }
-
-    info!(silence_id = %id, "silence expired (soft)");
-    StatusCode::NO_CONTENT.into_response()
+    error_response(
+        StatusCode::CONFLICT,
+        "silence changed repeatedly; retry the request",
+    )
 }
 
 crate::auth::context::scoped_body!(CreateSilenceRequest);

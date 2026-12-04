@@ -25,7 +25,9 @@ use crate::auth::identity::CallerIdentity;
 use crate::auth::role::Permission;
 
 use super::AppState;
+use super::schedule_mutations;
 use super::schemas::ErrorResponse;
+use acteon_state::schedules;
 
 // ---------------------------------------------------------------------------
 // Request / response types
@@ -259,27 +261,10 @@ pub async fn create_time_interval(
 
     let gw = state.gateway.as_ref();
 
-    // Reject duplicates explicitly so create vs update stays clean.
-    match gw
-        .get_time_interval(&interval.namespace, &interval.tenant, &interval.name)
-        .await
-    {
-        Ok(Some(_)) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                &format!("time interval already exists: {}", interval.name),
-            );
-        }
-        Ok(None) => {}
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    if let Err(error) = schedules::create(gw.state_store().as_ref(), &interval).await {
+        return schedule_mutations::error(error);
     }
-
-    if let Err(e) = gw.persist_time_interval(&interval).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    if let Err(e) = gw.upsert_time_interval_cache(interval.clone()) {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e);
-    }
+    schedule_mutations::refresh_intervals(gw).await;
 
     info!(
         name = %interval.name,
@@ -420,6 +405,7 @@ pub async fn get_time_interval(
     request_body(content = UpdateTimeIntervalRequest, description = "Partial update"),
     responses(
         (status = 200, description = "Updated interval", body = TimeIntervalResponse),
+        (status = 409, description = "Concurrent schedule mutation", body = ErrorResponse),
         (status = 400, description = "Validation error", body = ErrorResponse),
         (status = 403, description = "Caller not authorized", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
@@ -443,60 +429,60 @@ pub async fn update_time_interval(
         );
     }
 
+    let ranges = match req.time_ranges {
+        Some(ranges) => match ranges
+            .into_iter()
+            .map(convert_time_range)
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(ranges) => Some(ranges),
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+        },
+        None => None,
+    };
     let gw = state.gateway.as_ref();
-    let mut interval = match gw.get_time_interval(&namespace, &tenant, &name).await {
-        Ok(Some(i)) => i,
-        Ok(None) => {
+    let store = gw.state_store().as_ref();
+    for _ in 0..8 {
+        let observed = match schedules::load_interval(store, &namespace, &tenant, &name).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "time interval not found"),
+            Err(error) => return schedule_mutations::error(error),
+        };
+        if !identity.can_manage_scope(&observed.value().tenant, &observed.value().namespace) {
             return error_response(
-                StatusCode::NOT_FOUND,
-                &format!("time interval not found: {namespace}/{tenant}/{name}"),
+                StatusCode::FORBIDDEN,
+                "forbidden: no grant covers this time interval",
             );
         }
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
-
-    if !identity.can_manage_scope(&interval.tenant, &interval.namespace) {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden: no grant covers this time interval",
-        );
-    }
-
-    if let Some(ranges) = req.time_ranges {
-        let mut converted = Vec::with_capacity(ranges.len());
-        for tr in ranges {
-            match convert_time_range(tr) {
-                Ok(r) => converted.push(r),
-                Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
+        let mut interval = observed.value().clone();
+        if let Some(ranges) = &ranges {
+            interval.time_ranges.clone_from(ranges);
+        }
+        if let Some(location) = &req.location {
+            interval.location = (!location.is_empty()).then(|| location.clone());
+        }
+        if let Some(description) = &req.description {
+            interval.description = (!description.is_empty()).then(|| description.clone());
+        }
+        interval.updated_at = Utc::now();
+        match schedules::replace_observed(store, &observed, &interval).await {
+            Ok(false) => {}
+            Err(error) => return schedule_mutations::error(error),
+            Ok(true) => {
+                schedule_mutations::refresh_intervals(gw).await;
+                info!(name = %name, "time interval updated");
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!(time_interval_to_response(&interval))),
+                )
+                    .into_response();
             }
         }
-        interval.time_ranges = converted;
     }
-    if let Some(loc) = req.location {
-        interval.location = if loc.is_empty() { None } else { Some(loc) };
-    }
-    if let Some(desc) = req.description {
-        interval.description = if desc.is_empty() { None } else { Some(desc) };
-    }
-    interval.updated_at = Utc::now();
-
-    if let Err(e) = interval.validate() {
-        return error_response(StatusCode::BAD_REQUEST, &e);
-    }
-
-    if let Err(e) = gw.persist_time_interval(&interval).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    if let Err(e) = gw.upsert_time_interval_cache(interval.clone()) {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e);
-    }
-
-    info!(name = %name, "time interval updated");
-    (
-        StatusCode::OK,
-        Json(serde_json::json!(time_interval_to_response(&interval))),
+    error_response(
+        StatusCode::CONFLICT,
+        "time interval changed repeatedly; retry the request",
     )
-        .into_response()
 }
 
 /// `DELETE /v1/time-intervals/{name}` -- delete.
@@ -511,6 +497,7 @@ pub async fn update_time_interval(
     ),
     responses(
         (status = 204, description = "Deleted"),
+        (status = 409, description = "Concurrent schedule mutation", body = ErrorResponse),
         (status = 403, description = "Caller not authorized", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
     )
@@ -533,31 +520,33 @@ pub async fn delete_time_interval(
     }
 
     let gw = state.gateway.as_ref();
-    let interval = match gw.get_time_interval(&namespace, &tenant, &name).await {
-        Ok(Some(i)) => i,
-        Ok(None) => {
+    let store = gw.state_store().as_ref();
+    for _ in 0..8 {
+        let observed = match schedules::load_interval(store, &namespace, &tenant, &name).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return error_response(StatusCode::NOT_FOUND, "time interval not found"),
+            Err(error) => return schedule_mutations::error(error),
+        };
+        if !identity.can_manage_scope(&observed.value().tenant, &observed.value().namespace) {
             return error_response(
-                StatusCode::NOT_FOUND,
-                &format!("time interval not found: {namespace}/{tenant}/{name}"),
+                StatusCode::FORBIDDEN,
+                "forbidden: no grant covers this time interval",
             );
         }
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
-
-    if !identity.can_manage_scope(&interval.tenant, &interval.namespace) {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "forbidden: no grant covers this time interval",
-        );
+        match schedules::delete_observed(store, &observed).await {
+            Ok(false) => {}
+            Err(error) => return schedule_mutations::error(error),
+            Ok(true) => {
+                schedule_mutations::refresh_intervals(gw).await;
+                info!(name = %name, "time interval deleted");
+                return StatusCode::NO_CONTENT.into_response();
+            }
+        }
     }
-
-    if let Err(e) = gw.delete_time_interval(&namespace, &tenant, &name).await {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    gw.remove_time_interval_cache(&namespace, &tenant, &name);
-
-    info!(name = %name, "time interval deleted");
-    StatusCode::NO_CONTENT.into_response()
+    error_response(
+        StatusCode::CONFLICT,
+        "time interval changed repeatedly; retry the request",
+    )
 }
 
 crate::auth::context::scoped_body!(CreateTimeIntervalRequest);
