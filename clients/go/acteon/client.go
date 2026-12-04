@@ -1142,13 +1142,28 @@ func (c *Client) CreateQuota(ctx context.Context, req *CreateQuotaRequest) (*Quo
 	return nil, &APIError{Code: errResp.Code, Message: errResp.Message, Retryable: errResp.Retryable}
 }
 
-// ListQuotas lists quota policies with optional namespace, tenant,
-// provider, and principal filters. Pass "generic" as the provider
+// ListQuotas returns the first bounded page in the credential scope.
+// Continue with ListQuotasPage even when Quotas is empty. Pass "generic" as the provider
 // filter to match only policies without a provider scope; pass a
 // provider name (e.g. "slack") to match only per-provider policies.
 // principal filters to policies scoped to a given caller.
 func (c *Client) ListQuotas(ctx context.Context, provider, principal *string) (*ListQuotasResponse, error) {
+	return c.ListQuotasPage(ctx, QuotaQuery{Provider: provider, Principal: principal})
+}
+
+// ListQuotasPage returns one page; follow NextCursor even when Quotas is empty.
+func (c *Client) ListQuotasPage(ctx context.Context, query QuotaQuery) (*ListQuotasResponse, error) {
 	params := url.Values{}
+	if query.Limit != nil {
+		params.Set("limit", strconv.Itoa(*query.Limit))
+	}
+	if query.Offset != nil {
+		params.Set("offset", strconv.Itoa(*query.Offset))
+	}
+	if query.Cursor != nil {
+		params.Set("cursor", *query.Cursor)
+	}
+	provider, principal := query.Provider, query.Principal
 
 	if provider != nil {
 		params.Set("provider", *provider)

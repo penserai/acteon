@@ -310,12 +310,49 @@ omitting `enabled` preserves enabled-by-default behavior.
 
 ### `GET /v1/quotas` -- List
 
-List all quota policies, optionally filtered by namespace and tenant.
+List one bounded candidate page in the authenticated namespace and tenant.
+`count` is the number of matching policies on this page, not a global total.
 
-**Query parameters:**
+| Parameter | Description |
+| --- | --- |
+| `provider` | Exact provider, or `generic` for policies without a provider scope |
+| `principal` | Exact caller, or `any` for policies without a fixed principal scope |
+| `limit` | Maximum candidates per page, 1..=100 (default 100) |
+| `offset` | Matching rows to skip across pages (default 0) |
+| `cursor` | Opaque continuation; keep filters, limit and offset unchanged |
 
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
+Follow `next_cursor` even when `quotas` is empty. Migration, sparse filters,
+missing canonical records and offset skipping can all produce empty pages.
+`examined` reports candidate work and `index_migration` reports index rebuilding.
+Each request reads one bounded catalog page under a two-second storage deadline;
+filters and offsets never trigger a full scan or an internal refill loop. Native
+lookahead may examine one additional row. Redis migration uses SCAN's work hint
+and reports actual examined work. Bounded migration can read the legacy global
+catalog to build scoped discovery; returned records still match the credential
+context exactly.
+
+Cursor reuse with changed filters, limits or authenticated context returns 400;
+missing grants return 403 and unavailable discovery returns 503. Continuation
+never supplies authorization. Deleted cursor rows do not break traversal, but
+new rows inserted before the cursor require a fresh traversal. Oversized legacy
+scopes remain listable: the enforcement cap of 32 policies does not truncate
+administrative discovery.
+
+Rust exposes `list_quotas_page(QuotaQuery)`; Python's sync/async `list_quotas`
+accept keyword `limit`, `offset`, `cursor`; Node's `listQuotas` accepts a third
+page-options argument; Go exposes `ListQuotasPage(ctx, QuotaQuery)`; Java adds
+`listQuotas(provider, principal, limit, offset, cursor)`. Existing first-page
+methods remain available and older-server metadata defaults are supported.
+Clients must consume continuation when talking to the upgraded server; an old
+caller that ignores it sees only the first bounded page.
+
+CLI `quotas list` and both MCP quota list entry points accept limit/offset/cursor
+alongside provider/principal. The admin UI offers previous/next/restart, handles
+repeated migration cursors, and resets pagination when either filter or the
+credential changes. `cargo run -p acteon-simulation --example quota_pagination`
+demonstrates bounded traversal against `ACTEON_URL`, with optional
+`ACTEON_API_KEY`, `ACTEON_QUOTA_PROVIDER` and `ACTEON_QUOTA_PRINCIPAL`. It limits
+itself to 100 requests and reports `ACTEON_QUOTA_CURSOR` for continuation.
 
 **Response (200):**
 
@@ -330,11 +367,17 @@ List all quota policies, optionally filtered by namespace and tenant.
       "window": "daily",
       "overage_behavior": "block",
       "enabled": true,
+      "per_principal": false,
       "description": "Acme daily limit",
       "created_at": "2026-02-10T12:00:00Z",
+      "updated_at": "2026-02-10T12:00:00Z",
       "labels": {"tier": "premium"}
     }
-  ]
+  ],
+  "count": 1,
+  "next_cursor": null,
+  "examined": 1,
+  "index_migration": false
 }
 ```
 
@@ -560,7 +603,6 @@ curl -X DELETE "http://localhost:8080/v1/quotas/q-001"
 - **Identifier character set**: `namespace`, `tenant`, and `provider` identifiers must not contain `:` (the state-key separator) or ASCII control characters, and must be ≤128 bytes. This prevents cross-tenant counter-key collisions.
 - **Counter updates**: Each counter increment is atomic in the state backend. Multi-policy rollback uses best-effort compensating decrements, as described below.
 - **Hot-key contention on the generic counter**: Every dispatch for a tenant hits the single `*` (generic) counter key. In very high-throughput scenarios this can become a bottleneck in the state backend. Sharded counters are a planned follow-up — open an issue if you hit this limit in practice.
-- **`list_quotas` full scan**: The list endpoint currently scans every quota record and filters in-memory. For deployments with thousands of policies, the endpoint will become slow or timeout. A secondary index for filtered lookups is planned.
 - **Ghost consumption on rollback failure**: When a Block outcome fires, the gateway rolls back every counter it just incremented using best-effort compensating decrements. If a decrement fails (state store blip), the counter stays slightly inflated — the tenant may be blocked marginally earlier than their actual usage warrants. Reconciliation is handled implicitly by window expiry.
 - **No per-action-type quotas**: Quotas apply to all action types within a namespace:tenant scope. Use rules for action-type-level control.
 - **Window granularity**: The minimum effective window is determined by the state backend's TTL precision (typically 1 second).

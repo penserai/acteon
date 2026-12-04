@@ -431,6 +431,12 @@ pub struct ListQuotasParams {
     /// match only policies scoped to that caller.
     #[serde(default)]
     pub principal: Option<String>,
+    /// Candidate page size (1..=100); keep unchanged with cursor.
+    pub limit: Option<usize>,
+    /// Matching rows to skip across pages; keep unchanged with cursor.
+    pub offset: Option<usize>,
+    /// Follow continuation even on empty pages; preserve all filters.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -601,6 +607,12 @@ pub struct ManageQuotasParams {
     /// JSON data for create or update operations.
     #[serde(default)]
     pub data: Option<serde_json::Value>,
+    /// Candidate page size (1..=100); keep unchanged with cursor.
+    pub limit: Option<usize>,
+    /// Matching rows to skip across pages; keep unchanged with cursor.
+    pub offset: Option<usize>,
+    /// Follow continuation even on empty pages; preserve all filters.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1345,14 +1357,22 @@ impl ActeonMcpServer {
     }
 
     /// List tenant quotas.
-    #[tool(description = "List action quotas for tenants.")]
+    #[tool(
+        description = "List one bounded quota page in the credential scope. Follow next_cursor even on empty pages, preserving provider, principal, limit and offset."
+    )]
     async fn list_quotas(
         &self,
         Parameters(p): Parameters<ListQuotasParams>,
     ) -> Result<CallToolResult, McpError> {
         match self
             .ops
-            .list_quotas(p.provider.as_deref(), p.principal.as_deref())
+            .list_quotas_page(&acteon_ops::acteon_client::QuotaQuery {
+                provider: p.provider,
+                principal: p.principal,
+                limit: p.limit,
+                offset: p.offset,
+                cursor: p.cursor,
+            })
             .await
         {
             Ok(resp) => {
@@ -1617,7 +1637,7 @@ impl ActeonMcpServer {
 
     /// Manage quota policies (CRUD + usage).
     #[tool(
-        description = "Manage quota policies. Actions: list, get, create, update, delete, usage. id for get/update/delete/usage; data JSON for create/update."
+        description = "Manage quota policies. Actions: list, get, create, update, delete, usage. id for get/update/delete/usage; data JSON for create/update. For list, follow next_cursor even on empty pages, preserving provider, principal, limit and offset."
     )]
     async fn manage_quotas(
         &self,
@@ -1627,7 +1647,13 @@ impl ActeonMcpServer {
             "list" => {
                 match self
                     .ops
-                    .list_quotas(p.provider.as_deref(), p.principal.as_deref())
+                    .list_quotas_page(&acteon_ops::acteon_client::QuotaQuery {
+                        provider: p.provider,
+                        principal: p.principal,
+                        limit: p.limit,
+                        offset: p.offset,
+                        cursor: p.cursor,
+                    })
                     .await
                 {
                     Ok(resp) => {

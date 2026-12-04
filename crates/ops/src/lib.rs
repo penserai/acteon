@@ -453,6 +453,14 @@ impl OpsClient {
         Ok(self.inner.list_quotas(provider, principal).await?)
     }
 
+    /// Continue bounded quota discovery, including empty filtered/migration pages.
+    pub async fn list_quotas_page(
+        &self,
+        query: &acteon_client::QuotaQuery,
+    ) -> Result<ListQuotasResponse, OpsError> {
+        Ok(self.inner.list_quotas_page(query).await?)
+    }
+
     /// Get a quota policy by ID.
     pub async fn get_quota(&self, id: &str) -> Result<Option<QuotaPolicy>, OpsError> {
         Ok(self.inner.get_quota(id).await?)

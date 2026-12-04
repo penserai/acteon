@@ -126,8 +126,32 @@ pub struct QuotaPolicy {
 pub struct ListQuotasResponse {
     /// List of quota policies.
     pub quotas: Vec<QuotaPolicy>,
-    /// Total count of results.
+    /// Matching rows on this page, not a global total.
     pub count: usize,
+    /// Continue even on empty pages; absent/null ends traversal.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// Candidates examined by this request.
+    #[serde(default)]
+    pub examined: usize,
+    /// Discovery is rebuilding its index.
+    #[serde(default)]
+    pub index_migration: bool,
+}
+
+/// Bounded quota discovery; keep filters, limit and offset unchanged with a cursor.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct QuotaQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 /// Current usage statistics for a quota.
@@ -266,7 +290,8 @@ impl ActeonClient {
         }
     }
 
-    /// List quota policies filtered by provider and principal within the
+    /// First bounded quota page; continue with `list_quotas_page` even when empty.
+    /// Filtered by provider and principal within the
     /// authenticated credential context. Pass `Some("generic")`
     /// as `provider` to match only policies without a provider
     /// scope, or a provider name for that provider. Pass
@@ -278,19 +303,21 @@ impl ActeonClient {
         provider: Option<&str>,
         principal: Option<&str>,
     ) -> Result<ListQuotasResponse, Error> {
-        let url = format!("{}/v1/quotas", self.base_url);
+        self.list_quotas_page(&QuotaQuery {
+            provider: provider.map(str::to_owned),
+            principal: principal.map(str::to_owned),
+            ..QuotaQuery::default()
+        })
+        .await
+    }
 
-        let mut query: Vec<(&str, &str)> = Vec::new();
-        if let Some(p) = provider {
-            query.push(("provider", p));
-        }
-        if let Some(pn) = principal {
-            query.push(("principal", pn));
-        }
+    /// Fetch one bounded page; follow `next_cursor` even when quotas is empty.
+    pub async fn list_quotas_page(&self, query: &QuotaQuery) -> Result<ListQuotasResponse, Error> {
+        let url = format!("{}/v1/quotas", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
-            .query(&query)
+            .query(query)
             .send()
             .await
             .map_err(|e| Error::Connection(e.to_string()))?;

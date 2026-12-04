@@ -1497,12 +1497,18 @@ class ListQuotasResponse:
 
     quotas: list[QuotaPolicy]
     count: int
+    next_cursor: str | None = None
+    examined: int = 0
+    index_migration: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ListQuotasResponse":
         return cls(
             quotas=[QuotaPolicy.from_dict(q) for q in data["quotas"]],
             count=data["count"],
+            next_cursor=data.get("next_cursor"),
+            examined=data.get("examined", 0),
+            index_migration=data.get("index_migration", False),
         )
 
 
