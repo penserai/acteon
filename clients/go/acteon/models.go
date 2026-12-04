@@ -1574,10 +1574,21 @@ type UpdateTemplateRequest struct {
 	Labels      map[string]string `json:"labels,omitempty"`
 }
 
+// TemplateQuery pages template and profile discovery. Preserve limit and offset
+// when following NextCursor, including after an empty page.
+type TemplateQuery struct {
+	Limit  *int
+	Offset *int
+	Cursor *string
+}
+
 // ListTemplatesResponse is the response from listing templates.
 type ListTemplatesResponse struct {
-	Templates []TemplateInfo `json:"templates"`
-	Count     int            `json:"count"`
+	Templates      []TemplateInfo `json:"templates"`
+	Count          int            `json:"count"`
+	NextCursor     *string        `json:"next_cursor,omitempty"`
+	Examined       int            `json:"examined"`
+	IndexMigration bool           `json:"index_migration"`
 }
 
 // TemplateProfileField represents a field in a template profile.
@@ -1616,8 +1627,11 @@ type UpdateProfileRequest struct {
 
 // ListProfilesResponse is the response from listing template profiles.
 type ListProfilesResponse struct {
-	Profiles []TemplateProfileInfo `json:"profiles"`
-	Count    int                   `json:"count"`
+	Profiles       []TemplateProfileInfo `json:"profiles"`
+	Count          int                   `json:"count"`
+	NextCursor     *string               `json:"next_cursor,omitempty"`
+	Examined       int                   `json:"examined"`
+	IndexMigration bool                  `json:"index_migration"`
 }
 
 // RenderPreviewRequest is the request to render a template profile with payload data.

@@ -17,7 +17,17 @@ pub struct TemplatesArgs {
 #[derive(Subcommand, Debug)]
 pub enum TemplatesCommand {
     /// List templates.
-    List {},
+    List {
+        /// Maximum results per page (1..=100).
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Results to skip across pages; keep unchanged with cursor.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Continue even after an empty page.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Get a template by ID.
     Get {
         /// Template ID.
@@ -61,7 +71,17 @@ pub struct ProfilesArgs {
 #[derive(Subcommand, Debug)]
 pub enum ProfilesCommand {
     /// List template profiles.
-    List {},
+    List {
+        /// Maximum results per page (1..=100).
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Results to skip across pages; keep unchanged with cursor.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Continue even after an empty page.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Get a template profile by ID.
     Get {
         /// Profile ID.
@@ -104,14 +124,32 @@ pub async fn run(
     format: &OutputFormat,
 ) -> anyhow::Result<()> {
     match &args.command {
-        TemplatesCommand::List {} => {
-            let resp = ops.list_templates().await?;
+        TemplatesCommand::List {
+            limit,
+            offset,
+            cursor,
+        } => {
+            let resp = ops
+                .list_templates_page(&acteon_ops::acteon_client::TemplateQuery {
+                    limit: Some(*limit),
+                    offset: Some(*offset),
+                    cursor: cursor.clone(),
+                })
+                .await?;
             match format {
                 OutputFormat::Json => {
                     info!("{}", serde_json::to_string_pretty(&resp)?);
                 }
                 OutputFormat::Text => {
-                    info!(count = resp.count, "Templates");
+                    info!(
+                        count = resp.count,
+                        examined = resp.examined,
+                        index_migration = resp.index_migration,
+                        "Templates page"
+                    );
+                    if let Some(cursor) = &resp.next_cursor {
+                        info!(cursor = %cursor, "Continue with --cursor, preserving --limit and --offset");
+                    }
                     for t in &resp.templates {
                         let desc = t.description.as_deref().unwrap_or("");
                         info!(
@@ -208,14 +246,32 @@ async fn run_profiles(
     format: &OutputFormat,
 ) -> anyhow::Result<()> {
     match &args.command {
-        ProfilesCommand::List {} => {
-            let resp = ops.list_profiles().await?;
+        ProfilesCommand::List {
+            limit,
+            offset,
+            cursor,
+        } => {
+            let resp = ops
+                .list_profiles_page(&acteon_ops::acteon_client::TemplateQuery {
+                    limit: Some(*limit),
+                    offset: Some(*offset),
+                    cursor: cursor.clone(),
+                })
+                .await?;
             match format {
                 OutputFormat::Json => {
                     info!("{}", serde_json::to_string_pretty(&resp)?);
                 }
                 OutputFormat::Text => {
-                    info!(count = resp.count, "Profiles");
+                    info!(
+                        count = resp.count,
+                        examined = resp.examined,
+                        index_migration = resp.index_migration,
+                        "Profiles page"
+                    );
+                    if let Some(cursor) = &resp.next_cursor {
+                        info!(cursor = %cursor, "Continue with --cursor, preserving --limit and --offset");
+                    }
                     for p in &resp.profiles {
                         let desc = p.description.as_deref().unwrap_or("");
                         info!(

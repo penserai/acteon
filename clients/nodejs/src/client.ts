@@ -2042,8 +2042,11 @@ export class ActeonClient {
   /**
    * List payload templates.
    */
-  async listTemplates(): Promise<ListTemplatesResponse> {
+  async listTemplates(page: { limit?: number; offset?: number; cursor?: string } = {}): Promise<ListTemplatesResponse> {
     const params = new URLSearchParams();
+    if (page.limit !== undefined) params.set("limit", String(page.limit));
+    if (page.offset !== undefined) params.set("offset", String(page.offset));
+    if (page.cursor !== undefined) params.set("cursor", page.cursor);
 
     const response = await this.request("GET", "/v1/templates", { params: params.toString() ? params : undefined });
 
@@ -2133,8 +2136,11 @@ export class ActeonClient {
   /**
    * List template profiles.
    */
-  async listProfiles(): Promise<ListProfilesResponse> {
+  async listProfiles(page: { limit?: number; offset?: number; cursor?: string } = {}): Promise<ListProfilesResponse> {
     const params = new URLSearchParams();
+    if (page.limit !== undefined) params.set("limit", String(page.limit));
+    if (page.offset !== undefined) params.set("offset", String(page.offset));
+    if (page.cursor !== undefined) params.set("cursor", page.cursor);
 
     const response = await this.request("GET", "/v1/templates/profiles", { params: params.toString() ? params : undefined });
 

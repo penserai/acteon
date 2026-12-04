@@ -1758,7 +1758,21 @@ func (c *Client) CreateTemplate(ctx context.Context, req *CreateTemplateRequest)
 
 // ListTemplates lists payload templates with optional namespace and tenant filters.
 func (c *Client) ListTemplates(ctx context.Context) (*ListTemplatesResponse, error) {
+	return c.ListTemplatesPage(ctx, TemplateQuery{})
+}
+
+// ListTemplatesPage fetches one page; continue even after empty pages.
+func (c *Client) ListTemplatesPage(ctx context.Context, query TemplateQuery) (*ListTemplatesResponse, error) {
 	params := url.Values{}
+	if query.Limit != nil {
+		params.Set("limit", strconv.Itoa(*query.Limit))
+	}
+	if query.Offset != nil {
+		params.Set("offset", strconv.Itoa(*query.Offset))
+	}
+	if query.Cursor != nil {
+		params.Set("cursor", *query.Cursor)
+	}
 
 	path := "/v1/templates"
 	if len(params) > 0 {
@@ -1888,7 +1902,21 @@ func (c *Client) CreateProfile(ctx context.Context, req *CreateProfileRequest) (
 
 // ListProfiles lists template profiles with optional namespace and tenant filters.
 func (c *Client) ListProfiles(ctx context.Context) (*ListProfilesResponse, error) {
+	return c.ListProfilesPage(ctx, TemplateQuery{})
+}
+
+// ListProfilesPage fetches one page; continue even after empty pages.
+func (c *Client) ListProfilesPage(ctx context.Context, query TemplateQuery) (*ListProfilesResponse, error) {
 	params := url.Values{}
+	if query.Limit != nil {
+		params.Set("limit", strconv.Itoa(*query.Limit))
+	}
+	if query.Offset != nil {
+		params.Set("offset", strconv.Itoa(*query.Offset))
+	}
+	if query.Cursor != nil {
+		params.Set("cursor", *query.Cursor)
+	}
 
 	path := "/v1/templates/profiles"
 	if len(params) > 0 {

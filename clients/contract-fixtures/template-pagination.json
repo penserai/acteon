@@ -1,0 +1,67 @@
+{
+  "templates": {
+    "empty_page": {
+      "templates": [],
+      "count": 0,
+      "next_cursor": "opaque:next/page?x=1&y=é",
+      "examined": 3,
+      "index_migration": true
+    },
+    "page": {
+      "templates": [
+        {
+          "id": "templates-a",
+          "name": "templates-a",
+          "namespace": "default",
+          "tenant": "default",
+          "created_at": "2026-01-01T00:00:00Z",
+          "updated_at": "2026-01-01T00:00:00Z",
+          "description": "Discovery fixture",
+          "labels": {
+            "team": "support"
+          },
+          "content": "Hello {{ name }}"
+        }
+      ],
+      "count": 1,
+      "next_cursor": null,
+      "examined": 1,
+      "index_migration": false
+    }
+  },
+  "profiles": {
+    "empty_page": {
+      "profiles": [],
+      "count": 0,
+      "next_cursor": "opaque:next/page?x=1&y=é",
+      "examined": 3,
+      "index_migration": true
+    },
+    "page": {
+      "profiles": [
+        {
+          "id": "profiles-a",
+          "name": "profiles-a",
+          "namespace": "default",
+          "tenant": "default",
+          "created_at": "2026-01-01T00:00:00Z",
+          "updated_at": "2026-01-01T00:00:00Z",
+          "description": "Discovery fixture",
+          "labels": {
+            "team": "support"
+          },
+          "fields": {
+            "body": {
+              "$ref": "templates-a"
+            },
+            "subject": "Hello {{ name }}"
+          }
+        }
+      ],
+      "count": 1,
+      "next_cursor": null,
+      "examined": 1,
+      "index_migration": false
+    }
+  }
+}

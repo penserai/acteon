@@ -533,6 +533,14 @@ impl OpsClient {
         Ok(self.inner.list_templates().await?)
     }
 
+    /// Fetch one bounded page, including continuation after empty pages.
+    pub async fn list_templates_page(
+        &self,
+        query: &acteon_client::TemplateQuery,
+    ) -> Result<ListTemplatesResponse, OpsError> {
+        Ok(self.inner.list_templates_page(query).await?)
+    }
+
     /// Get a template by ID.
     pub async fn get_template(&self, id: &str) -> Result<Option<TemplateInfo>, OpsError> {
         Ok(self.inner.get_template(id).await?)
@@ -563,6 +571,14 @@ impl OpsClient {
     /// List template profiles.
     pub async fn list_profiles(&self) -> Result<ListProfilesResponse, OpsError> {
         Ok(self.inner.list_profiles().await?)
+    }
+
+    /// Fetch one bounded page, including continuation after empty pages.
+    pub async fn list_profiles_page(
+        &self,
+        query: &acteon_client::TemplateQuery,
+    ) -> Result<ListProfilesResponse, OpsError> {
+        Ok(self.inner.list_profiles_page(query).await?)
     }
 
     /// Get a template profile by ID.

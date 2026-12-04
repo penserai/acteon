@@ -643,6 +643,12 @@ pub struct ManageTemplatesParams {
     /// JSON data for create or update operations.
     #[serde(default)]
     pub data: Option<serde_json::Value>,
+    /// List page limit (1..=100).
+    pub limit: Option<usize>,
+    /// List offset; preserve with cursor.
+    pub offset: Option<usize>,
+    /// Continuation; follow even when this page is empty.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -655,6 +661,12 @@ pub struct ManageTemplateProfilesParams {
     /// JSON data for create, update, or render operations.
     #[serde(default)]
     pub data: Option<serde_json::Value>,
+    /// List page limit (1..=100).
+    pub limit: Option<usize>,
+    /// List offset; preserve with cursor.
+    pub offset: Option<usize>,
+    /// Continuation; follow even when this page is empty.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1817,14 +1829,22 @@ impl ActeonMcpServer {
 
     /// Manage payload templates (CRUD).
     #[tool(
-        description = "Manage payload templates. Actions: list, get, create, update, delete. id for get/update/delete; data JSON for create/update."
+        description = "Manage payload templates. List accepts limit/offset/cursor: follow next_cursor even on empty pages, preserving limit/offset. Actions: list, get, create, update, delete. id for get/update/delete; data JSON for create/update."
     )]
     async fn manage_templates(
         &self,
         Parameters(p): Parameters<ManageTemplatesParams>,
     ) -> Result<CallToolResult, McpError> {
         match p.action.as_str() {
-            "list" => match self.ops.list_templates().await {
+            "list" => match self
+                .ops
+                .list_templates_page(&acteon_ops::acteon_client::TemplateQuery {
+                    limit: p.limit,
+                    offset: p.offset,
+                    cursor: p.cursor,
+                })
+                .await
+            {
                 Ok(resp) => {
                     let json = serde_json::to_string_pretty(&resp).map_err(mcp_err)?;
                     Ok(CallToolResult::success(vec![Content::text(json)]))
@@ -1891,14 +1911,22 @@ impl ActeonMcpServer {
 
     /// Manage template profiles (CRUD + render preview).
     #[tool(
-        description = "Manage template profiles. Actions: list, get, create, update, delete, render. id for get/update/delete; data JSON for create/update/render."
+        description = "Manage template profiles. List accepts limit/offset/cursor: follow next_cursor even on empty pages, preserving limit/offset. Actions: list, get, create, update, delete, render. id for get/update/delete; data JSON for create/update/render."
     )]
     async fn manage_template_profiles(
         &self,
         Parameters(p): Parameters<ManageTemplateProfilesParams>,
     ) -> Result<CallToolResult, McpError> {
         match p.action.as_str() {
-            "list" => match self.ops.list_profiles().await {
+            "list" => match self
+                .ops
+                .list_profiles_page(&acteon_ops::acteon_client::TemplateQuery {
+                    limit: p.limit,
+                    offset: p.offset,
+                    cursor: p.cursor,
+                })
+                .await
+            {
                 Ok(resp) => {
                     let json = serde_json::to_string_pretty(&resp).map_err(mcp_err)?;
                     Ok(CallToolResult::success(vec![Content::text(json)]))
