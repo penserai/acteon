@@ -20,7 +20,7 @@ the integrated validation gates below are satisfied.
 | H08 | Webhook logs and transport errors never expose URL secrets | Complete | Captured-log and failure-response tests with path/query secrets across execute, multipart, and health |
 | H09 | Health checks have bounded concurrency/deadlines and cached freshness | Complete | Slow/hung provider and concurrent-reader tests; explicit freshness contract in API and UI |
 | H10 | SSE connection limits are atomic | Complete | Concurrent admission never exceeds cap; release/cancellation restores capacity |
-| H11 | Foreground lists use scoped bounded queries | Pending | Inventory all production list scans; cursor/filter compatibility, examined-record budgets and multi-backend tests |
+| H11 | Foreground lists use scoped bounded queries | In progress | Inventory all production list scans; cursor/filter compatibility, examined-record budgets and multi-backend tests |
 | H12 | CI coverage and runner trust do not depend on a magic branch name | Complete | Remove consolidation exceptions; preserve integration/Kafka/all SDK gates and verify workflow structure |
 | S01 | Configuration service owns revisioned templates/profiles/silences/intervals/quotas | Complete | Narrow mutation/read/sync interfaces and coherent generation-fenced snapshots; no unrestricted parallel cache ownership |
 | S02 | Contract coverage ties API/schema inventory to executable consumers | Pending | Complete operation/DTO denominator, checked test identifiers and fixture consumption; negative drift checks |
@@ -375,3 +375,51 @@ shared state conformance suite, then repair every backend's literal matching.
 - PRs #519, #520 and #521 were merged after all 25 checks passed on each exact
   head. H07 is complete; thirteen of the fifteen original requirements are
   complete. H11 and S02 remain, and the overall implementation goal stays active.
+
+
+### Scoped catalog discovery foundation (H11 in progress)
+
+- Configuration records remain under their legacy system keys. Quota, template,
+  profile, silence and interval mutations now commit scoped discovery hints with
+  their canonical records. Static publication includes those hints in its
+  existing 64-key transaction budget and rejects oversized changes before writes.
+- The storage query reads one bounded page, checks canonical ownership, limits
+  concurrent lookups to eight, and has a two-second deadline. Legacy discovery
+  advances one page per call with an atomic checkpoint and canonical predicates;
+  an empty migration page carries a continuation instead of implying completion.
+  Native Redis migration retains its documented work-hint semantics.
+- Every writer must be upgraded before enabling the new query in a mixed-version
+  deployment. Retention is explicitly unsupported until its raw mutations are
+  converted to atomic ownership. No HTTP list switches to this index in this
+  foundation change.
+- Validation passes: all 4,222 workspace tests (56 environment-gated tests
+  ignored), formatting, workspace Clippy, all-target compilation, UI lint/build,
+  strict documentation, and all three real Redis/PostgreSQL/DynamoDB store
+  conformance suites. Six new fault/cursor tests and publication capacity tests
+  cover the discovery foundation. Shared backend assertions inspect writer
+  hints directly so migration cannot hide a missing atomic writer.
+- Remaining H11 work includes retention mutation ownership, scoped HTTP cursors
+  bound to filters and authorization, SDK/UI continuation support, and the full
+  foreground scan inventory (events, recurring actions, chains, approvals,
+  groups, worker task queues, bus and A2A collections). S02 also remains pending.
+
+
+#### Foreground scan inventory for the remaining H11 work
+
+| Owner | Remaining query work |
+| --- | --- |
+| `server/api/quotas.rs`, `server/api/templates.rs` | Switch administrative lists from global scans to the scoped catalog; bind cursors to filters and caller scope. Preserve discovery of oversized legacy quota buckets. |
+| `server/api/retention.rs` | Replace separate canonical/index writes with atomic, observed-value mutations before enabling scoped discovery and paging. |
+| `server/api/events.rs`, `server/api/recurring.rs` | Replace scoped full scans with candidate pages; replace recurring admission's full count with a concurrency-safe bounded mechanism. |
+| `gateway/gateway.rs`, `gateway/group_manager.rs`, `gateway/task_engine.rs` | Bound chain, approval, group and task list candidates while preserving their filters and documented ordering. |
+| `gateway/task_queue.rs` | Bound both administrative task lists and worker polling; continuation must preserve fairness and eventual expired-lease recovery. A result limit alone does not bound the poll scan. |
+| `server/api/bus.rs` | Cover topic, subscription, schema/version, binding, agent, conversation and approval discovery, including fallback scans used by individual operations. |
+| `server/api/a2a_push.rs`, `server/api/a2a_discovery.rs` | Bound push-configuration, task, DLQ and agent-card discovery; a cache miss must not trigger a request-sized global scan. |
+| Gateway configuration refresh and recovery helpers | Separate explicit maintenance traversal from request-triggered refresh/recovery. Preserve background reconciliation and remove unbounded traversal from foreground paths. |
+
+For every migrated list, acceptance includes sparse/empty continuation pages,
+exact scope and filter binding, stale cursors after deletion, candidate-work
+budgets, and executable Rust/Python/Node/Go/Java/UI consumers where exposed.
+A traversal is not a snapshot: newly inserted records before an already consumed
+cursor require a fresh traversal. Global maintenance scans are tracked separately
+and must not be counted as resolved foreground queries.

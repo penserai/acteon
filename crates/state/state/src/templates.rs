@@ -295,8 +295,9 @@ pub async fn create<T: CatalogRecord>(
         let (index_key, index) = index_observation(store, record).await?;
         check_name(store, record).await?;
         check_references(store, record).await?;
-        if store
-            .conditional_batch(&[
+        if crate::catalog_index::commit(
+            store,
+            &[
                 ConditionalMutation {
                     key: &key,
                     condition: BatchCondition::Absent,
@@ -308,8 +309,9 @@ pub async fn create<T: CatalogRecord>(
                     change: BatchChange::Put(identity.id),
                 },
                 revision.mutation(),
-            ])
-            .await?
+            ],
+        )
+        .await?
         {
             return Ok(());
         }
@@ -337,8 +339,9 @@ pub async fn replace_observed<T: CatalogRecord>(
     let identity = replacement.identity();
     let key = record_key::<T>(identity.id);
     let raw = serde_json::to_string(replacement)?;
-    Ok(store
-        .conditional_batch(&[
+    Ok(crate::catalog_index::commit(
+        store,
+        &[
             ConditionalMutation {
                 key: &key,
                 condition: BatchCondition::Matches {
@@ -353,8 +356,9 @@ pub async fn replace_observed<T: CatalogRecord>(
                 change: BatchChange::Put(identity.id),
             },
             revision.mutation(),
-        ])
-        .await?)
+        ],
+    )
+    .await?)
 }
 
 /// Delete only the exact authorized incarnation; template deletion checks all
@@ -389,8 +393,9 @@ pub async fn delete_observed<T: CatalogRecord>(
         }
     }
     let key = record_key::<T>(identity.id);
-    Ok(store
-        .conditional_batch(&[
+    Ok(crate::catalog_index::commit(
+        store,
+        &[
             ConditionalMutation {
                 key: &key,
                 condition: BatchCondition::Matches {
@@ -405,8 +410,9 @@ pub async fn delete_observed<T: CatalogRecord>(
                 change: index_change,
             },
             revision.mutation(),
-        ])
-        .await?)
+        ],
+    )
+    .await?)
 }
 
 fn changing() -> CatalogError {

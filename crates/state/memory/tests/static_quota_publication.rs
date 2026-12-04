@@ -377,3 +377,33 @@ async fn reload_restores_api_editable_fields_without_changing_static_identity() 
     assert!(!restored.per_principal);
     assert_eq!(restored.max_actions, 10);
 }
+
+#[tokio::test]
+async fn publication_budget_includes_discovery_without_partial_writes() {
+    let store = MemoryStateStore::new();
+    let policies: Vec<_> = (0..22)
+        .map(|number| {
+            let mut record = policy(&format!("budget-{number}"), None);
+            record.tenant = format!("tenant-{number}");
+            record
+        })
+        .collect();
+    let error = quotas::publish_static_manifest(&store, &policies)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("including scoped discovery"));
+    assert!(snapshot(&store).await.is_empty());
+    assert!(
+        store
+            .scan_keys_by_kind(KeyKind::Custom("catalog_discovery_v1_quota".into()))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    quotas::publish_static_manifest(&store, &policies[..21])
+        .await
+        .unwrap();
+    quotas::publish_static_manifest(&store, &policies)
+        .await
+        .unwrap();
+}

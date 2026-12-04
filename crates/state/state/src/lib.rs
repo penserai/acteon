@@ -1,3 +1,4 @@
+pub mod catalog_index;
 pub mod deletion;
 pub mod error;
 pub mod key;

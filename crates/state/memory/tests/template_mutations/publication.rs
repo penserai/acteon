@@ -271,7 +271,18 @@ async fn a_large_catalog_can_publish_small_edits_but_not_partial_oversized_repla
             .is_err()
     );
     assert_eq!(snapshot(&store).await, Vec::<(String, String)>::new());
-    templates::publish_static_manifest(&store, &records[..31], &[])
+    let error = templates::publish_static_manifest(&store, &records[..22], &[])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("including scoped discovery"));
+    assert!(
+        store
+            .scan_keys_by_kind(KeyKind::Custom("catalog_discovery_v1_template".into()))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    templates::publish_static_manifest(&store, &records[..21], &[])
         .await
         .unwrap();
     templates::publish_static_manifest(&store, &records, &[])

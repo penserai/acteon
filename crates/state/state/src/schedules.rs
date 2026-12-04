@@ -180,16 +180,18 @@ pub async fn create<T: ScheduleRecord>(
         if store.get_versioned(&key).await?.is_some() {
             return Err(ScheduleError::Conflict("schedule already exists".into()));
         }
-        if store
-            .conditional_batch(&[
+        if crate::catalog_index::commit(
+            store,
+            &[
                 ConditionalMutation {
                     key: &key,
                     condition: BatchCondition::Absent,
                     change: BatchChange::Put(&raw),
                 },
                 revision.mutation(),
-            ])
-            .await?
+            ],
+        )
+        .await?
         {
             return Ok(());
         }
@@ -219,8 +221,9 @@ async fn commit_replacement<T: ScheduleRecord>(
     }
     let revision = PublicationRevision::read(store, sync_version_key(T::DOMAIN)).await?;
     let raw = serde_json::to_string(record)?;
-    Ok(store
-        .conditional_batch(&[
+    Ok(crate::catalog_index::commit(
+        store,
+        &[
             ConditionalMutation {
                 key: &observed.key,
                 condition: BatchCondition::Matches {
@@ -230,8 +233,9 @@ async fn commit_replacement<T: ScheduleRecord>(
                 change: BatchChange::Put(&raw),
             },
             revision.mutation(),
-        ])
-        .await?)
+        ],
+    )
+    .await?)
 }
 
 /// Soft expiration preserves the original start and all identity/audit fields.
@@ -253,8 +257,9 @@ pub async fn delete_observed<T: ScheduleRecord>(
     observed: &Observed<T>,
 ) -> Result<bool, ScheduleError> {
     let revision = PublicationRevision::read(store, sync_version_key(T::DOMAIN)).await?;
-    Ok(store
-        .conditional_batch(&[
+    Ok(crate::catalog_index::commit(
+        store,
+        &[
             ConditionalMutation {
                 key: &observed.key,
                 condition: BatchCondition::Matches {
@@ -264,8 +269,9 @@ pub async fn delete_observed<T: ScheduleRecord>(
                 change: BatchChange::Delete,
             },
             revision.mutation(),
-        ])
-        .await?)
+        ],
+    )
+    .await?)
 }
 
 /// Explicit replacement for trusted embedded applications. HTTP patch handlers
