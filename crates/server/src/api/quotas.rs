@@ -170,18 +170,24 @@ pub struct QuotaUsageResponse {
 pub struct ListQuotasResponse {
     /// List of quota policies.
     pub quotas: Vec<QuotaResponse>,
-    /// Total count of results returned.
+    /// Count on this page, not a global total.
     pub count: usize,
+    /// Continue even when quotas is empty; null ends traversal.
+    pub next_cursor: Option<String>,
+    /// Candidate work performed by this request.
+    pub examined: usize,
+    /// Scoped discovery is rebuilding its index.
+    pub index_migration: bool,
 }
 
 /// Query parameters for listing quota policies.
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ListQuotasParams {
-    /// Filter by namespace (optional).
+    /// Namespace supplied by authenticated context.
     #[serde(default)]
     #[param(ignore)]
     pub namespace: Option<String>,
-    /// Filter by tenant (optional).
+    /// Tenant supplied by authenticated context.
     #[serde(default)]
     #[param(ignore)]
     pub tenant: Option<String>,
@@ -197,12 +203,33 @@ pub struct ListQuotasParams {
     /// match only policies scoped to that caller.
     #[serde(default)]
     pub principal: Option<String>,
-    /// Maximum number of results (default: 100).
+    /// Maximum candidates per page, 1..=100 (default: 100).
     #[serde(default = "default_limit")]
     pub limit: usize,
-    /// Number of results to skip (default: 0).
+    /// Matching results to skip across pages; keep unchanged with a cursor.
     #[serde(default)]
     pub offset: usize,
+    /// Continuation; keep filters, limit and offset unchanged.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl ListQuotasParams {
+    fn matches(&self, policy: &QuotaPolicy) -> bool {
+        self.provider.as_deref().is_none_or(|provider| {
+            if provider == "generic" {
+                policy.provider.is_none()
+            } else {
+                policy.provider.as_deref() == Some(provider)
+            }
+        }) && self.principal.as_deref().is_none_or(|principal| {
+            if principal == "any" {
+                policy.principal.is_none()
+            } else {
+                policy.principal.as_deref() == Some(principal)
+            }
+        })
+    }
 }
 
 fn default_enabled() -> bool {
@@ -498,11 +525,13 @@ pub async fn create_quota(
     path = "/v1/quotas",
     tag = "Quotas",
     summary = "List quota policies",
-    description = "Returns quota policies, optionally filtered by namespace and tenant.",
+    description = "Returns one bounded quota page in the credential scope. Follow next_cursor even on empty migration/filter/offset pages. Keep provider, principal, limit and offset unchanged with a cursor.",
     params(ListQuotasParams),
     responses(
         (status = 200, description = "Quota policy list", body = ListQuotasResponse),
-        (status = 500, description = "Internal server error", body = ErrorResponse),
+        (status = 400, description = "Invalid limit or mismatched continuation", body = ErrorResponse),
+        (status = 403, description = "Scope not authorized", body = ErrorResponse),
+        (status = 503, description = "Bounded discovery unavailable", body = ErrorResponse),
     )
 )]
 pub async fn list_quotas(
@@ -510,91 +539,36 @@ pub async fn list_quotas(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     ScopedQuery(params): ScopedQuery<ListQuotasParams>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.as_ref();
-    let state_store = gw.state_store();
-
-    let results = match state_store.scan_keys_by_kind(KeyKind::Quota).await {
-        Ok(r) => r,
-        Err(e) => {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
-    };
-
-    let mut quotas: Vec<QuotaResponse> = Vec::new();
-    let mut skipped = 0usize;
-
-    for (_key, value) in results {
-        let Ok(policy) = serde_json::from_str::<QuotaPolicy>(&value) else {
-            continue;
-        };
-
-        // Tenant authorization: only surface policies the caller's grants
-        // cover (hierarchical). Prevents cross-tenant enumeration.
-        if !identity.can_manage_scope(&policy.tenant, &policy.namespace) {
-            continue;
-        }
-
-        // Apply namespace filter.
-        if let Some(ref ns) = params.namespace
-            && policy.namespace != *ns
-        {
-            continue;
-        }
-
-        // Apply tenant filter.
-        if let Some(ref t) = params.tenant
-            && policy.tenant != *t
-        {
-            continue;
-        }
-
-        // Apply provider filter: `"generic"` matches only policies
-        // without a provider scope; any other value matches only
-        // policies with an exact provider match.
-        if let Some(ref p) = params.provider {
-            let matches = if p == "generic" {
-                policy.provider.is_none()
-            } else {
-                policy.provider.as_deref() == Some(p.as_str())
-            };
-            if !matches {
-                continue;
-            }
-        }
-
-        // Apply principal filter: `"any"` matches only policies
-        // without a principal scope; any other value matches only
-        // policies scoped to that exact caller.
-        if let Some(ref pn) = params.principal {
-            let matches = if pn == "any" {
-                policy.principal.is_none()
-            } else {
-                policy.principal.as_deref() == Some(pn.as_str())
-            };
-            if !matches {
-                continue;
-            }
-        }
-
-        // Offset-based pagination.
-        if skipped < params.offset {
-            skipped += 1;
-            continue;
-        }
-
-        if quotas.len() >= params.limit {
-            break;
-        }
-
-        quotas.push(policy_to_response(&policy, None));
-    }
-
-    let count = quotas.len();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!(ListQuotasResponse { quotas, count })),
+    let page = match super::catalog_page::page::<QuotaPolicy>(
+        state.gateway.state_store().as_ref(),
+        &identity,
+        super::catalog_page::CatalogQuery {
+            kind: KeyKind::Quota,
+            limit: params.limit,
+            offset: params.offset,
+            cursor: params.cursor.as_deref(),
+            filters: serde_json::json!([params.provider, params.principal]),
+        },
+        |policy| params.matches(policy),
     )
-        .into_response()
+    .await
+    {
+        Ok(page) => page,
+        Err(response) => return response,
+    };
+    let quotas: Vec<_> = page
+        .entries
+        .iter()
+        .map(|policy| policy_to_response(policy, None))
+        .collect();
+    Json(ListQuotasResponse {
+        count: quotas.len(),
+        quotas,
+        next_cursor: page.next_cursor,
+        examined: page.examined,
+        index_migration: page.index_migration,
+    })
+    .into_response()
 }
 
 /// `GET /v1/quotas/{id}` -- get a single quota policy with usage.

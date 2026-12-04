@@ -1,12 +1,14 @@
 import { useMemo, useState } from 'react'
 import { createDataTableColumnHelper } from '../components/ui/tableFeatures'
 import { BellOff, Plus, Trash2, X } from 'lucide-react'
+import { useIdentity } from '../api/hooks/useIdentity'
 import {
   useSilences,
   useCreateSilence,
   useExpireSilence,
   useUpdateSilence,
 } from '../api/hooks/useSilences'
+import { CursorPagination } from '../components/ui/CursorPagination'
 import { PageHeader } from '../components/layout/PageHeader'
 import { DataTable } from '../components/ui/DataTable'
 import { Badge } from '../components/ui/Badge'
@@ -68,17 +70,27 @@ function MatchersSummary({ matchers }: { matchers: SilenceMatcher[] }) {
 const col = createDataTableColumnHelper<Silence>()
 
 export function Silences() {
+  const { data: identity } = useIdentity()
+  return <SilencesContent key={JSON.stringify(identity)} />
+}
+
+function SilencesContent() {
   const { toast } = useToast()
 
   const [includeExpired, setIncludeExpired] = useState(false)
+  const [history, setHistory] = useState<string[]>([])
 
   const [showCreate, setShowCreate] = useState(false)
   const [selected, setSelected] = useState<Silence | null>(null)
   const [expireTarget, setExpireTarget] = useState<Silence | null>(null)
 
-  const { data: silences, isLoading } = useSilences({
-    includeExpired,
-  })
+  const { data: page, isLoading, isFetching, error, refetch } = useSilences(
+    {
+      includeExpired,
+      cursor: history.at(-1),
+    },
+    history.length,
+  )
 
   const createMutation = useCreateSilence()
   const updateMutation = useUpdateSilence()
@@ -88,6 +100,7 @@ export function Silences() {
     if (!expireTarget) return
     expireMutation.mutate(expireTarget.id, {
       onSuccess: () => {
+        setHistory([])
         toast('success', 'Silence expired')
         setExpireTarget(null)
         if (selected?.id === expireTarget.id) setSelected(null)
@@ -184,23 +197,45 @@ export function Silences() {
 
       <div className={styles.filterRow}>
         <label className={styles.toggleLabel}>
-          <Toggle checked={includeExpired} onChange={setIncludeExpired} label="Include expired" />
+          <Toggle
+            checked={includeExpired}
+            onChange={(checked) => {
+              setIncludeExpired(checked)
+              setHistory([])
+            }}
+            label="Include expired"
+          />
           Include expired
         </label>
       </div>
 
-      <DataTable
-        data={silences ?? []}
-        columns={columns}
-        loading={isLoading}
-        onRowClick={setSelected}
-        emptyTitle="No silences"
-        emptyDescription={
-          includeExpired
-            ? 'No silences match your filters.'
-            : 'No active silences. Create one to mute dispatches during a maintenance window or incident.'
-        }
+      <CursorPagination
+        label="Silences"
+        history={history}
+        setHistory={setHistory}
+        page={page}
+        error={error}
+        fetching={isFetching}
+        restart={() => {
+          setHistory([])
+          void refetch()
+        }}
       />
+
+      {!error && (
+        <DataTable
+          data={page?.silences ?? []}
+          columns={columns}
+          loading={isLoading}
+          onRowClick={setSelected}
+          emptyTitle="No silences"
+          emptyDescription={
+            includeExpired
+              ? 'No silences match your filters.'
+              : 'No active silences. Create one to mute dispatches during a maintenance window or incident.'
+          }
+        />
+      )}
 
       <SilenceCreateModal
         open={showCreate}
@@ -209,6 +244,7 @@ export function Silences() {
         onSubmit={(req) =>
           createMutation.mutate(req, {
             onSuccess: (res) => {
+              setHistory([])
               toast('success', 'Silence created', `ID: ${res.id.slice(0, 12)}…`)
               setShowCreate(false)
             },

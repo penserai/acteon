@@ -25,9 +25,14 @@ use crate::auth::identity::CallerIdentity;
 use crate::auth::role::Permission;
 
 use super::AppState;
+use super::catalog_page::{self, CatalogQuery};
 use super::schedule_mutations;
 use super::schemas::ErrorResponse;
-use acteon_state::schedules;
+use acteon_state::{KeyKind, schedules};
+
+const fn default_limit() -> usize {
+    100
+}
 
 // ---------------------------------------------------------------------------
 // Request / response types
@@ -119,7 +124,14 @@ pub struct TimeIntervalResponse {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ListTimeIntervalsResponse {
     pub time_intervals: Vec<TimeIntervalResponse>,
+    /// Number of results in this page.
     pub count: usize,
+    /// Continue even when this page is empty.
+    pub next_cursor: Option<String>,
+    /// Catalog entries examined within this request's bounded budget.
+    pub examined: usize,
+    /// Whether discovery is advancing legacy index migration.
+    pub index_migration: bool,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -130,6 +142,15 @@ pub struct ListTimeIntervalsParams {
     #[serde(default)]
     #[param(ignore)]
     pub tenant: Option<String>,
+    /// Maximum number of results (1..=100; default: 100).
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    /// Number of results to skip across pages (default: 0).
+    #[serde(default)]
+    pub offset: usize,
+    /// Opaque continuation; preserve the original limit and offset.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -285,10 +306,13 @@ pub async fn create_time_interval(
     path = "/v1/time-intervals",
     tag = "TimeIntervals",
     summary = "List time intervals",
-    description = "Lists time intervals from the gateway cache, optionally filtered by namespace and tenant.",
+    description = "Returns one bounded page of time intervals in the authenticated scope. Follow `next_cursor` even on empty pages, preserving limit and offset.",
     params(ListTimeIntervalsParams),
     responses(
         (status = 200, description = "Time interval list", body = ListTimeIntervalsResponse),
+        (status = 400, description = "Invalid pagination query", body = ErrorResponse),
+        (status = 403, description = "Scope access denied", body = ErrorResponse),
+        (status = 503, description = "Discovery unavailable", body = ErrorResponse),
     )
 )]
 pub async fn list_time_intervals(
@@ -296,47 +320,36 @@ pub async fn list_time_intervals(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     ScopedQuery(params): ScopedQuery<ListTimeIntervalsParams>,
 ) -> impl IntoResponse {
-    if let Some(ref requested_tenant) = params.tenant
-        && let Some(allowed) = identity.allowed_tenants()
-        && !allowed.contains(&requested_tenant.as_str())
+    let page = match catalog_page::page::<TimeInterval>(
+        state.gateway.state_store().as_ref(),
+        &identity,
+        CatalogQuery {
+            kind: KeyKind::TimeInterval,
+            limit: params.limit,
+            offset: params.offset,
+            cursor: params.cursor.as_deref(),
+            filters: serde_json::Value::Null,
+        },
+        |_| true,
+    )
+    .await
     {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            &format!("no grant covers tenant={requested_tenant}"),
-        );
-    }
+        Ok(page) => page,
+        Err(response) => return response,
+    };
 
-    let mut tenant = params.tenant.clone();
-    if tenant.is_none()
-        && let Some(allowed) = identity.allowed_tenants()
-        && allowed.len() == 1
-    {
-        tenant = Some(allowed[0].to_owned());
-    }
-
-    let allowed_tenants: Option<Vec<String>> = identity
-        .allowed_tenants()
-        .map(|t| t.iter().map(|s| (*s).to_owned()).collect());
-
-    let gw = state.gateway.as_ref();
-    let all = gw.list_time_intervals(params.namespace.as_deref(), tenant.as_deref());
-
-    let filtered: Vec<TimeIntervalResponse> = all
-        .into_iter()
-        .filter(|i| match &allowed_tenants {
-            Some(allowed) => allowed.iter().any(|t| t == &i.tenant),
-            None => true,
-        })
-        .map(|i| time_interval_to_response(&i))
-        .collect();
-
-    let count = filtered.len();
+    let time_intervals: Vec<TimeIntervalResponse> =
+        page.entries.iter().map(time_interval_to_response).collect();
+    let count = time_intervals.len();
     (
         StatusCode::OK,
-        Json(serde_json::json!(ListTimeIntervalsResponse {
-            time_intervals: filtered,
+        Json(ListTimeIntervalsResponse {
+            time_intervals,
             count,
-        })),
+            next_cursor: page.next_cursor,
+            examined: page.examined,
+            index_migration: page.index_migration,
+        }),
     )
         .into_response()
 }

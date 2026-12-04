@@ -21,9 +21,14 @@ use crate::auth::identity::CallerIdentity;
 use crate::auth::role::Permission;
 
 use super::AppState;
+use super::catalog_page::{self, CatalogQuery};
 use super::schedule_mutations;
 use super::schemas::ErrorResponse;
-use acteon_state::schedules;
+use acteon_state::{KeyKind, schedules};
+
+const fn default_limit() -> usize {
+    100
+}
 
 // ---------------------------------------------------------------------------
 // Request / response types
@@ -120,8 +125,14 @@ pub struct SilenceResponse {
 pub struct ListSilencesResponse {
     /// Silences matching the query.
     pub silences: Vec<SilenceResponse>,
-    /// Total number of results returned.
+    /// Number of results in this page.
     pub count: usize,
+    /// Continue even when this page is empty.
+    pub next_cursor: Option<String>,
+    /// Catalog entries examined within this request's bounded budget.
+    pub examined: usize,
+    /// Whether discovery is advancing legacy index migration.
+    pub index_migration: bool,
 }
 
 /// Query parameters for `GET /v1/silences`.
@@ -138,6 +149,15 @@ pub struct ListSilencesParams {
     /// Include expired silences whose `ends_at` is in the past. Default false.
     #[serde(default)]
     pub include_expired: bool,
+    /// Maximum number of results (1..=100; default: 100).
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    /// Number of results to skip across pages (default: 0).
+    #[serde(default)]
+    pub offset: usize,
+    /// Opaque continuation; preserve the original filter, limit, and offset.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -289,10 +309,13 @@ pub async fn create_silence(
     path = "/v1/silences",
     tag = "Silences",
     summary = "List silences",
-    description = "Returns silences from the gateway cache, optionally filtered by namespace and tenant. Expired silences are hidden unless `include_expired=true`. The tenant filter is auto-injected for single-tenant callers.",
+    description = "Returns one bounded page of silences in the authenticated scope. Expired silences are hidden unless `include_expired=true`. Follow `next_cursor` even on empty pages, preserving filters, limit, and offset.",
     params(ListSilencesParams),
     responses(
         (status = 200, description = "List of silences", body = ListSilencesResponse),
+        (status = 400, description = "Invalid pagination query", body = ErrorResponse),
+        (status = 403, description = "Scope access denied", body = ErrorResponse),
+        (status = 503, description = "Discovery unavailable", body = ErrorResponse),
     )
 )]
 pub async fn list_silences(
@@ -300,57 +323,41 @@ pub async fn list_silences(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     ScopedQuery(params): ScopedQuery<ListSilencesParams>,
 ) -> impl IntoResponse {
-    // Enforce requested tenant against grants.
-    if let Some(ref requested_tenant) = params.tenant
-        && let Some(allowed) = identity.allowed_tenants()
-        && !allowed.contains(&requested_tenant.as_str())
-    {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            &format!("no grant covers tenant={requested_tenant}"),
-        );
-    }
-
-    let mut tenant = params.tenant.clone();
-    if tenant.is_none()
-        && let Some(allowed) = identity.allowed_tenants()
-        && allowed.len() == 1
-    {
-        // Auto-inject the only allowed tenant if exactly 1 is permitted.
-        tenant = Some(allowed[0].to_owned());
-    }
-
-    // Snapshot the caller's tenant grants once so the per-silence filter
-    // below does not re-borrow `identity` on every iteration.
-    let allowed_tenants: Option<Vec<String>> = identity
-        .allowed_tenants()
-        .map(|t| t.iter().map(|s| (*s).to_owned()).collect());
-
-    let gw = state.gateway.as_ref();
     let now = Utc::now();
-    let all = gw.list_silences(params.namespace.as_deref(), tenant.as_deref());
+    let include_expired = params.include_expired;
+    let page = match catalog_page::page::<Silence>(
+        state.gateway.state_store().as_ref(),
+        &identity,
+        CatalogQuery {
+            kind: KeyKind::Silence,
+            limit: params.limit,
+            offset: params.offset,
+            cursor: params.cursor.as_deref(),
+            filters: serde_json::json!([include_expired]),
+        },
+        |s| include_expired || s.is_active_at(now),
+    )
+    .await
+    {
+        Ok(page) => page,
+        Err(response) => return response,
+    };
 
-    let filtered: Vec<SilenceResponse> = all
-        .into_iter()
-        .filter(|s| params.include_expired || s.is_active_at(now))
-        // Re-enforce tenant visibility: when `tenant=None` and the caller
-        // has more than one allowed tenant, `list_silences` returns the
-        // full cache — drop any entries outside the caller's grants to
-        // prevent cross-tenant leakage.
-        .filter(|s| match &allowed_tenants {
-            Some(allowed) => allowed.iter().any(|t| t == &s.tenant),
-            None => true,
-        })
-        .map(|s| silence_to_response(&s, now))
+    let silences: Vec<SilenceResponse> = page
+        .entries
+        .iter()
+        .map(|s| silence_to_response(s, now))
         .collect();
-
-    let count = filtered.len();
+    let count = silences.len();
     (
         StatusCode::OK,
-        Json(serde_json::json!(ListSilencesResponse {
-            silences: filtered,
+        Json(ListSilencesResponse {
+            silences,
             count,
-        })),
+            next_cursor: page.next_cursor,
+            examined: page.examined,
+            index_migration: page.index_migration,
+        }),
     )
         .into_response()
 }

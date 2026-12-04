@@ -97,6 +97,7 @@ jobs:
           python3 scripts/sdk/platform_catalog.py --check
           python3 scripts/ci/route_permissions.py
           python3 scripts/sdk/wire_contracts.py
+          python3 -m unittest discover -s scripts/sdk -p "test_*.py" -v
       - name: Verify neural observability platform adapters
         run: |
           cargo test --locked -p acteon-simulation --features bus,redis --example neural_observability_simulation

@@ -602,6 +602,9 @@ export interface RecurringAction extends RecurringActionSummary {
 export interface RecurringActionListResponse {
   recurring_actions: RecurringActionSummary[]
   count: number
+  next_cursor?: string | null
+  examined?: number
+  index_migration?: boolean
 }
 
 export interface CreateRecurringActionRequest {
@@ -900,6 +903,9 @@ export interface QuotaUsage {
 export interface QuotaListResponse {
   quotas: QuotaPolicy[]
   count: number
+  next_cursor?: string | null
+  examined?: number
+  index_migration?: boolean
 }
 
 export interface CreateQuotaRequest {
@@ -1021,11 +1027,17 @@ export interface TemplateProfile {
 export interface TemplateListResponse {
   templates: Template[]
   count: number
+  next_cursor?: string | null
+  examined?: number
+  index_migration?: boolean
 }
 
 export interface TemplateProfileListResponse {
   profiles: TemplateProfile[]
   count: number
+  next_cursor?: string | null
+  examined?: number
+  index_migration?: boolean
 }
 
 export interface CreateTemplateRequest {

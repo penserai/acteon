@@ -1,0 +1,23 @@
+{
+  "empty_page": {
+    "events": [],
+    "count": 0,
+    "next_cursor": "opaque:next/page?x=1&y=é",
+    "examined": 3,
+    "index_migration": true
+  },
+  "page": {
+    "events": [
+      {
+        "fingerprint": "event:a",
+        "state": "open",
+        "action_type": "alert",
+        "updated_at": "2026-01-01T00:00:00Z"
+      }
+    ],
+    "count": 1,
+    "next_cursor": null,
+    "examined": 1,
+    "index_migration": false
+  }
+}

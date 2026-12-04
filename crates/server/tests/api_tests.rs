@@ -1,3 +1,9 @@
+#[path = "api_tests/event_pagination.rs"]
+mod event_pagination;
+#[path = "api_tests/hardening_pagination.rs"]
+mod hardening_pagination;
+#[path = "api_tests/template_pagination.rs"]
+mod template_pagination;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +34,8 @@ use chrono::Utc;
 
 #[path = "api_tests/dlq_recovery.rs"]
 mod dlq_recovery;
+#[path = "api_tests/quota_pagination.rs"]
+mod quota_pagination;
 #[path = "api_tests/retention_consistency.rs"]
 mod retention_consistency;
 #[path = "api_tests/schedule_consistency.rs"]
@@ -302,17 +310,36 @@ async fn literal_event_scope_contract(store: Arc<dyn StateStore>) {
             let server = tokio::spawn(async move {
                 axum::serve(listener, build_app(state)).await.unwrap();
             });
-            let response = reqwest::Client::new()
-                .get(format!("http://{address}/v1/events"))
-                .bearer_auth("test-raw-key")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let body: serde_json::Value = response.json().await.unwrap();
+            let client = reqwest::Client::new();
+            let mut events = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut last_body = serde_json::Value::Null;
+            for _ in 0..16 {
+                let mut req = client
+                    .get(format!("http://{address}/v1/events"))
+                    .bearer_auth("test-raw-key");
+                if let Some(ref c) = cursor {
+                    req = req.query(&[("cursor", c.as_str())]);
+                }
+                let response = req.send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body: serde_json::Value = response.json().await.unwrap();
+                if let Some(arr) = body["events"].as_array() {
+                    events.extend(arr.iter().cloned());
+                }
+                cursor = body["next_cursor"].as_str().map(ToOwned::to_owned);
+                last_body = body;
+                if cursor.is_none() {
+                    break;
+                }
+            }
             server.abort();
-            assert_eq!(body["count"], 1, "scope {namespace}/{tenant}: {body}");
-            assert_eq!(body["events"][0]["fingerprint"], "own");
+            assert_eq!(
+                events.len(),
+                1,
+                "scope {namespace}/{tenant}: events={events:?} last_body={last_body}"
+            );
+            assert_eq!(events[0]["fingerprint"], "own");
             for key in [&own, &foreign, &foreign_kind] {
                 store.delete(key).await.unwrap();
             }
@@ -862,19 +889,7 @@ async fn concurrent_duplicate_quota_creation_commits_one_indexed_policy() {
         15
     );
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/quotas")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = quota_pagination::collect(app, "", false).await;
     assert_eq!(listed["count"], 1);
     assert_eq!(listed["quotas"].as_array().unwrap().len(), 1);
 }
@@ -984,19 +999,7 @@ async fn concurrent_quota_delete_cannot_erase_a_new_index_entry() {
     assert_eq!(deleted.unwrap().status(), StatusCode::NO_CONTENT);
     assert_eq!(created.unwrap().status(), StatusCode::CREATED);
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/quotas")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = quota_pagination::collect(app, "", false).await;
     assert_eq!(listed["count"], 1);
     assert_eq!(listed["quotas"][0]["provider"], "email");
 }
@@ -1043,19 +1046,7 @@ async fn static_reload_and_api_create_share_one_versioned_quota_index() {
     assert_eq!(report.unwrap().upserted, 1);
     assert_eq!(response.unwrap().status(), StatusCode::CREATED);
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/v1/quotas")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let listed = quota_pagination::collect(app, "", false).await;
     assert_eq!(listed["count"], 2);
     let providers: Vec<_> = listed["quotas"]
         .as_array()
@@ -4083,10 +4074,30 @@ async fn silence_list_returns_created_silence() {
         silence_crud_request(app.clone(), http::Method::POST, "/v1/silences", Some(body)).await;
     assert_eq!(status, StatusCode::CREATED);
 
-    // List.
-    let (status, json) = silence_crud_request(app, http::Method::GET, "/v1/silences", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json["count"].as_u64().unwrap(), 1);
+    // List (follow cursor continuation across any initial catalog index migration page).
+    let mut silences = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..5 {
+        let uri = match &cursor {
+            Some(c) => {
+                let q = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("cursor", c)
+                    .finish();
+                format!("/v1/silences?{q}")
+            }
+            None => "/v1/silences".to_owned(),
+        };
+        let (status, json) = silence_crud_request(app.clone(), http::Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        if let Some(arr) = json["silences"].as_array() {
+            silences.extend(arr.iter().cloned());
+        }
+        cursor = json["next_cursor"].as_str().map(ToOwned::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(silences.len(), 1);
 }
 
 #[tokio::test]
@@ -4279,21 +4290,40 @@ async fn silence_list_hides_silences_outside_caller_tenant_grants() {
     }
 
     // As the limited caller, list silences WITHOUT a tenant query
-    // parameter. Only tenant-a belongs to this credential, even though
+    // parameter (following cursor continuation across any initial migration
+    // page). Only tenant-a belongs to this credential, even though
     // its grants also permit tenant-b during credential provisioning.
-    let (status, json) = request_as(
-        app.clone(),
-        "limited-raw-key",
-        http::Method::GET,
-        "/v1/silences",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let mut returned_silences = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..5 {
+        let uri = match &cursor {
+            Some(c) => {
+                let q = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("cursor", c)
+                    .finish();
+                format!("/v1/silences?{q}")
+            }
+            None => "/v1/silences".to_owned(),
+        };
+        let (status, json) = request_as(
+            app.clone(),
+            "limited-raw-key",
+            http::Method::GET,
+            &uri,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        if let Some(arr) = json["silences"].as_array() {
+            returned_silences.extend(arr.iter().cloned());
+        }
+        cursor = json["next_cursor"].as_str().map(ToOwned::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
 
-    let returned_tenants: std::collections::BTreeSet<String> = json["silences"]
-        .as_array()
-        .expect("silences array in response")
+    let returned_tenants: std::collections::BTreeSet<String> = returned_silences
         .iter()
         .map(|s| {
             s["tenant"]
@@ -4310,7 +4340,7 @@ async fn silence_list_hides_silences_outside_caller_tenant_grants() {
             .collect::<std::collections::BTreeSet<_>>(),
         "limited caller saw silences from {returned_tenants:?}, expected only tenant-a"
     );
-    assert_eq!(json["count"].as_u64().unwrap(), 1);
+    assert_eq!(returned_silences.len(), 1);
 
     // Wildcard grants still expose only the administrator credential context.
     let (status, admin_json) = request_as(

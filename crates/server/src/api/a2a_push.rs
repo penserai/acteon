@@ -186,25 +186,34 @@ async fn migrate_legacy_configs(
         })?;
     if cutover_complete {
         let prefix = format!("{task_id}:");
-        let legacy = store
-            .scan_keys(
-                &scope.namespace,
-                &scope.tenant,
-                KeyKind::A2aTaskPushConfig,
-                Some(&prefix),
-            )
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, task_id, "push-config: post-cutover legacy scan failed");
-                PushConfigError::Internal
-            })?;
-        if !legacy.is_empty() {
-            tracing::error!(
-                task_id,
-                rows = legacy.len(),
-                "push-config: post-cutover legacy rows detected"
-            );
-            return Err(PushConfigError::Internal);
+        let mut cursor: Option<String> = None;
+        for _ in 0..8 {
+            let legacy = store
+                .scan_keys_page_bounded(
+                    &scope.namespace,
+                    &scope.tenant,
+                    KeyKind::A2aTaskPushConfig,
+                    Some(&prefix),
+                    cursor.as_deref(),
+                    1,
+                )
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, task_id, "push-config: post-cutover legacy scan failed");
+                    PushConfigError::Internal
+                })?;
+            if !legacy.entries.is_empty() {
+                tracing::error!(
+                    task_id,
+                    rows = legacy.entries.len(),
+                    "push-config: post-cutover legacy rows detected"
+                );
+                return Err(PushConfigError::Internal);
+            }
+            match legacy.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
         }
         return Ok(engine);
     }
@@ -216,18 +225,29 @@ async fn migrate_legacy_configs(
         return Ok(engine);
     }
     let prefix = format!("{task_id}:");
-    let entries = store
-        .scan_keys(
-            &scope.namespace,
-            &scope.tenant,
-            KeyKind::A2aTaskPushConfig,
-            Some(&prefix),
-        )
-        .await
-        .map_err(|error| {
-            tracing::warn!(%error, task_id, "push-config: legacy scan failed");
-            PushConfigError::Internal
-        })?;
+    let mut entries = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..8 {
+        let page = store
+            .scan_keys_page_bounded(
+                &scope.namespace,
+                &scope.tenant,
+                KeyKind::A2aTaskPushConfig,
+                Some(&prefix),
+                cursor.as_deref(),
+                100,
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, task_id, "push-config: legacy scan failed");
+                PushConfigError::Internal
+            })?;
+        entries.extend(page.entries);
+        match page.next_cursor {
+            Some(next) if entries.len() < 100 => cursor = Some(next),
+            _ => break,
+        }
+    }
     let mut configs = Vec::with_capacity(entries.len());
     for (key, raw) in &entries {
         let config = serde_json::from_str::<TaskPushNotificationConfig>(raw).map_err(|error| {
@@ -599,18 +619,35 @@ fn dlq_key(scope: &TaskScope, task_id: &str, entry_id: &str) -> StateKey {
 /// List every Task-embedded dead letter under (`namespace`, `tenant`), plus
 /// legacy standalone rows that have not yet been drained. The cap is enforced
 /// after a newest-first sort.
+#[allow(clippy::too_many_lines)]
 async fn collect_dlq(
     state: &AppState,
     scope: &TaskScope,
 ) -> Result<Vec<acteon_core::PushDeliveryDlqEntry>, PushConfigError> {
     let (engine, store) = envelope_engine(state);
-    let task_entries = store
-        .scan_keys(&scope.namespace, &scope.tenant, KeyKind::A2aTask, None)
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, "push-dlq: task scan failed");
-            PushConfigError::Internal
-        })?;
+    let mut task_entries = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..5 {
+        let page = store
+            .scan_keys_page_bounded(
+                &scope.namespace,
+                &scope.tenant,
+                KeyKind::A2aTask,
+                None,
+                cursor.as_deref(),
+                100,
+            )
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "push-dlq: task scan failed");
+                PushConfigError::Internal
+            })?;
+        task_entries.extend(page.entries);
+        match page.next_cursor {
+            Some(next) if task_entries.len() < MAX_DLQ_LIST => cursor = Some(next),
+            _ => break,
+        }
+    }
     let task_prefix = format!("{}:{}:{}:", scope.namespace, scope.tenant, KeyKind::A2aTask);
     let mut out = Vec::new();
     for (key, _) in task_entries {
@@ -627,13 +664,29 @@ async fn collect_dlq(
 
     // Mixed-version upgrade compatibility: old workers may have written
     // standalone rows before the Task-envelope worker became authoritative.
-    let legacy_entries = store
-        .scan_keys(&scope.namespace, &scope.tenant, KeyKind::A2aPushDlq, None)
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, "push-dlq: scan failed");
-            PushConfigError::Internal
-        })?;
+    let mut legacy_entries = Vec::new();
+    let mut legacy_cursor: Option<String> = None;
+    for _ in 0..5 {
+        let page = store
+            .scan_keys_page_bounded(
+                &scope.namespace,
+                &scope.tenant,
+                KeyKind::A2aPushDlq,
+                None,
+                legacy_cursor.as_deref(),
+                100,
+            )
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "push-dlq: scan failed");
+                PushConfigError::Internal
+            })?;
+        legacy_entries.extend(page.entries);
+        match page.next_cursor {
+            Some(next) if legacy_entries.len() < MAX_DLQ_LIST => legacy_cursor = Some(next),
+            _ => break,
+        }
+    }
     if !legacy_entries.is_empty()
         && crate::a2a_push_cutover::a2a_push_cutover_complete(store.as_ref())
             .await

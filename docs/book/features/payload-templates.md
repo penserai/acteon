@@ -223,8 +223,67 @@ The server validates:
 ### `GET /v1/templates` -- List Templates
 
 ```bash
-curl "http://localhost:8080/v1/templates"
+curl "http://localhost:8080/v1/templates?limit=25&offset=0"
 ```
+
+Lists one bounded page in the authenticated credential's scope. Both template
+and profile lists accept the same parameters:
+
+| Parameter | Meaning |
+| --- | --- |
+| `limit` | Maximum returned records, from 1 to 100 (default 100). |
+| `offset` | Records to skip across the traversal (default 0). Preserve this value on continuation requests. |
+| `cursor` | Opaque `next_cursor` from the previous response. URL-encode it and keep the original limit and offset. |
+
+```json
+{
+  "templates": [],
+  "count": 0,
+  "next_cursor": "opaque-continuation",
+  "examined": 25,
+  "index_migration": true
+}
+```
+
+`count` is the number of records in this page, not a catalog total. Each request
+reads one catalog page under a two-second storage deadline. Native lookahead
+may examine one additional candidate. Redis legacy migration uses SCAN's work
+hint and reports its actual examined work.
+Legacy index migration and offset skipping can return empty pages. Continue
+until `next_cursor` is null; even an unchanged cursor can represent migration
+progress. `examined` reports candidate work and `index_migration` identifies a
+migration page. Discovery failures are reported explicitly.
+
+Cursors are bound to the current credential, scope, catalog kind, limit and
+offset. They cannot be reused between templates and profiles. Invalid queries
+return 400, inaccessible credential scopes return 403, and unavailable discovery
+returns 503. The server derives tenant and namespace from authentication.
+
+Traversal is not a snapshot. Deleting an earlier row does not prevent
+continuation; newly inserted rows before the cursor require restarting the list.
+
+Existing SDK methods still fetch the first page. Consumers must follow
+continuation to discover all records on upgraded servers:
+
+| Client | Template/profile continuation |
+| --- | --- |
+| Rust | `list_templates_page(&TemplateQuery)` / `list_profiles_page(&TemplateQuery)` |
+| Python, sync and async | `list_templates(limit=25, offset=0, cursor=...)` / `list_profiles(...)` |
+| Node.js | `listTemplates({limit: 25, offset: 0, cursor})` / `listProfiles(...)` |
+| Go | `ListTemplatesPage(ctx, TemplateQuery{...})` / `ListProfilesPage(...)` |
+| Java | `listTemplates(25, 0, cursor)` / `listProfiles(25, 0, cursor)` |
+| CLI | `templates list` / `templates profiles list`, with `--limit`, `--offset`, `--cursor` |
+| MCP | `manage_templates` / `manage_template_profiles`, with `action: "list"`, `limit`, `offset`, `cursor` |
+
+The admin UI supports previous, next and restart navigation. Credential changes
+reset discovery and mutation success restarts the list. The playground supports
+paged profile suggestions and preserves an entered profile name across pages.
+
+For a bounded traversal example, run
+`cargo run -p acteon-simulation --example template_pagination` against a running
+server. Set `ACTEON_TEMPLATE_KIND=profiles` to discover profiles, and optionally
+`ACTEON_URL`, `ACTEON_API_KEY` and `ACTEON_TEMPLATE_CURSOR`. The example stops
+after 100 requests and prints a cursor for resuming if discovery is incomplete.
 
 ### `PUT /v1/templates/{id}` -- Update a Template
 
@@ -294,8 +353,12 @@ the same namespace + tenant scope. Referencing a nonexistent template returns
 ### `GET /v1/templates/profiles` -- List Profiles
 
 ```bash
-curl "http://localhost:8080/v1/templates/profiles"
+curl "http://localhost:8080/v1/templates/profiles?limit=25&offset=0"
 ```
+
+The response uses `profiles` in place of `templates`, with the same `count`,
+`next_cursor`, `examined` and `index_migration` fields and continuation rules
+[described above](#get-v1templates-list-templates).
 
 ### `PUT /v1/templates/profiles/{id}` -- Update a Profile
 
@@ -435,7 +498,7 @@ This ordering means:
 | Method | Path | Description |
 |--------|------|-------------|
 | `POST` | `/v1/templates` | Create a new template |
-| `GET` | `/v1/templates` | List templates (filterable by namespace and tenant) |
+| `GET` | `/v1/templates` | List one bounded template page in the authenticated scope |
 | `GET` | `/v1/templates/{id}` | Get template details |
 | `PUT` | `/v1/templates/{id}` | Update a template |
 | `DELETE` | `/v1/templates/{id}` | Delete a template (fails if referenced by profiles) |
@@ -445,7 +508,7 @@ This ordering means:
 | Method | Path | Description |
 |--------|------|-------------|
 | `POST` | `/v1/templates/profiles` | Create a new profile |
-| `GET` | `/v1/templates/profiles` | List profiles (filterable by namespace and tenant) |
+| `GET` | `/v1/templates/profiles` | List one bounded profile page in the authenticated scope |
 | `GET` | `/v1/templates/profiles/{id}` | Get profile details |
 | `PUT` | `/v1/templates/profiles/{id}` | Update a profile |
 | `DELETE` | `/v1/templates/profiles/{id}` | Delete a profile |

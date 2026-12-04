@@ -56,12 +56,15 @@ pub struct RecurringFilter {
     /// Optional status filter: "active" or "paused".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    /// Maximum number of results.
+    /// Maximum number of results (1..=100).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
-    /// Number of results to skip.
+    /// Number of results to skip across pages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<usize>,
+    /// Continuation cursor from the previous page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 /// Summary of a recurring action for list responses.
@@ -98,8 +101,17 @@ pub struct RecurringSummary {
 pub struct ListRecurringResponse {
     /// List of recurring action summaries.
     pub recurring_actions: Vec<RecurringSummary>,
-    /// Total count of results returned.
+    /// Number of results in this page.
     pub count: usize,
+    /// Continuation cursor for the next page.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// Storage candidates examined within this request's bounded budget.
+    #[serde(default)]
+    pub examined: usize,
+    /// Whether discovery is advancing legacy index migration.
+    #[serde(default)]
+    pub index_migration: bool,
 }
 
 /// Full detail response for a single recurring action.

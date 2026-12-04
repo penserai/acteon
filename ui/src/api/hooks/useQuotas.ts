@@ -1,4 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useIdentity } from './useIdentity'
 import { apiGet, apiPost, apiPut, apiDelete } from '../client'
 import type {
   QuotaPolicy,
@@ -12,27 +13,33 @@ import type {
 export function useQuotas(params: {
   provider?: string
   principal?: string
-}) {
+  cursor?: string
+}, pageIndex = 0) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['quotas', params],
-    queryFn: () => apiGet<QuotaListResponse>('/v1/quotas', params),
+    queryKey: ['quotas', identity, 'list', params, pageIndex],
+    queryFn: () => apiGet<QuotaListResponse>('/v1/quotas', { ...params, limit: 100 }),
+    enabled: !!identity,
+    staleTime: 0,
     refetchInterval: 30000,
   })
 }
 
 export function useQuota(id: string | undefined) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['quotas', id],
+    queryKey: ['quotas', identity, 'detail', id],
     queryFn: () => apiGet<QuotaPolicy>(`/v1/quotas/${id}`),
-    enabled: !!id,
+    enabled: !!id && !!identity,
   })
 }
 
 export function useQuotaUsage(id: string | undefined) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['quotas', id, 'usage'],
+    queryKey: ['quotas', identity, 'usage', id],
     queryFn: () => apiGet<QuotaUsage>(`/v1/quotas/${id}/usage`),
-    enabled: !!id,
+    enabled: !!id && !!identity,
     refetchInterval: 15000,
   })
 }

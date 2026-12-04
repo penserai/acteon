@@ -1,3 +1,4 @@
+import { CursorPagination } from '../../components/ui/CursorPagination'
 import { useState } from 'react'
 import { createDataTableColumnHelper } from '../../components/ui/tableFeatures'
 import { Plus, Pencil, Trash2, Link } from 'lucide-react'
@@ -35,7 +36,8 @@ export function ProfilesTab() {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<TemplateProfile | null>(null)
 
-  const { data, isLoading } = useTemplateProfiles()
+  const [history, setHistory] = useState<string[]>([])
+  const { data, isLoading, isFetching, error, refetch } = useTemplateProfiles(history.at(-1), history.length)
 
   const { data: selectedProfile } = useTemplateProfile(selectedId ?? undefined)
 
@@ -47,6 +49,7 @@ export function ProfilesTab() {
     if (!deleteTarget) return
     deleteMutation.mutate(deleteTarget.id, {
       onSuccess: () => {
+        setHistory([])
         toast('success', 'Profile deleted')
         setDeleteTarget(null)
         if (selectedId === deleteTarget.id) setSelectedId(null)
@@ -133,14 +136,17 @@ export function ProfilesTab() {
         </Button>
       </div>
 
-      <DataTable
-        data={data?.profiles ?? []}
-        columns={columns}
-        loading={isLoading}
-        onRowClick={(row) => setSelectedId(row.id)}
-        emptyTitle="No profiles"
-        emptyDescription="Create a template profile to compose named fields from templates."
-      />
+      <CursorPagination label="Profiles" history={history} setHistory={setHistory} page={data} error={error} fetching={isFetching} restart={() => { setHistory([]); void refetch() }} />
+      {!error && (
+        <DataTable
+          data={data?.profiles ?? []}
+          columns={columns}
+          loading={isLoading}
+          onRowClick={(row) => setSelectedId(row.id)}
+          emptyTitle="No profiles on this page"
+          emptyDescription="Create a template profile to compose named fields from templates."
+        />
+      )}
 
       {/* Create modal */}
       <ProfileFormModal
@@ -150,6 +156,7 @@ export function ProfilesTab() {
         onSubmit={(req) => {
           createMutation.mutate(req, {
             onSuccess: (res) => {
+              setHistory([])
               toast('success', 'Profile created', `ID: ${res.id}`)
               setShowCreate(false)
             },
@@ -174,6 +181,7 @@ export function ProfilesTab() {
             }
             updateMutation.mutate({ id: editTarget.id, body }, {
               onSuccess: () => {
+                setHistory([])
                 toast('success', 'Profile updated')
                 setEditTarget(null)
               },

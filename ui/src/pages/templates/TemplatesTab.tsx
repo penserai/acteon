@@ -1,3 +1,4 @@
+import { CursorPagination } from '../../components/ui/CursorPagination'
 import { useState } from 'react'
 import { createDataTableColumnHelper } from '../../components/ui/tableFeatures'
 import { Plus, Pencil, Trash2, FileText } from 'lucide-react'
@@ -34,7 +35,8 @@ export function TemplatesTab() {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<Template | null>(null)
 
-  const { data, isLoading } = useTemplates()
+  const [history, setHistory] = useState<string[]>([])
+  const { data, isLoading, isFetching, error, refetch } = useTemplates(history.at(-1), history.length)
 
   const { data: selectedTemplate } = useTemplate(selectedId ?? undefined)
 
@@ -46,6 +48,7 @@ export function TemplatesTab() {
     if (!deleteTarget) return
     deleteMutation.mutate(deleteTarget.id, {
       onSuccess: () => {
+        setHistory([])
         toast('success', 'Template deleted')
         setDeleteTarget(null)
         if (selectedId === deleteTarget.id) setSelectedId(null)
@@ -124,14 +127,17 @@ export function TemplatesTab() {
         </Button>
       </div>
 
-      <DataTable
-        data={data?.templates ?? []}
-        columns={columns}
-        loading={isLoading}
-        onRowClick={(row) => setSelectedId(row.id)}
-        emptyTitle="No templates"
-        emptyDescription="Create a payload template to reuse structured content across actions."
-      />
+      <CursorPagination label="Templates" history={history} setHistory={setHistory} page={data} error={error} fetching={isFetching} restart={() => { setHistory([]); void refetch() }} />
+      {!error && (
+        <DataTable
+          data={data?.templates ?? []}
+          columns={columns}
+          loading={isLoading}
+          onRowClick={(row) => setSelectedId(row.id)}
+          emptyTitle="No templates on this page"
+          emptyDescription="Create a payload template to reuse structured content across actions."
+        />
+      )}
 
       {/* Create modal */}
       <TemplateFormModal
@@ -141,6 +147,7 @@ export function TemplatesTab() {
         onSubmit={(req) => {
           createMutation.mutate(req, {
             onSuccess: (res) => {
+              setHistory([])
               toast('success', 'Template created', `ID: ${res.id}`)
               setShowCreate(false)
             },
@@ -165,6 +172,7 @@ export function TemplatesTab() {
             }
             updateMutation.mutate({ id: editTarget.id, body }, {
               onSuccess: () => {
+                setHistory([])
                 toast('success', 'Template updated')
                 setEditTarget(null)
               },

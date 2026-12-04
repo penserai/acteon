@@ -1,3 +1,4 @@
+import { CursorPagination } from '../../components/ui/CursorPagination'
 import { useState, useCallback } from 'react'
 import { Play, AlertTriangle } from 'lucide-react'
 import {
@@ -28,7 +29,8 @@ export function PlaygroundTab() {
   const [renderError, setRenderError] = useState('')
 
   // Load available profiles for the selected scope
-  const { data: profilesData } = useTemplateProfiles()
+  const [history, setHistory] = useState<string[]>([])
+  const { data: profilesData, error: profilesError, isFetching, refetch } = useTemplateProfiles(history.at(-1), history.length)
   const availableProfiles = profilesData?.profiles ?? []
 
   const handleRender = useCallback(() => {
@@ -81,28 +83,18 @@ export function PlaygroundTab() {
             <label className={shared.textareaLabel} htmlFor="playground-profile">
               Profile
             </label>
-            {availableProfiles.length > 0 ? (
-              <select
-                id="playground-profile"
-                className={styles.selectInput}
-                value={profile}
-                onChange={(e) => setProfile(e.target.value)}
-              >
-                <option value="">Select a profile...</option>
-                {availableProfiles.map((p) => (
-                  <option key={p.id} value={p.name}>
-                    {p.name}
-                    {p.description ? ` — ${p.description}` : ''}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <Input
-                value={profile}
-                onChange={(e) => setProfile(e.target.value)}
-                placeholder="profile-name"
-              />
-            )}
+            <Input
+              id="playground-profile"
+              list="playground-profiles"
+              value={profile}
+              onChange={(e) => setProfile(e.target.value)}
+              placeholder="Enter or choose a profile name"
+            />
+            <datalist id="playground-profiles">
+              {!profilesError && availableProfiles.map(p => <option key={p.id} value={p.name}>{p.description ?? p.name}</option>)}
+            </datalist>
+            <p>Enter a profile name or browse suggestions. Your selection is kept while paging.</p>
+            <CursorPagination label="Profiles" history={history} setHistory={setHistory} page={profilesData} error={profilesError} fetching={isFetching} restart={() => { setHistory([]); void refetch() }} />
           </div>
 
           <div>

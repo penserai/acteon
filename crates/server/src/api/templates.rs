@@ -96,8 +96,14 @@ pub struct TemplateResponse {
 pub struct ListTemplatesResponse {
     /// List of templates.
     pub templates: Vec<TemplateResponse>,
-    /// Total count of results returned.
+    /// Number of results in this page.
     pub count: usize,
+    /// Continue even when this page is empty.
+    pub next_cursor: Option<String>,
+    /// Catalog entries examined within this request's bounded budget.
+    pub examined: usize,
+    /// Whether discovery is advancing legacy index migration.
+    pub index_migration: bool,
 }
 
 /// Request body for creating a template profile.
@@ -168,8 +174,14 @@ pub struct ProfileResponse {
 pub struct ListProfilesResponse {
     /// List of profiles.
     pub profiles: Vec<ProfileResponse>,
-    /// Total count of results returned.
+    /// Number of results in this page.
     pub count: usize,
+    /// Continue even when this page is empty.
+    pub next_cursor: Option<String>,
+    /// Catalog entries examined within this request's bounded budget.
+    pub examined: usize,
+    /// Whether discovery is advancing legacy index migration.
+    pub index_migration: bool,
 }
 
 /// Request body for template render preview.
@@ -209,12 +221,15 @@ pub struct ListTemplatesParams {
     #[serde(default)]
     #[param(ignore)]
     pub tenant: Option<String>,
-    /// Maximum number of results (default: 100).
+    /// Maximum number of results (1..=100; default: 100).
     #[serde(default = "default_limit")]
     pub limit: usize,
-    /// Number of results to skip (default: 0).
+    /// Number of results to skip across pages (default: 0).
     #[serde(default)]
     pub offset: usize,
+    /// Opaque continuation; preserve the original limit and offset.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 fn default_limit() -> usize {
@@ -439,11 +454,13 @@ pub async fn create_template(
     path = "/v1/templates",
     tag = "Templates",
     summary = "List templates",
-    description = "Returns templates, optionally filtered by namespace and tenant.",
+    description = "Returns one bounded page in the authenticated scope. Follow next_cursor even on empty pages, preserving limit and offset.",
     params(ListTemplatesParams),
     responses(
         (status = 200, description = "Template list", body = ListTemplatesResponse),
-        (status = 500, description = "Internal server error", body = ErrorResponse),
+        (status = 400, description = "Invalid pagination query", body = ErrorResponse),
+        (status = 403, description = "Scope access denied", body = ErrorResponse),
+        (status = 503, description = "Discovery unavailable", body = ErrorResponse),
     )
 )]
 pub async fn list_templates(
@@ -451,60 +468,32 @@ pub async fn list_templates(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     ScopedQuery(params): ScopedQuery<ListTemplatesParams>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.as_ref();
-    let state_store = gw.state_store();
-
-    let results = match state_store.scan_keys_by_kind(KeyKind::Template).await {
-        Ok(r) => r,
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
-
-    let mut templates: Vec<TemplateResponse> = Vec::new();
-    let mut skipped = 0usize;
-
-    for (_key, value) in results {
-        // Skip index keys (they store just the ID, not a full Template).
-        let Ok(tpl) = serde_json::from_str::<Template>(&value) else {
-            continue;
-        };
-
-        // Tenant scoping: never surface templates the caller's grants don't
-        // cover, regardless of the requested namespace/tenant filter.
-        if !identity.can_manage_scope(&tpl.tenant, &tpl.namespace) {
-            continue;
-        }
-
-        if let Some(ref ns) = params.namespace
-            && tpl.namespace != *ns
-        {
-            continue;
-        }
-        if let Some(ref t) = params.tenant
-            && tpl.tenant != *t
-        {
-            continue;
-        }
-
-        if skipped < params.offset {
-            skipped += 1;
-            continue;
-        }
-        if templates.len() >= params.limit {
-            break;
-        }
-
-        templates.push(template_to_response(&tpl));
-    }
-
-    let count = templates.len();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!(ListTemplatesResponse {
-            templates,
-            count
-        })),
+    let page = match super::catalog_page::page::<Template>(
+        state.gateway.state_store().as_ref(),
+        &identity,
+        super::catalog_page::CatalogQuery {
+            kind: KeyKind::Template,
+            limit: params.limit,
+            offset: params.offset,
+            cursor: params.cursor.as_deref(),
+            filters: serde_json::Value::Null,
+        },
+        |_| true,
     )
-        .into_response()
+    .await
+    {
+        Ok(page) => page,
+        Err(response) => return response,
+    };
+    let templates: Vec<_> = page.entries.iter().map(template_to_response).collect();
+    Json(ListTemplatesResponse {
+        count: templates.len(),
+        templates,
+        next_cursor: page.next_cursor,
+        examined: page.examined,
+        index_migration: page.index_migration,
+    })
+    .into_response()
 }
 
 /// `GET /v1/templates/{id}` -- get a single template.
@@ -745,11 +734,13 @@ pub async fn create_profile(
     path = "/v1/templates/profiles",
     tag = "Templates",
     summary = "List template profiles",
-    description = "Returns template profiles, optionally filtered by namespace and tenant.",
+    description = "Returns one bounded page in the authenticated scope. Follow next_cursor even on empty pages, preserving limit and offset.",
     params(ListTemplatesParams),
     responses(
         (status = 200, description = "Profile list", body = ListProfilesResponse),
-        (status = 500, description = "Internal server error", body = ErrorResponse),
+        (status = 400, description = "Invalid pagination query", body = ErrorResponse),
+        (status = 403, description = "Scope access denied", body = ErrorResponse),
+        (status = 503, description = "Discovery unavailable", body = ErrorResponse),
     )
 )]
 pub async fn list_profiles(
@@ -757,58 +748,32 @@ pub async fn list_profiles(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     ScopedQuery(params): ScopedQuery<ListTemplatesParams>,
 ) -> impl IntoResponse {
-    let gw = state.gateway.as_ref();
-    let state_store = gw.state_store();
-
-    let results = match state_store
-        .scan_keys_by_kind(KeyKind::TemplateProfile)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
-
-    let mut profiles: Vec<ProfileResponse> = Vec::new();
-    let mut skipped = 0usize;
-
-    for (_key, value) in results {
-        let Ok(prof) = serde_json::from_str::<TemplateProfile>(&value) else {
-            continue;
-        };
-
-        // Tenant scoping: never surface profiles outside the caller's grants.
-        if !identity.can_manage_scope(&prof.tenant, &prof.namespace) {
-            continue;
-        }
-
-        if let Some(ref ns) = params.namespace
-            && prof.namespace != *ns
-        {
-            continue;
-        }
-        if let Some(ref t) = params.tenant
-            && prof.tenant != *t
-        {
-            continue;
-        }
-
-        if skipped < params.offset {
-            skipped += 1;
-            continue;
-        }
-        if profiles.len() >= params.limit {
-            break;
-        }
-
-        profiles.push(profile_to_response(&prof));
-    }
-
-    let count = profiles.len();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!(ListProfilesResponse { profiles, count })),
+    let page = match super::catalog_page::page::<TemplateProfile>(
+        state.gateway.state_store().as_ref(),
+        &identity,
+        super::catalog_page::CatalogQuery {
+            kind: KeyKind::TemplateProfile,
+            limit: params.limit,
+            offset: params.offset,
+            cursor: params.cursor.as_deref(),
+            filters: serde_json::Value::Null,
+        },
+        |_| true,
     )
-        .into_response()
+    .await
+    {
+        Ok(page) => page,
+        Err(response) => return response,
+    };
+    let profiles: Vec<_> = page.entries.iter().map(profile_to_response).collect();
+    Json(ListProfilesResponse {
+        count: profiles.len(),
+        profiles,
+        next_cursor: page.next_cursor,
+        examined: page.examined,
+        index_migration: page.index_migration,
+    })
+    .into_response()
 }
 
 /// `GET /v1/templates/profiles/{id}` -- get a single profile.

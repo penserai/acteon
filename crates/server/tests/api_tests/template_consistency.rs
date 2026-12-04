@@ -224,7 +224,7 @@ async fn delayed_post_commit_refresh_cannot_replace_a_newer_catalog() {
     let (reached, resume) = store
         .pause_next_read(
             KeyKind::Template,
-            ReadOperation::ScanByKind,
+            ReadOperation::ScanByKindBounded,
             FaultTiming::After,
         )
         .unwrap();

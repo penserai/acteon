@@ -597,6 +597,7 @@ export function parseAuditPage(data: Record<string, unknown>): AuditPage {
 export interface EventQuery {
   status?: string;
   limit?: number;
+  cursor?: string;
 }
 
 /**
@@ -607,6 +608,7 @@ export function eventQueryToParams(query: EventQuery): URLSearchParams {
 
   if (query.status) params.set("status", query.status);
   if (query.limit !== undefined) params.set("limit", query.limit.toString());
+  if (query.cursor !== undefined) params.set("cursor", query.cursor);
   return params;
 }
 
@@ -638,6 +640,9 @@ export function parseEventState(data: Record<string, unknown>): EventState {
 export interface EventListResponse {
   events: EventState[];
   count: number;
+  nextCursor?: string;
+  examined: number;
+  indexMigration: boolean;
 }
 
 /**
@@ -648,6 +653,9 @@ export function parseEventListResponse(data: Record<string, unknown>): EventList
   return {
     events: events.map(parseEventState),
     count: data.count as number,
+    nextCursor: (data.next_cursor as string | null | undefined) ?? undefined,
+    examined: (data.examined as number | undefined) ?? 0,
+    indexMigration: (data.index_migration as boolean | undefined) ?? false,
   };
 }
 
@@ -1277,6 +1285,9 @@ export function parseQuotaPolicy(data: Record<string, unknown>): QuotaPolicy {
 export interface ListQuotasResponse {
   quotas: QuotaPolicy[];
   count: number;
+  nextCursor?: string | null;
+  examined: number;
+  indexMigration: boolean;
 }
 
 /** Parse a ListQuotasResponse from API response. */
@@ -1285,6 +1296,9 @@ export function parseListQuotasResponse(data: Record<string, unknown>): ListQuot
   return {
     quotas: items.map(parseQuotaPolicy),
     count: data.count as number,
+    nextCursor: data.next_cursor as string | null | undefined,
+    examined: (data.examined as number | undefined) ?? 0,
+    indexMigration: (data.index_migration as boolean | undefined) ?? false,
   };
 }
 
@@ -2458,6 +2472,9 @@ export function updateTemplateRequestToApi(req: UpdateTemplateRequest): Record<s
 export interface ListTemplatesResponse {
   templates: TemplateInfo[];
   count: number;
+  nextCursor?: string;
+  examined: number;
+  indexMigration: boolean;
 }
 
 /** Parse a ListTemplatesResponse from API response. */
@@ -2466,6 +2483,9 @@ export function parseListTemplatesResponse(data: Record<string, unknown>): ListT
   return {
     templates: items.map(parseTemplateInfo),
     count: data.count as number,
+    nextCursor: data.next_cursor as string | undefined ?? undefined,
+    examined: (data.examined as number | undefined) ?? 0,
+    indexMigration: (data.index_migration as boolean | undefined) ?? false,
   };
 }
 
@@ -2540,6 +2560,9 @@ export function updateProfileRequestToApi(req: UpdateProfileRequest): Record<str
 export interface ListProfilesResponse {
   profiles: TemplateProfileInfo[];
   count: number;
+  nextCursor?: string;
+  examined: number;
+  indexMigration: boolean;
 }
 
 /** Parse a ListProfilesResponse from API response. */
@@ -2548,6 +2571,9 @@ export function parseListProfilesResponse(data: Record<string, unknown>): ListPr
   return {
     profiles: items.map(parseTemplateProfileInfo),
     count: data.count as number,
+    nextCursor: data.next_cursor as string | undefined ?? undefined,
+    examined: (data.examined as number | undefined) ?? 0,
+    indexMigration: (data.index_migration as boolean | undefined) ?? false,
   };
 }
 

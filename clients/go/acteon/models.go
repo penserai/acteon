@@ -610,6 +610,7 @@ type AuditPage struct {
 type EventQuery struct {
 	Status string
 	Limit  int
+	Cursor *string
 }
 
 // EventState represents the current state of an event.
@@ -622,8 +623,11 @@ type EventState struct {
 
 // EventListResponse represents the response from listing events.
 type EventListResponse struct {
-	Events []EventState `json:"events"`
-	Count  int          `json:"count"`
+	Events         []EventState `json:"events"`
+	Count          int          `json:"count"`
+	NextCursor     *string      `json:"next_cursor,omitempty"`
+	Examined       int          `json:"examined"`
+	IndexMigration bool         `json:"index_migration"`
 }
 
 // TransitionResponse represents the response from transitioning an event.
@@ -967,8 +971,11 @@ type QuotaPolicy struct {
 
 // ListQuotasResponse is the response from listing quota policies.
 type ListQuotasResponse struct {
-	Quotas []QuotaPolicy `json:"quotas"`
-	Count  int           `json:"count"`
+	NextCursor     *string       `json:"next_cursor,omitempty"`
+	Examined       int           `json:"examined"`
+	IndexMigration bool          `json:"index_migration"`
+	Quotas         []QuotaPolicy `json:"quotas"`
+	Count          int           `json:"count"`
 }
 
 // QuotaUsage represents current usage statistics for a quota.
@@ -1571,10 +1578,21 @@ type UpdateTemplateRequest struct {
 	Labels      map[string]string `json:"labels,omitempty"`
 }
 
+// TemplateQuery pages template and profile discovery. Preserve limit and offset
+// when following NextCursor, including after an empty page.
+type TemplateQuery struct {
+	Limit  *int
+	Offset *int
+	Cursor *string
+}
+
 // ListTemplatesResponse is the response from listing templates.
 type ListTemplatesResponse struct {
-	Templates []TemplateInfo `json:"templates"`
-	Count     int            `json:"count"`
+	Templates      []TemplateInfo `json:"templates"`
+	Count          int            `json:"count"`
+	NextCursor     *string        `json:"next_cursor,omitempty"`
+	Examined       int            `json:"examined"`
+	IndexMigration bool           `json:"index_migration"`
 }
 
 // TemplateProfileField represents a field in a template profile.
@@ -1613,8 +1631,11 @@ type UpdateProfileRequest struct {
 
 // ListProfilesResponse is the response from listing template profiles.
 type ListProfilesResponse struct {
-	Profiles []TemplateProfileInfo `json:"profiles"`
-	Count    int                   `json:"count"`
+	Profiles       []TemplateProfileInfo `json:"profiles"`
+	Count          int                   `json:"count"`
+	NextCursor     *string               `json:"next_cursor,omitempty"`
+	Examined       int                   `json:"examined"`
+	IndexMigration bool                  `json:"index_migration"`
 }
 
 // RenderPreviewRequest is the request to render a template profile with payload data.
@@ -2444,3 +2465,12 @@ type ListSwarmRunsResponse struct {
 
 // IsProviderPending reports work that needs observation instead of a new send.
 func (o *ActionOutcome) IsProviderPending() bool { return o.Type == OutcomeProviderPending }
+
+// QuotaQuery bounds discovery. Keep filters, limit and offset unchanged with Cursor.
+type QuotaQuery struct {
+	Provider  *string
+	Principal *string
+	Limit     *int
+	Offset    *int
+	Cursor    *string
+}

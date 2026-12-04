@@ -1,3 +1,18 @@
+/// Pagination shared by template and profile discovery. Preserve these values
+/// when following `next_cursor`, including after an empty page.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct TemplateQuery {
+    /// Maximum results (1..=100).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Results to skip across pages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Opaque continuation from the previous response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
 use serde::{Deserialize, Serialize};
 
 use crate::dispatch::ErrorResponse;
@@ -116,8 +131,17 @@ pub struct UpdateProfileRequest {
 pub struct ListTemplatesResponse {
     /// List of templates.
     pub templates: Vec<TemplateInfo>,
-    /// Total count of results.
+    /// Number of results in this page.
     pub count: usize,
+    /// Continuation, including after an empty page.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// Entries examined in this page.
+    #[serde(default)]
+    pub examined: usize,
+    /// Whether legacy index migration is advancing.
+    #[serde(default)]
+    pub index_migration: bool,
 }
 
 /// Response from listing template profiles.
@@ -125,8 +149,17 @@ pub struct ListTemplatesResponse {
 pub struct ListProfilesResponse {
     /// List of template profiles.
     pub profiles: Vec<TemplateProfileInfo>,
-    /// Total count of results.
+    /// Number of results in this page.
     pub count: usize,
+    /// Continuation, including after an empty page.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// Entries examined in this page.
+    #[serde(default)]
+    pub examined: usize,
+    /// Whether legacy index migration is advancing.
+    #[serde(default)]
+    pub index_migration: bool,
 }
 
 /// Request to render a template preview.
@@ -181,10 +214,19 @@ impl ActeonClient {
 
     /// List templates, within the authenticated credential context.
     pub async fn list_templates(&self) -> Result<ListTemplatesResponse, Error> {
+        self.list_templates_page(&TemplateQuery::default()).await
+    }
+
+    /// Fetch one bounded page; follow continuation even when empty.
+    pub async fn list_templates_page(
+        &self,
+        query: &TemplateQuery,
+    ) -> Result<ListTemplatesResponse, Error> {
         let url = format!("{}/v1/templates", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
+            .query(query)
             .send()
             .await
             .map_err(|e| Error::Connection(e.to_string()))?;
@@ -330,10 +372,19 @@ impl ActeonClient {
 
     /// List template profiles, within the authenticated credential context.
     pub async fn list_profiles(&self) -> Result<ListProfilesResponse, Error> {
+        self.list_profiles_page(&TemplateQuery::default()).await
+    }
+
+    /// Fetch one bounded page; follow continuation even when empty.
+    pub async fn list_profiles_page(
+        &self,
+        query: &TemplateQuery,
+    ) -> Result<ListProfilesResponse, Error> {
         let url = format!("{}/v1/templates/profiles", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
+            .query(query)
             .send()
             .await
             .map_err(|e| Error::Connection(e.to_string()))?;

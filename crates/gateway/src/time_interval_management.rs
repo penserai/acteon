@@ -391,7 +391,9 @@ impl Gateway {
         else {
             return Ok(self.time_interval_cache_size());
         };
-        let rows = self.state.scan_keys_by_kind(KeyKind::TimeInterval).await?;
+        let rows = self
+            .scan_kind_bounded_for_refresh(KeyKind::TimeInterval)
+            .await?;
         self.install_time_interval_sync_snapshot(rows, ticket).await
     }
 }

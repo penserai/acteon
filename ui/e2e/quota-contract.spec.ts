@@ -14,7 +14,7 @@ async function setupQuotas(page: Page, initial: Record<string, unknown> | null =
   await page.route('**/v1/stream', route => route.fulfill({ contentType: 'text/event-stream', body: ': ready\n\n' }))
   let policy = initial
   const writes: unknown[] = []
-  await page.route('**/v1/quotas', async route => {
+  await page.route(/\/v1\/quotas(?:\?|$)/, async route => {
     if (route.request().method() === 'POST') {
       const body = route.request().postDataJSON()
       writes.push(body)

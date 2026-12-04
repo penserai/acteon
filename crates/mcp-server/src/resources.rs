@@ -100,6 +100,7 @@ async fn read_events(ops: &OpsClient, uri: &str) -> Result<ReadResourceResult, M
     let query = EventQuery {
         status: None,
         limit: Some(50),
+        cursor: None,
     };
 
     let events = ops

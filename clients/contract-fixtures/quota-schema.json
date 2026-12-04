@@ -96,9 +96,25 @@
       "description": "Response for listing quota policies.",
       "properties": {
         "count": {
-          "description": "Total count of results returned.",
+          "description": "Count on this page, not a global total.",
           "minimum": 0,
           "type": "integer"
+        },
+        "examined": {
+          "description": "Candidate work performed by this request.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "index_migration": {
+          "description": "Scoped discovery is rebuilding its index.",
+          "type": "boolean"
+        },
+        "next_cursor": {
+          "description": "Continue even when quotas is empty; null ends traversal.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "quotas": {
           "description": "List of quota policies.",
@@ -110,7 +126,9 @@
       },
       "required": [
         "quotas",
-        "count"
+        "count",
+        "examined",
+        "index_migration"
       ],
       "type": "object"
     },

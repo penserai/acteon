@@ -126,7 +126,7 @@ async fn delayed_post_commit_schedule_refresh_cannot_restore_older_configuration
             KeyKind::TimeInterval
         };
         let (reached, resume) = store
-            .pause_next_read(kind, ReadOperation::ScanByKind, FaultTiming::After)
+            .pause_next_read(kind, ReadOperation::ScanByKindBounded, FaultTiming::After)
             .unwrap();
         let field = if silence { "comment" } else { "description" };
         let pending = tokio::spawn({

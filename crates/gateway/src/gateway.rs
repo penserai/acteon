@@ -355,6 +355,21 @@ pub struct Gateway {
     pub(crate) max_inline_bytes: u64,
     /// Maximum number of attachments per action.
     pub(crate) max_attachments_per_action: usize,
+    /// Per-(namespace, tenant, queue) rotating cursor for bounded worker polling.
+    pub(crate) queue_poll_cursors: parking_lot::Mutex<HashMap<(String, String, String), String>>,
+}
+
+/// One bounded page returned by a gateway discovery method.
+#[derive(Debug, Clone)]
+pub struct GatewayListPage<T> {
+    /// Decoded entries matching the query filter in this page.
+    pub entries: Vec<T>,
+    /// Opaque continuation cursor for the next page, if more candidates may exist.
+    pub next_cursor: Option<String>,
+    /// Number of backend candidate rows examined in this request.
+    pub examined: usize,
+    /// Whether the backend is advancing an index migration.
+    pub index_migration: bool,
 }
 
 impl std::fmt::Debug for Gateway {
@@ -7642,21 +7657,33 @@ impl Gateway {
         }
     }
 
-    /// List chain executions, optionally filtered by status.
-    pub async fn list_chains(
+    /// List one bounded page of chain executions, optionally filtered by status.
+    pub async fn list_chains_page(
         &self,
         namespace: &str,
         tenant: &str,
         status_filter: Option<&ChainStatus>,
-    ) -> Result<Vec<ChainState>, GatewayError> {
-        // Scan the pending chains index for active chains.
-        let entries = self
-            .state
-            .scan_keys(namespace, tenant, KeyKind::PendingChains, None)
-            .await?;
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<GatewayListPage<ChainState>, GatewayError> {
+        let bounded_limit = limit.clamp(1, 100);
+        let deadline = Duration::from_secs(2);
+        let page = tokio::time::timeout(
+            deadline,
+            self.state.scan_keys_page_bounded(
+                namespace,
+                tenant,
+                KeyKind::PendingChains,
+                None,
+                after,
+                bounded_limit,
+            ),
+        )
+        .await
+        .map_err(|_| GatewayError::State(acteon_state::StateError::Timeout(deadline)))??;
 
         let mut chains = Vec::new();
-        for (_, val) in &entries {
+        for (_, val) in &page.entries {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(val)
                 && let Some(chain_id) = parsed.get("chain_id").and_then(|v| v.as_str())
                 && let Ok(Some(state)) = self.get_chain_status(namespace, tenant, chain_id).await
@@ -7666,6 +7693,43 @@ impl Gateway {
             }
         }
 
+        Ok(GatewayListPage {
+            entries: chains,
+            next_cursor: page.next_cursor,
+            examined: page.examined,
+            index_migration: page.index_migration,
+        })
+    }
+
+    /// List chain executions, optionally filtered by status.
+    ///
+    /// Traverses bounded candidate pages (up to 10 pages / 1,000 candidates).
+    /// Callers requiring explicit continuation should use [`Self::list_chains_page`].
+    pub async fn list_chains(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        status_filter: Option<&ChainStatus>,
+    ) -> Result<Vec<ChainState>, GatewayError> {
+        let mut chains = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut data_pages = 0usize;
+        let mut migration_hops = 0usize;
+        while data_pages < 10 && migration_hops < 256 {
+            let page = self
+                .list_chains_page(namespace, tenant, status_filter, cursor.as_deref(), 100)
+                .await?;
+            if page.entries.is_empty() && page.index_migration {
+                migration_hops += 1;
+            } else {
+                data_pages += 1;
+                chains.extend(page.entries);
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
         Ok(chains)
     }
 
@@ -8433,19 +8497,32 @@ impl Gateway {
         }))
     }
 
-    /// List pending approvals for a namespace/tenant.
-    pub async fn list_pending_approvals(
+    /// List one bounded page of pending approvals for a namespace/tenant.
+    pub async fn list_pending_approvals_page(
         &self,
         namespace: &str,
         tenant: &str,
-    ) -> Result<Vec<ApprovalStatus>, GatewayError> {
-        let entries = self
-            .state
-            .scan_keys(namespace, tenant, KeyKind::Approval, None)
-            .await?;
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<GatewayListPage<ApprovalStatus>, GatewayError> {
+        let bounded_limit = limit.clamp(1, 100);
+        let deadline = Duration::from_secs(2);
+        let page = tokio::time::timeout(
+            deadline,
+            self.state.scan_keys_page_bounded(
+                namespace,
+                tenant,
+                KeyKind::Approval,
+                None,
+                after,
+                bounded_limit,
+            ),
+        )
+        .await
+        .map_err(|_| GatewayError::State(acteon_state::StateError::Timeout(deadline)))??;
 
         let mut results = Vec::new();
-        for (_key, raw) in entries {
+        for (_key, raw) in page.entries {
             let Ok(val) = self.decrypt_state_value(&raw) else {
                 continue;
             };
@@ -8461,7 +8538,95 @@ impl Gateway {
                 });
             }
         }
+        Ok(GatewayListPage {
+            entries: results,
+            next_cursor: page.next_cursor,
+            examined: page.examined,
+            index_migration: page.index_migration,
+        })
+    }
+
+    /// List pending approvals for a namespace/tenant.
+    ///
+    /// Traverses bounded candidate pages (up to 10 pages / 1,000 candidates).
+    /// Callers requiring explicit continuation should use [`Self::list_pending_approvals_page`].
+    pub async fn list_pending_approvals(
+        &self,
+        namespace: &str,
+        tenant: &str,
+    ) -> Result<Vec<ApprovalStatus>, GatewayError> {
+        let mut results = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut data_pages = 0usize;
+        let mut migration_hops = 0usize;
+        while data_pages < 10 && migration_hops < 256 {
+            let page = self
+                .list_pending_approvals_page(namespace, tenant, cursor.as_deref(), 100)
+                .await?;
+            if page.entries.is_empty() && page.index_migration {
+                migration_hops += 1;
+            } else {
+                data_pages += 1;
+                results.extend(page.entries);
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
         Ok(results)
+    }
+
+    /// Bounded cross-scope scan helper for foreground configuration cache
+    /// refreshes. Uses `scan_keys_by_kind_page_bounded` with a 2-second
+    /// deadline and bounded page budget so a foreground mutation never triggers
+    /// an unbounded full-store scan; oversized catalogs fail closed and defer
+    /// to background reconciliation.
+    pub(crate) async fn scan_kind_bounded_for_refresh(
+        &self,
+        kind: KeyKind,
+    ) -> Result<Vec<(String, String)>, GatewayError> {
+        const MAX_DATA_PAGES: usize = 25;
+        const MAX_MIGRATION_HOPS: usize = 256;
+        const PAGE_SIZE: usize = 100;
+        let deadline = Duration::from_secs(2);
+        let started = tokio::time::Instant::now();
+        let mut rows = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut data_pages = 0usize;
+        let mut migration_hops = 0usize;
+
+        while data_pages < MAX_DATA_PAGES && migration_hops < MAX_MIGRATION_HOPS {
+            let remaining = deadline
+                .checked_sub(started.elapsed())
+                .ok_or(GatewayError::State(acteon_state::StateError::Timeout(
+                    deadline,
+                )))?;
+            let page = tokio::time::timeout(
+                remaining,
+                self.state.scan_keys_by_kind_page_bounded(
+                    kind.clone(),
+                    cursor.as_deref(),
+                    PAGE_SIZE,
+                ),
+            )
+            .await
+            .map_err(|_| GatewayError::State(acteon_state::StateError::Timeout(deadline)))??;
+            if page.entries.is_empty() && page.index_migration {
+                migration_hops += 1;
+            } else {
+                data_pages += 1;
+                rows.extend(page.entries);
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(rows),
+            }
+        }
+
+        Err(GatewayError::State(acteon_state::StateError::Backend(
+            "foreground configuration refresh exceeded bounded candidate budget".into(),
+        )))
     }
 
     /// Register a state machine configuration.
@@ -8663,6 +8828,58 @@ impl acteon_state::StateStore for PlaygroundStateStore<'_> {
     ) -> Result<Vec<(String, String)>, acteon_state::StateError> {
         self.inner.scan_keys_by_kind(k).await
     }
+    async fn scan_keys_page_bounded(
+        &self,
+        ns: &str,
+        t: &str,
+        k: acteon_state::KeyKind,
+        p: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::BoundedStateScanPage, acteon_state::StateError> {
+        self.inner
+            .scan_keys_page_bounded(ns, t, k, p, after, limit)
+            .await
+    }
+    async fn scan_keys_by_kind_page_bounded(
+        &self,
+        k: acteon_state::KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::BoundedStateScanPage, acteon_state::StateError> {
+        self.inner
+            .scan_keys_by_kind_page_bounded(k, after, limit)
+            .await
+    }
+    async fn scan_keys_page(
+        &self,
+        ns: &str,
+        t: &str,
+        k: acteon_state::KeyKind,
+        p: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::StateScanPage, acteon_state::StateError> {
+        self.inner.scan_keys_page(ns, t, k, p, after, limit).await
+    }
+    async fn scan_keys_by_kind_page(
+        &self,
+        k: acteon_state::KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::StateScanPage, acteon_state::StateError> {
+        self.inner.scan_keys_by_kind_page(k, after, limit).await
+    }
+    async fn scan_hint_keys_page(
+        &self,
+        ns: &str,
+        t: &str,
+        k: acteon_state::KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::BoundedStateScanPage, acteon_state::StateError> {
+        self.inner.scan_hint_keys_page(ns, t, k, after, limit).await
+    }
     async fn index_timeout(
         &self,
         _: &acteon_state::StateKey,
@@ -8803,6 +9020,56 @@ impl acteon_state::StateStore for BorrowedStateStore<'_> {
         k: acteon_state::KeyKind,
     ) -> Result<Vec<(String, String)>, acteon_state::StateError> {
         self.0.scan_keys_by_kind(k).await
+    }
+    async fn scan_keys_page_bounded(
+        &self,
+        ns: &str,
+        t: &str,
+        k: acteon_state::KeyKind,
+        p: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::BoundedStateScanPage, acteon_state::StateError> {
+        self.0
+            .scan_keys_page_bounded(ns, t, k, p, after, limit)
+            .await
+    }
+    async fn scan_keys_by_kind_page_bounded(
+        &self,
+        k: acteon_state::KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::BoundedStateScanPage, acteon_state::StateError> {
+        self.0.scan_keys_by_kind_page_bounded(k, after, limit).await
+    }
+    async fn scan_keys_page(
+        &self,
+        ns: &str,
+        t: &str,
+        k: acteon_state::KeyKind,
+        p: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::StateScanPage, acteon_state::StateError> {
+        self.0.scan_keys_page(ns, t, k, p, after, limit).await
+    }
+    async fn scan_keys_by_kind_page(
+        &self,
+        k: acteon_state::KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::StateScanPage, acteon_state::StateError> {
+        self.0.scan_keys_by_kind_page(k, after, limit).await
+    }
+    async fn scan_hint_keys_page(
+        &self,
+        ns: &str,
+        t: &str,
+        k: acteon_state::KeyKind,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<acteon_state::BoundedStateScanPage, acteon_state::StateError> {
+        self.0.scan_hint_keys_page(ns, t, k, after, limit).await
     }
     async fn index_timeout(
         &self,

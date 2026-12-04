@@ -186,18 +186,35 @@ impl Gateway {
         tenant: &str,
         parent_id: &str,
     ) -> Result<Vec<String>, GatewayError> {
-        Ok(self
-            .state
-            .scan_keys(
-                namespace,
-                tenant,
-                KeyKind::Custom(CHAIN_CHILD_KIND.into()),
-                Some(&format!("{parent_id}:")),
-            )
-            .await?
-            .into_iter()
-            .map(|(_, child_id)| child_id)
-            .collect())
+        let prefix = format!("{parent_id}:");
+        let mut children = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut data_pages = 0usize;
+        let mut migration_hops = 0usize;
+        while data_pages < 10 && migration_hops < 256 {
+            let page = self
+                .state
+                .scan_keys_page_bounded(
+                    namespace,
+                    tenant,
+                    KeyKind::Custom(CHAIN_CHILD_KIND.into()),
+                    Some(&prefix),
+                    cursor.as_deref(),
+                    100,
+                )
+                .await?;
+            if page.entries.is_empty() && page.index_migration {
+                migration_hops += 1;
+            } else {
+                data_pages += 1;
+                children.extend(page.entries.into_iter().map(|(_, child_id)| child_id));
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(children)
     }
 
     /// Advance periodic pinned-definition collection by one bounded scheduling

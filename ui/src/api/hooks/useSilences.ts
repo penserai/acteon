@@ -1,28 +1,45 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPost, apiPut, apiDelete } from '../client'
+import { useIdentity } from './useIdentity'
 import type { CreateSilenceRequest, Silence, UpdateSilenceRequest } from '../../types'
 
 export interface ListSilencesParams {
   includeExpired?: boolean
+  limit?: number
+  offset?: number
+  cursor?: string
 }
 
-export function useSilences(params: ListSilencesParams = {}) {
+export interface SilencePage {
+  silences: Silence[]
+  count: number
+  next_cursor?: string | null
+  examined?: number
+  index_migration?: boolean
+}
+
+export function useSilences(params: ListSilencesParams = {}, pageIndex = 0) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['silences', params],
-    queryFn: async () => {
-      const res = await apiGet<{ silences: Silence[]; count: number }>('/v1/silences', {
+    queryKey: ['silences', identity, params, pageIndex],
+    queryFn: () =>
+      apiGet<SilencePage>('/v1/silences', {
         include_expired: params.includeExpired ? 'true' : undefined,
-      })
-      return res.silences
-    },
+        limit: params.limit ?? 100,
+        offset: params.offset,
+        cursor: params.cursor,
+      }),
+    enabled: !!identity,
+    staleTime: 0,
   })
 }
 
 export function useSilenceDetail(id: string | undefined) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['silence', id],
+    queryKey: ['silence', identity, id],
     queryFn: () => apiGet<Silence>(`/v1/silences/${encodeURIComponent(id!)}`),
-    enabled: !!id,
+    enabled: !!id && !!identity,
   })
 }
 

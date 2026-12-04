@@ -758,6 +758,7 @@ class EventQuery:
 
     status: str | None = None
     limit: int | None = None
+    cursor: str | None = None
 
     def to_params(self) -> dict[str, Any]:
         """Convert to query parameters."""
@@ -766,6 +767,8 @@ class EventQuery:
             params["status"] = self.status
         if self.limit is not None:
             params["limit"] = self.limit
+        if self.cursor is not None:
+            params["cursor"] = self.cursor
         return params
 
 
@@ -794,12 +797,18 @@ class EventListResponse:
 
     events: list[EventState]
     count: int
+    next_cursor: str | None = None
+    examined: int = 0
+    index_migration: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "EventListResponse":
         return cls(
             events=[EventState.from_dict(e) for e in data["events"]],
             count=data["count"],
+            next_cursor=data.get("next_cursor"),
+            examined=data.get("examined", 0),
+            index_migration=data.get("index_migration", False),
         )
 
 
@@ -1497,12 +1506,18 @@ class ListQuotasResponse:
 
     quotas: list[QuotaPolicy]
     count: int
+    next_cursor: str | None = None
+    examined: int = 0
+    index_migration: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ListQuotasResponse":
         return cls(
             quotas=[QuotaPolicy.from_dict(q) for q in data["quotas"]],
             count=data["count"],
+            next_cursor=data.get("next_cursor"),
+            examined=data.get("examined", 0),
+            index_migration=data.get("index_migration", False),
         )
 
 
@@ -3130,12 +3145,18 @@ class ListTemplatesResponse:
 
     templates: list[TemplateInfo]
     count: int
+    next_cursor: str | None = None
+    examined: int = 0
+    index_migration: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ListTemplatesResponse":
         return cls(
             templates=[TemplateInfo.from_dict(t) for t in data["templates"]],
             count=data["count"],
+            next_cursor=data.get("next_cursor"),
+            examined=data.get("examined", 0),
+            index_migration=data.get("index_migration", False),
         )
 
 
@@ -3241,12 +3262,18 @@ class ListProfilesResponse:
 
     profiles: list[TemplateProfileInfo]
     count: int
+    next_cursor: str | None = None
+    examined: int = 0
+    index_migration: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ListProfilesResponse":
         return cls(
             profiles=[TemplateProfileInfo.from_dict(p) for p in data["profiles"]],
             count=data["count"],
+            next_cursor=data.get("next_cursor"),
+            examined=data.get("examined", 0),
+            index_migration=data.get("index_migration", False),
         )
 
 

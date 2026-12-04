@@ -448,10 +448,80 @@ pub struct TopicResponse {
     pub updated_at: DateTime<Utc>,
 }
 
+#[cfg(feature = "bus")]
+const BUS_SCAN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(feature = "bus")]
+async fn bus_bounded_page(
+    store: &dyn acteon_state::StateStore,
+    namespace: Option<&str>,
+    tenant: Option<&str>,
+    kind: KeyKind,
+    prefix: Option<&str>,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<acteon_state::BoundedStateScanPage, acteon_state::StateError> {
+    let bounded_limit = limit.clamp(1, 100);
+    match (namespace, tenant) {
+        (Some(ns), Some(t)) => tokio::time::timeout(
+            BUS_SCAN_DEADLINE,
+            store.scan_keys_page_bounded(ns, t, kind, prefix, after, bounded_limit),
+        )
+        .await
+        .map_err(|_| acteon_state::StateError::Timeout(BUS_SCAN_DEADLINE))?,
+        _ => tokio::time::timeout(
+            BUS_SCAN_DEADLINE,
+            store.scan_keys_by_kind_page_bounded(kind, after, bounded_limit),
+        )
+        .await
+        .map_err(|_| acteon_state::StateError::Timeout(BUS_SCAN_DEADLINE))?,
+    }
+}
+
+#[cfg(feature = "bus")]
+async fn bus_bounded_collect_scoped(
+    store: &dyn acteon_state::StateStore,
+    namespace: &str,
+    tenant: &str,
+    kind: KeyKind,
+    prefix: Option<&str>,
+    max_pages: usize,
+) -> Result<Vec<(String, String)>, acteon_state::StateError> {
+    let mut rows = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..max_pages {
+        let page = tokio::time::timeout(
+            BUS_SCAN_DEADLINE,
+            store.scan_keys_page_bounded(
+                namespace,
+                tenant,
+                kind.clone(),
+                prefix,
+                cursor.as_deref(),
+                100,
+            ),
+        )
+        .await
+        .map_err(|_| acteon_state::StateError::Timeout(BUS_SCAN_DEADLINE))??;
+        rows.extend(page.entries);
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return Ok(rows),
+        }
+    }
+    Err(acteon_state::StateError::Backend(
+        "bounded discovery budget exceeded".into(),
+    ))
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ListTopicsResponse {
     pub topics: Vec<TopicResponse>,
     pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub examined: usize,
+    pub index_migration: bool,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -462,6 +532,10 @@ pub struct ListTopicsParams {
     #[serde(default)]
     #[param(ignore)]
     pub tenant: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -697,11 +771,31 @@ pub async fn list_topics(
         }
         let gw = state.gateway.as_ref();
         let store = gw.state_store();
-        let entries = match store.scan_keys_by_kind(KeyKind::BusTopic).await {
-            Ok(e) => e,
+        let limit = params.limit.unwrap_or(100);
+        if !(1..=100).contains(&limit) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "limit must be between 1 and 100".into(),
+                }),
+            )
+                .into_response();
+        }
+        let page = match bus_bounded_page(
+            store.as_ref(),
+            params.namespace.as_deref(),
+            params.tenant.as_deref(),
+            KeyKind::BusTopic,
+            None,
+            params.cursor.as_deref(),
+            limit,
+        )
+        .await
+        {
+            Ok(p) => p,
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     Json(ErrorResponse {
                         error: e.to_string(),
                     }),
@@ -712,7 +806,8 @@ pub async fn list_topics(
         // Filter by authorization *after* query filters so a caller
         // scoped to tenant A never sees tenant B's topics even if they
         // pass `?tenant=B`. Wildcard-grant callers see everything.
-        let topics: Vec<TopicResponse> = entries
+        let topics: Vec<TopicResponse> = page
+            .entries
             .into_iter()
             .filter_map(|(_, v)| serde_json::from_str::<Topic>(&v).ok())
             .filter(|t| {
@@ -725,6 +820,9 @@ pub async fn list_topics(
         let body = ListTopicsResponse {
             count: topics.len(),
             topics,
+            next_cursor: page.next_cursor,
+            examined: page.examined,
+            index_migration: page.index_migration,
         };
         (StatusCode::OK, Json(body)).into_response()
     }
@@ -1248,6 +1346,10 @@ pub struct SubscriptionResponse {
 pub struct ListSubscriptionsResponse {
     pub subscriptions: Vec<SubscriptionResponse>,
     pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub examined: usize,
+    pub index_migration: bool,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -1260,6 +1362,10 @@ pub struct ListSubscriptionsParams {
     pub tenant: Option<String>,
     #[serde(default)]
     pub topic: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -1569,11 +1675,31 @@ pub async fn list_subscriptions(
         }
         let gw = state.gateway.as_ref();
         let store = gw.state_store();
-        let entries = match store.scan_keys_by_kind(KeyKind::BusSubscription).await {
-            Ok(e) => e,
+        let limit = params.limit.unwrap_or(100);
+        if !(1..=100).contains(&limit) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "limit must be between 1 and 100".into(),
+                }),
+            )
+                .into_response();
+        }
+        let page = match bus_bounded_page(
+            store.as_ref(),
+            params.namespace.as_deref(),
+            params.tenant.as_deref(),
+            KeyKind::BusSubscription,
+            None,
+            params.cursor.as_deref(),
+            limit,
+        )
+        .await
+        {
+            Ok(p) => p,
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     Json(ErrorResponse {
                         error: e.to_string(),
                     }),
@@ -1581,7 +1707,8 @@ pub async fn list_subscriptions(
                     .into_response();
             }
         };
-        let subs: Vec<SubscriptionResponse> = entries
+        let subs: Vec<SubscriptionResponse> = page
+            .entries
             .into_iter()
             .filter_map(|(_, v)| serde_json::from_str::<acteon_core::Subscription>(&v).ok())
             .filter(|s| {
@@ -1595,6 +1722,9 @@ pub async fn list_subscriptions(
         let body = ListSubscriptionsResponse {
             count: subs.len(),
             subscriptions: subs,
+            next_cursor: page.next_cursor,
+            examined: page.examined,
+            index_migration: page.index_migration,
         };
         (StatusCode::OK, Json(body)).into_response()
     }
@@ -2086,6 +2216,10 @@ pub struct SchemaResponse {
 pub struct ListSchemasResponse {
     pub schemas: Vec<SchemaResponse>,
     pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub examined: usize,
+    pub index_migration: bool,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -2102,6 +2236,10 @@ pub struct ListSchemasParams {
     /// false — returns all versions).
     #[serde(default)]
     pub latest_only: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// Body of a `PUT /v1/bus/topics/{ns}/{t}/{name}/schema` request.
@@ -2545,15 +2683,15 @@ pub async fn create_schema(
         let prefix = format!("{}:", req.subject);
         let mut allocated: Option<acteon_core::Schema> = None;
         for _ in 0..MAX_VERSION_ALLOC_ATTEMPTS {
-            let next_version: i32 = match gw
-                .state_store()
-                .scan_keys(
-                    &req.namespace,
-                    &req.tenant,
-                    KeyKind::BusSchema,
-                    Some(&prefix),
-                )
-                .await
+            let next_version: i32 = match bus_bounded_collect_scoped(
+                gw.state_store().as_ref(),
+                &req.namespace,
+                &req.tenant,
+                KeyKind::BusSchema,
+                Some(&prefix),
+                10,
+            )
+            .await
             {
                 Ok(rows) => rows
                     .iter()
@@ -2674,6 +2812,7 @@ pub async fn create_schema(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
+#[allow(clippy::too_many_lines)]
 pub async fn list_schemas(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -2704,11 +2843,32 @@ pub async fn list_schemas(
                 .into_response();
         }
         let gw = state.gateway.as_ref();
-        let rows = match gw.state_store().scan_keys_by_kind(KeyKind::BusSchema).await {
-            Ok(r) => r,
+        let limit = params.limit.unwrap_or(100);
+        if !(1..=100).contains(&limit) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "limit must be between 1 and 100".into(),
+                }),
+            )
+                .into_response();
+        }
+        let subject_prefix = params.subject.as_deref().map(|s| format!("{s}:"));
+        let page = match bus_bounded_page(
+            gw.state_store().as_ref(),
+            ns_filter,
+            t_filter,
+            KeyKind::BusSchema,
+            subject_prefix.as_deref(),
+            params.cursor.as_deref(),
+            limit,
+        )
+        .await
+        {
+            Ok(p) => p,
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     Json(ErrorResponse {
                         error: e.to_string(),
                     }),
@@ -2716,7 +2876,8 @@ pub async fn list_schemas(
                     .into_response();
             }
         };
-        let mut schemas: Vec<acteon_core::Schema> = rows
+        let mut schemas: Vec<acteon_core::Schema> = page
+            .entries
             .into_iter()
             .filter_map(|(_, v)| serde_json::from_str::<acteon_core::Schema>(&v).ok())
             .filter(|s| ns_filter.is_none_or(|n| s.namespace == n))
@@ -2753,6 +2914,9 @@ pub async fn list_schemas(
             Json(ListSchemasResponse {
                 schemas: responses,
                 count,
+                next_cursor: page.next_cursor,
+                examined: page.examined,
+                index_migration: page.index_migration,
             }),
         )
             .into_response()
@@ -2791,20 +2955,21 @@ pub async fn get_subject_versions(
             return resp;
         }
         let gw = state.gateway.as_ref();
-        let rows = match gw
-            .state_store()
-            .scan_keys(
-                &namespace,
-                &tenant,
-                KeyKind::BusSchema,
-                Some(&format!("{subject}:")),
-            )
-            .await
+        let page = match bus_bounded_page(
+            gw.state_store().as_ref(),
+            Some(&namespace),
+            Some(&tenant),
+            KeyKind::BusSchema,
+            Some(&format!("{subject}:")),
+            None,
+            100,
+        )
+        .await
         {
-            Ok(r) => r,
+            Ok(p) => p,
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     Json(ErrorResponse {
                         error: e.to_string(),
                     }),
@@ -2812,7 +2977,8 @@ pub async fn get_subject_versions(
                     .into_response();
             }
         };
-        let mut schemas: Vec<acteon_core::Schema> = rows
+        let mut schemas: Vec<acteon_core::Schema> = page
+            .entries
             .into_iter()
             .filter_map(|(_, v)| serde_json::from_str::<acteon_core::Schema>(&v).ok())
             .filter(|s| s.subject == subject)
@@ -2834,6 +3000,9 @@ pub async fn get_subject_versions(
             Json(ListSchemasResponse {
                 schemas: responses,
                 count,
+                next_cursor: page.next_cursor,
+                examined: page.examined,
+                index_migration: page.index_migration,
             }),
         )
             .into_response()
@@ -2898,24 +3067,24 @@ async fn resolve_schema_version(
 ) -> Result<acteon_core::Schema, axum::response::Response> {
     let gw = state.gateway.as_ref();
     if version.eq_ignore_ascii_case("latest") {
-        let rows = gw
-            .state_store()
-            .scan_keys(
-                namespace,
-                tenant,
-                KeyKind::BusSchema,
-                Some(&format!("{subject}:")),
+        let rows = bus_bounded_collect_scoped(
+            gw.state_store().as_ref(),
+            namespace,
+            tenant,
+            KeyKind::BusSchema,
+            Some(&format!("{subject}:")),
+            10,
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: e.to_string(),
+                }),
             )
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response()
-            })?;
+                .into_response()
+        })?;
         let latest = rows
             .into_iter()
             .filter_map(|(_, v)| serde_json::from_str::<acteon_core::Schema>(&v).ok())
@@ -3004,15 +3173,20 @@ pub async fn delete_schema_version(
         }
         // Block the delete if any topic currently pins this version.
         let gw = state.gateway.as_ref();
-        let topic_rows = match gw
-            .state_store()
-            .scan_keys(&namespace, &tenant, KeyKind::BusTopic, None)
-            .await
+        let topic_rows = match bus_bounded_collect_scoped(
+            gw.state_store().as_ref(),
+            &namespace,
+            &tenant,
+            KeyKind::BusTopic,
+            None,
+            10,
+        )
+        .await
         {
             Ok(r) => r,
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     Json(ErrorResponse {
                         error: e.to_string(),
                     }),
@@ -3404,6 +3578,10 @@ pub struct AgentResponse {
 pub struct ListAgentsResponse {
     pub agents: Vec<AgentResponse>,
     pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub examined: usize,
+    pub index_migration: bool,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -3425,6 +3603,10 @@ pub struct ListAgentsParams {
     /// Suspended row past its expiry filters as `active`.
     #[serde(default)]
     pub admin_state: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -3775,11 +3957,31 @@ pub async fn list_agents(
             return service_unavailable("bus feature not enabled");
         }
         let gw = state.gateway.as_ref();
-        let rows = match gw.state_store().scan_keys_by_kind(KeyKind::BusAgent).await {
-            Ok(r) => r,
+        let limit = params.limit.unwrap_or(100);
+        if !(1..=100).contains(&limit) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "limit must be between 1 and 100".into(),
+                }),
+            )
+                .into_response();
+        }
+        let page = match bus_bounded_page(
+            gw.state_store().as_ref(),
+            params.namespace.as_deref(),
+            params.tenant.as_deref(),
+            KeyKind::BusAgent,
+            None,
+            params.cursor.as_deref(),
+            limit,
+        )
+        .await
+        {
+            Ok(p) => p,
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     Json(ErrorResponse {
                         error: e.to_string(),
                     }),
@@ -3787,7 +3989,8 @@ pub async fn list_agents(
                     .into_response();
             }
         };
-        let agents: Vec<acteon_core::Agent> = rows
+        let agents: Vec<acteon_core::Agent> = page
+            .entries
             .into_iter()
             .filter_map(|(_, v)| serde_json::from_str::<acteon_core::Agent>(&v).ok())
             .filter(|a| params.namespace.as_deref().is_none_or(|n| a.namespace == n))
@@ -3823,6 +4026,9 @@ pub async fn list_agents(
             Json(ListAgentsResponse {
                 agents: responses,
                 count,
+                next_cursor: page.next_cursor,
+                examined: page.examined,
+                index_migration: page.index_migration,
             }),
         )
             .into_response()
@@ -4502,6 +4708,10 @@ pub struct ConversationResponse {
 pub struct ListConversationsResponse {
     pub conversations: Vec<ConversationResponse>,
     pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub examined: usize,
+    pub index_migration: bool,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -4517,13 +4727,12 @@ pub struct ListConversationsParams {
     /// Filter conversations whose participant list contains this `agent_id`.
     #[serde(default)]
     pub participant: Option<String>,
-    /// Hard cap on returned rows. Default 100, max 500. The current
-    /// implementation scans every row of `KeyKind::BusConversation`
-    /// and filters in memory, so this bounds the response payload
-    /// while a future state-store cursor primitive is added for true
-    /// pagination at scale.
+    /// Candidate page budget (1..=100; default 100).
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Opaque continuation cursor from the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -4911,15 +5120,31 @@ pub async fn list_conversations(
             return service_unavailable("bus feature not enabled");
         }
         let gw = state.gateway.as_ref();
-        let rows = match gw
-            .state_store()
-            .scan_keys_by_kind(KeyKind::BusConversation)
-            .await
+        let limit = params.limit.unwrap_or(100);
+        if !(1..=100).contains(&limit) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "limit must be between 1 and 100".into(),
+                }),
+            )
+                .into_response();
+        }
+        let page = match bus_bounded_page(
+            gw.state_store().as_ref(),
+            params.namespace.as_deref(),
+            params.tenant.as_deref(),
+            KeyKind::BusConversation,
+            None,
+            params.cursor.as_deref(),
+            limit,
+        )
+        .await
         {
-            Ok(r) => r,
+            Ok(p) => p,
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     Json(ErrorResponse {
                         error: e.to_string(),
                     }),
@@ -4927,14 +5152,8 @@ pub async fn list_conversations(
                     .into_response();
             }
         };
-        // Bound the response. `scan_keys_by_kind` still pulls every
-        // row from the state store for filtering; a future
-        // state-store cursor primitive will let us push the bound
-        // down to the backend. Until then, the `take(limit)` here
-        // protects the response payload and serialization cost from
-        // OOM at scale.
-        let limit = params.limit.unwrap_or(100).min(500);
-        let convs: Vec<acteon_core::Conversation> = rows
+        let convs: Vec<acteon_core::Conversation> = page
+            .entries
             .into_iter()
             .filter_map(|(_, v)| serde_json::from_str::<acteon_core::Conversation>(&v).ok())
             .filter(|c| params.namespace.as_deref().is_none_or(|n| c.namespace == n))
@@ -4952,7 +5171,6 @@ pub async fn list_conversations(
                     .is_none_or(|p| c.participants.iter().any(|x| x == p))
             })
             .filter(|c| identity.is_authorized(&c.tenant, &c.namespace, "bus", "conversation"))
-            .take(limit)
             .collect();
         let responses: Vec<ConversationResponse> =
             convs.iter().map(conversation_to_response).collect();
@@ -4962,6 +5180,9 @@ pub async fn list_conversations(
             Json(ListConversationsResponse {
                 conversations: responses,
                 count,
+                next_cursor: page.next_cursor,
+                examined: page.examined,
+                index_migration: page.index_migration,
             }),
         )
             .into_response()
@@ -7526,12 +7747,22 @@ pub struct ListBusApprovalsParams {
     /// Filter by conversation id.
     #[serde(default)]
     pub conversation_id: Option<String>,
+    /// Candidate page budget (1..=100; default 100).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Opaque continuation cursor from the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ListBusApprovalsResponse {
     pub approvals: Vec<BusApprovalView>,
     pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub examined: usize,
+    pub index_migration: bool,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -7583,18 +7814,25 @@ async fn write_pending_index(
 /// silently skipped — the list endpoint applies the status filter
 /// after this anyway.
 #[cfg(feature = "bus")]
-async fn scan_pending_index_rows(
+async fn scan_pending_index_rows_page(
     store: &std::sync::Arc<dyn acteon_state::StateStore>,
     namespace: &str,
     tenant: &str,
-) -> Result<Vec<(String, String)>, acteon_state::StateError> {
-    let index = store
-        .scan_keys(namespace, tenant, KeyKind::PendingBusApprovals, None)
-        .await?;
-    let mut rows = Vec::with_capacity(index.len());
-    for (idx_key, _) in index {
-        // The scan_keys key format is `{ns}:{tenant}:{kind}:{id}`;
-        // the trailing component is the approval id.
+    after: Option<&str>,
+    limit: usize,
+) -> Result<acteon_state::BoundedStateScanPage, acteon_state::StateError> {
+    let page = bus_bounded_page(
+        store.as_ref(),
+        Some(namespace),
+        Some(tenant),
+        KeyKind::PendingBusApprovals,
+        None,
+        after,
+        limit,
+    )
+    .await?;
+    let mut rows = Vec::with_capacity(page.entries.len());
+    for (idx_key, _) in page.entries {
         let Some(approval_id) = idx_key.rsplit(':').next() else {
             continue;
         };
@@ -7607,14 +7845,23 @@ async fn scan_pending_index_rows(
         match store.get(&approval_key).await? {
             Some(raw) => rows.push((idx_key, raw)),
             None => {
-                // Stale index entry: the approval row is gone but
-                // the index didn't get the memo. Best-effort delete
-                // so future scans don't keep paying for it.
-                let _ = store.delete(&approval_key).await;
+                let stale_index_key = StateKey::new(
+                    namespace.to_string(),
+                    tenant.to_string(),
+                    KeyKind::PendingBusApprovals,
+                    approval_id,
+                );
+                let _ = store.delete(&stale_index_key).await;
             }
         }
     }
-    Ok(rows)
+    Ok(acteon_state::BoundedStateScanPage {
+        entries: rows,
+        next_cursor: page.next_cursor,
+        examined: page.examined,
+        backend_requests: page.backend_requests,
+        index_migration: page.index_migration,
+    })
 }
 
 /// Park a validated `ToolCall` envelope under a `BusApproval` row.
@@ -7765,6 +8012,7 @@ async fn park_tool_call_for_approval(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
+#[allow(clippy::too_many_lines)]
 pub async fn list_bus_approvals(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -7787,21 +8035,30 @@ pub async fn list_bus_approvals(
             let gw = state.gateway.as_ref();
             gw.state_store().clone()
         };
-        // Phase 10 fast path: when filtering for pending-only —
-        // the operator-actionable subset and the admin UI's default
-        // — scan the `PendingBusApprovals` index instead of the full
-        // approval log. The index entries are typically a small
-        // fraction of the total: long-running tenants accumulate
-        // approved/rejected/expired rows but only a handful pending
-        // at any one time. The index dereferences each entry to its
-        // underlying approval row, paying a per-row `get` instead of
-        // a per-row scan-then-deserialize-then-filter.
-        let entries = if params.status == Some(acteon_core::BusApprovalStatus::Pending) {
-            match scan_pending_index_rows(&store, &namespace, &tenant).await {
-                Ok(v) => v,
+        let limit = params.limit.unwrap_or(100);
+        if !(1..=100).contains(&limit) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "limit must be between 1 and 100".into(),
+                }),
+            )
+                .into_response();
+        }
+        let page = if params.status == Some(acteon_core::BusApprovalStatus::Pending) {
+            match scan_pending_index_rows_page(
+                &store,
+                &namespace,
+                &tenant,
+                params.cursor.as_deref(),
+                limit,
+            )
+            .await
+            {
+                Ok(p) => p,
                 Err(e) => {
                     return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
+                        StatusCode::SERVICE_UNAVAILABLE,
                         Json(ErrorResponse {
                             error: e.to_string(),
                         }),
@@ -7810,14 +8067,21 @@ pub async fn list_bus_approvals(
                 }
             }
         } else {
-            match store
-                .scan_keys(&namespace, &tenant, KeyKind::BusApproval, None)
-                .await
+            match bus_bounded_page(
+                store.as_ref(),
+                Some(&namespace),
+                Some(&tenant),
+                KeyKind::BusApproval,
+                None,
+                params.cursor.as_deref(),
+                limit,
+            )
+            .await
             {
-                Ok(v) => v,
+                Ok(p) => p,
                 Err(e) => {
                     return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
+                        StatusCode::SERVICE_UNAVAILABLE,
                         Json(ErrorResponse {
                             error: e.to_string(),
                         }),
@@ -7826,8 +8090,8 @@ pub async fn list_bus_approvals(
                 }
             }
         };
-        let mut approvals = Vec::with_capacity(entries.len());
-        for (_k, raw) in entries {
+        let mut approvals = Vec::with_capacity(page.entries.len());
+        for (_k, raw) in page.entries {
             let Ok(a) = serde_json::from_str::<acteon_core::BusApproval>(&raw) else {
                 continue;
             };
@@ -7846,7 +8110,13 @@ pub async fn list_bus_approvals(
         let count = approvals.len();
         (
             StatusCode::OK,
-            Json(ListBusApprovalsResponse { approvals, count }),
+            Json(ListBusApprovalsResponse {
+                approvals,
+                count,
+                next_cursor: page.next_cursor,
+                examined: page.examined,
+                index_migration: page.index_migration,
+            }),
         )
             .into_response()
     }

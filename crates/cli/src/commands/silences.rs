@@ -46,6 +46,15 @@ pub enum SilencesCommand {
         /// Include expired silences.
         #[arg(long)]
         include_expired: bool,
+        /// Maximum number of results (1..=100).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Number of results to skip across pages.
+        #[arg(long)]
+        offset: Option<usize>,
+        /// Continuation cursor from the previous page.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Get a silence by ID.
     Get {
@@ -89,8 +98,21 @@ pub async fn run(
             ends_at,
             comment,
         } => create_silence(ops, format, matchers, *starts_at, *hours, *ends_at, comment).await,
-        SilencesCommand::List { include_expired } => {
-            list_silences(ops, format, *include_expired).await
+        SilencesCommand::List {
+            include_expired,
+            limit,
+            offset,
+            cursor,
+        } => {
+            list_silences(
+                ops,
+                format,
+                *include_expired,
+                *limit,
+                *offset,
+                cursor.clone(),
+            )
+            .await
         }
         SilencesCommand::Get { id } => get_silence(ops, format, id).await,
         SilencesCommand::Update {
@@ -153,8 +175,16 @@ async fn list_silences(
     ops: &OpsClient,
     format: &OutputFormat,
     include_expired: bool,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    cursor: Option<String>,
 ) -> anyhow::Result<()> {
-    let query = ListSilencesQuery { include_expired };
+    let query = ListSilencesQuery {
+        include_expired,
+        limit,
+        offset,
+        cursor,
+    };
     let resp = ops.list_silences(&query).await?;
 
     match format {
@@ -162,7 +192,12 @@ async fn list_silences(
             info!("{}", serde_json::to_string_pretty(&resp)?);
         }
         OutputFormat::Text => {
-            info!(count = resp.count, "Silences");
+            info!(
+                count = resp.count,
+                examined = resp.examined,
+                next_cursor = resp.next_cursor.as_deref().unwrap_or(""),
+                "Silences"
+            );
             for s in &resp.silences {
                 let state = if s.active { "ACTIVE " } else { "EXPIRED" };
                 let matchers_display = s

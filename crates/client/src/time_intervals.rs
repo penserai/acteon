@@ -79,10 +79,20 @@ pub struct TimeIntervalResponse {
 pub struct ListTimeIntervalsResponse {
     pub time_intervals: Vec<TimeIntervalResponse>,
     pub count: usize,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub examined: usize,
+    #[serde(default)]
+    pub index_migration: bool,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct ListTimeIntervalsQuery {}
+pub struct ListTimeIntervalsQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub cursor: Option<String>,
+}
 
 impl ActeonClient {
     /// Create a new time interval.
@@ -112,8 +122,26 @@ impl ActeonClient {
 
     /// List time intervals within the authenticated credential context.
     pub async fn list_time_intervals(&self) -> Result<ListTimeIntervalsResponse, Error> {
+        self.list_time_intervals_page(&ListTimeIntervalsQuery::default())
+            .await
+    }
+
+    /// List one bounded page of time intervals within the authenticated credential context.
+    pub async fn list_time_intervals_page(
+        &self,
+        query: &ListTimeIntervalsQuery,
+    ) -> Result<ListTimeIntervalsResponse, Error> {
         let url = format!("{}/v1/time-intervals", self.base_url);
-        let req = self.add_auth(self.client.get(&url));
+        let mut req = self.add_auth(self.client.get(&url));
+        if let Some(limit) = query.limit {
+            req = req.query(&[("limit", limit.to_string())]);
+        }
+        if let Some(offset) = query.offset {
+            req = req.query(&[("offset", offset.to_string())]);
+        }
+        if let Some(ref cursor) = query.cursor {
+            req = req.query(&[("cursor", cursor.as_str())]);
+        }
         let response = req
             .send()
             .await

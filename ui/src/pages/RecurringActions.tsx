@@ -108,13 +108,22 @@ const TIMEZONE_OPTIONS = [
   { value: 'Australia/Sydney', label: 'Australia/Sydney' },
 ]
 
+import { useIdentity } from '../api/hooks/useIdentity'
+import { CursorPagination } from '../components/ui/CursorPagination'
+
 // ---- Component ----
 
 export function RecurringActions() {
+  const { data: identity } = useIdentity()
+  return <RecurringActionsContent key={JSON.stringify(identity)} />
+}
+
+function RecurringActionsContent() {
   const { toast } = useToast()
 
-  // Filter state
-  const [enabledFilter, setEnabledFilter] = useState('')
+  // Filter & pagination state
+  const [statusFilter, setStatusFilter] = useState('')
+  const [history, setHistory] = useState<string[]>([])
 
   // Create modal
   const [showCreate, setShowCreate] = useState(false)
@@ -127,9 +136,13 @@ export function RecurringActions() {
   const [deleteTarget, setDeleteTarget] = useState<RecurringActionSummary | null>(null)
 
   // Data
-  const { data, isLoading } = useRecurringActions({
-    enabled: enabledFilter || undefined,
-  })
+  const { data, isLoading, isFetching, error, refetch } = useRecurringActions(
+    {
+      status: statusFilter || undefined,
+      cursor: history.at(-1),
+    },
+    history.length,
+  )
 
   const { data: selectedAction } = useRecurringAction(
     selectedId ?? undefined,
@@ -158,6 +171,7 @@ export function RecurringActions() {
       { id: deleteTarget.id },
       {
         onSuccess: () => {
+          setHistory([])
           toast('success', 'Recurring action deleted')
           setDeleteTarget(null)
           if (selectedId === deleteTarget.id) setSelectedId(null)
@@ -272,25 +286,43 @@ export function RecurringActions() {
         <Select
           options={[
             { value: '', label: 'All Statuses' },
-            { value: 'true', label: 'Active' },
-            { value: 'false', label: 'Paused' },
+            { value: 'active', label: 'Active' },
+            { value: 'paused', label: 'Paused' },
           ]}
-          value={enabledFilter}
-          onChange={(e) => setEnabledFilter(e.target.value)}
+          value={statusFilter}
+          onChange={(e) => {
+            setStatusFilter(e.target.value)
+            setHistory([])
+          }}
         />
       </div>
 
-      <DataTable
-        data={data?.recurring_actions ?? []}
-        columns={columns}
-        loading={isLoading}
-        onRowClick={(row) => {
-          setSelectedId(row.id)
-          setDetailTab('overview')
+      <CursorPagination
+        label="Recurring actions"
+        history={history}
+        setHistory={setHistory}
+        page={data}
+        error={error}
+        fetching={isFetching}
+        restart={() => {
+          setHistory([])
+          void refetch()
         }}
-        emptyTitle="No recurring actions"
-        emptyDescription="Create a recurring action to schedule cron-based dispatches."
       />
+
+      {!error && (
+        <DataTable
+          data={data?.recurring_actions ?? []}
+          columns={columns}
+          loading={isLoading}
+          onRowClick={(row) => {
+            setSelectedId(row.id)
+            setDetailTab('overview')
+          }}
+          emptyTitle="No recurring actions"
+          emptyDescription="Create a recurring action to schedule cron-based dispatches."
+        />
+      )}
 
       {/* Create modal */}
       <CreateRecurringModal
@@ -299,6 +331,7 @@ export function RecurringActions() {
         onSubmit={(req) => {
           createMutation.mutate(req, {
             onSuccess: (res) => {
+              setHistory([])
               toast('success', 'Recurring action created', `ID: ${res.id}`)
               setShowCreate(false)
             },

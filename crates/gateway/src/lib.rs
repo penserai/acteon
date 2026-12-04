@@ -42,7 +42,9 @@ pub use circuit_breaker::{CircuitBreakerConfig, CircuitBreakerRegistry, CircuitS
 pub use encrypting_dlq::EncryptingDeadLetterSink;
 pub use error::GatewayError;
 pub use execution::ExecutionFilter;
-pub use gateway::{ApprovalKey, ApprovalKeySet, ApprovalRecord, ApprovalStatus, Gateway};
+pub use gateway::{
+    ApprovalKey, ApprovalKeySet, ApprovalRecord, ApprovalStatus, Gateway, GatewayListPage,
+};
 pub use group_manager::GroupManager;
 pub use metrics::{GatewayMetrics, MetricsSnapshot, ProviderMetrics, ProviderStatsSnapshot};
 pub use recurring_overlap::OverlapDecision;

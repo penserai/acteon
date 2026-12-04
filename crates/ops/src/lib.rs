@@ -453,6 +453,14 @@ impl OpsClient {
         Ok(self.inner.list_quotas(provider, principal).await?)
     }
 
+    /// Continue bounded quota discovery, including empty filtered/migration pages.
+    pub async fn list_quotas_page(
+        &self,
+        query: &acteon_client::QuotaQuery,
+    ) -> Result<ListQuotasResponse, OpsError> {
+        Ok(self.inner.list_quotas_page(query).await?)
+    }
+
     /// Get a quota policy by ID.
     pub async fn get_quota(&self, id: &str) -> Result<Option<QuotaPolicy>, OpsError> {
         Ok(self.inner.get_quota(id).await?)
@@ -525,6 +533,14 @@ impl OpsClient {
         Ok(self.inner.list_templates().await?)
     }
 
+    /// Fetch one bounded page, including continuation after empty pages.
+    pub async fn list_templates_page(
+        &self,
+        query: &acteon_client::TemplateQuery,
+    ) -> Result<ListTemplatesResponse, OpsError> {
+        Ok(self.inner.list_templates_page(query).await?)
+    }
+
     /// Get a template by ID.
     pub async fn get_template(&self, id: &str) -> Result<Option<TemplateInfo>, OpsError> {
         Ok(self.inner.get_template(id).await?)
@@ -555,6 +571,14 @@ impl OpsClient {
     /// List template profiles.
     pub async fn list_profiles(&self) -> Result<ListProfilesResponse, OpsError> {
         Ok(self.inner.list_profiles().await?)
+    }
+
+    /// Fetch one bounded page, including continuation after empty pages.
+    pub async fn list_profiles_page(
+        &self,
+        query: &acteon_client::TemplateQuery,
+    ) -> Result<ListProfilesResponse, OpsError> {
+        Ok(self.inner.list_profiles_page(query).await?)
     }
 
     /// Get a template profile by ID.

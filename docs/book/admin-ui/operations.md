@@ -19,10 +19,16 @@ The header displays the credential’s **namespace** and **tenant** as read-only
 
 | Card | Data source | Filter scope | Empty state |
 |------|-------------|--------------|-------------|
-| Active events | `GET /v1/events` | Credential context | "No active events" |
+| Active events on this page | `GET /v1/events?limit=20` | Credential context, current page | "No active events on this page" |
 | Active groups | `GET /v1/groups` | Credential context | "No active groups" |
 | Active silences | `GET /v1/silences` | Credential context | "No active silences" |
 | Alerting provider health | `GET /v1/providers/health` | Filtered to known alerting provider names | Link to Settings → Providers |
+
+Event counts describe only the current page, not the complete catalog. Use
+previous/next/restart controls to browse event candidates; empty pages can still
+have continuation. Discovery failures appear explicitly rather than as zero
+active events. The Events page also supports a server-side state filter and
+resets navigation after a successful transition or credential change.
 
 ### What the API returns
 

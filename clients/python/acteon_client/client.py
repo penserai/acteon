@@ -1088,9 +1088,15 @@ class ActeonClient(
             )
 
     def list_quotas(
-        self, provider: str | None = None, principal: str | None = None
+        self,
+        provider: str | None = None,
+        principal: str | None = None,
+        *,
+        limit: int | None = None,
+        offset: int | None = None,
+        cursor: str | None = None,
     ) -> "ListQuotasResponse":
-        """List quota policies.
+        """Fetch one bounded quota page; follow next_cursor even if quotas is empty.
 
         Args:
             provider: Optional provider scope filter. Pass the
@@ -1098,17 +1104,25 @@ class ActeonClient(
                 without a provider scope, or a provider name (e.g.
                 ``"slack"``) to match only per-provider policies
                 for that provider.
-            principal: Optional principal (caller) scope filter. Matches
-                policies scoped to that principal.
+            principal: Exact caller, or "any" for no fixed principal scope.
+            limit: Maximum candidates per page (1..=100).
+            offset: Matching rows to skip across pages.
+            cursor: Continuation; keep filters, limit and offset unchanged.
 
         Returns:
-            List of quota policies.
+            One bounded page and optional continuation.
 
         Raises:
             ConnectionError: If unable to connect to the server.
             HttpError: If the server returns an error.
         """
         params: dict[str, Any] = {}
+        if limit is not None:
+            params["limit"] = limit
+        if offset is not None:
+            params["offset"] = offset
+        if cursor is not None:
+            params["cursor"] = cursor
 
         if provider is not None:
             params["provider"] = provider
@@ -1579,19 +1593,17 @@ class ActeonClient(
                 retryable=data.get("retryable", False),
             )
 
-    def list_templates(self) -> "ListTemplatesResponse":
-        """List payload templates.
-
-        Args:
-
-        Returns:
-            List of templates.
-
-        Raises:
-            ConnectionError: If unable to connect to the server.
-            HttpError: If the server returns an error.
+    def list_templates(
+        self, *, limit: int | None = None, offset: int | None = None, cursor: str | None = None
+    ) -> "ListTemplatesResponse":
+        """Fetch one bounded page. Follow next_cursor even when empty,
+        preserving limit and offset throughout discovery.
         """
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = {
+            k: v
+            for k, v in {"limit": limit, "offset": offset, "cursor": cursor}.items()
+            if v is not None
+        }
 
         response = self._request("GET", "/v1/templates", params=params)
 
@@ -1695,19 +1707,17 @@ class ActeonClient(
                 retryable=data.get("retryable", False),
             )
 
-    def list_profiles(self) -> "ListProfilesResponse":
-        """List template profiles.
-
-        Args:
-
-        Returns:
-            List of profiles.
-
-        Raises:
-            ConnectionError: If unable to connect to the server.
-            HttpError: If the server returns an error.
+    def list_profiles(
+        self, *, limit: int | None = None, offset: int | None = None, cursor: str | None = None
+    ) -> "ListProfilesResponse":
+        """Fetch one bounded page. Follow next_cursor even when empty,
+        preserving limit and offset throughout discovery.
         """
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = {
+            k: v
+            for k, v in {"limit": limit, "offset": offset, "cursor": cursor}.items()
+            if v is not None
+        }
 
         response = self._request("GET", "/v1/templates/profiles", params=params)
 
@@ -3048,13 +3058,27 @@ class AsyncActeonClient(
             )
 
     async def list_quotas(
-        self, provider: str | None = None, principal: str | None = None
+        self,
+        provider: str | None = None,
+        principal: str | None = None,
+        *,
+        limit: int | None = None,
+        offset: int | None = None,
+        cursor: str | None = None,
     ) -> "ListQuotasResponse":
-        """List quota policies, optionally filtered by namespace,
-        tenant, provider scope (``"generic"`` matches generic policies;
-        a provider name matches per-provider policies), and principal
-        (caller) scope."""
+        """Fetch one bounded quota page in the credential scope.
+
+        Follow next_cursor even on empty pages, preserving provider, principal,
+        limit and offset. "generic" selects provider-less policies; "any"
+        selects policies without a fixed principal.
+        """
         params: dict[str, Any] = {}
+        if limit is not None:
+            params["limit"] = limit
+        if offset is not None:
+            params["offset"] = offset
+        if cursor is not None:
+            params["cursor"] = cursor
 
         if provider is not None:
             params["provider"] = provider
@@ -3276,9 +3300,17 @@ class AsyncActeonClient(
                 retryable=data.get("retryable", False),
             )
 
-    async def list_templates(self) -> "ListTemplatesResponse":
-        """List payload templates."""
-        params: dict[str, Any] = {}
+    async def list_templates(
+        self, *, limit: int | None = None, offset: int | None = None, cursor: str | None = None
+    ) -> "ListTemplatesResponse":
+        """Fetch one bounded page. Follow next_cursor even when empty,
+        preserving limit and offset throughout discovery.
+        """
+        params: dict[str, Any] = {
+            k: v
+            for k, v in {"limit": limit, "offset": offset, "cursor": cursor}.items()
+            if v is not None
+        }
 
         response = await self._request("GET", "/v1/templates", params=params)
         if response.status_code == 200:
@@ -3336,9 +3368,17 @@ class AsyncActeonClient(
                 retryable=data.get("retryable", False),
             )
 
-    async def list_profiles(self) -> "ListProfilesResponse":
-        """List template profiles."""
-        params: dict[str, Any] = {}
+    async def list_profiles(
+        self, *, limit: int | None = None, offset: int | None = None, cursor: str | None = None
+    ) -> "ListProfilesResponse":
+        """Fetch one bounded page. Follow next_cursor even when empty,
+        preserving limit and offset throughout discovery.
+        """
+        params: dict[str, Any] = {
+            k: v
+            for k, v in {"limit": limit, "offset": offset, "cursor": cursor}.items()
+            if v is not None
+        }
 
         response = await self._request("GET", "/v1/templates/profiles", params=params)
         if response.status_code == 200:

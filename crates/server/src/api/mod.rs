@@ -13,6 +13,7 @@ pub mod auth;
 pub mod bus;
 pub mod bus_sessions;
 pub mod bus_stages;
+mod catalog_page;
 pub mod chains;
 pub mod circuit_breakers;
 pub mod compliance;

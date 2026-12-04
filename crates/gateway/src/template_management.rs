@@ -238,10 +238,11 @@ impl Gateway {
         else {
             return Ok(self.template_cache_size());
         };
-        let template_rows = self.state.scan_keys_by_kind(KeyKind::Template).await?;
+        let template_rows = self
+            .scan_kind_bounded_for_refresh(KeyKind::Template)
+            .await?;
         let profile_rows = self
-            .state
-            .scan_keys_by_kind(KeyKind::TemplateProfile)
+            .scan_kind_bounded_for_refresh(KeyKind::TemplateProfile)
             .await?;
         self.install_template_sync_snapshot(template_rows, profile_rows, ticket)
             .await

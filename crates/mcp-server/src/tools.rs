@@ -389,6 +389,8 @@ pub struct ListEventsParams {
     /// Maximum number of events to return.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Opaque continuation; preserve status and limit, even on empty pages.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -411,6 +413,15 @@ pub struct ListRecurringParams {
     /// Optional status filter: "active" or "paused".
     #[serde(default)]
     pub status: Option<String>,
+    /// Maximum number of results (1..=100).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Number of results to skip across pages.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Continuation cursor from the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -431,6 +442,12 @@ pub struct ListQuotasParams {
     /// match only policies scoped to that caller.
     #[serde(default)]
     pub principal: Option<String>,
+    /// Candidate page size (1..=100); keep unchanged with cursor.
+    pub limit: Option<usize>,
+    /// Matching rows to skip across pages; keep unchanged with cursor.
+    pub offset: Option<usize>,
+    /// Follow continuation even on empty pages; preserve all filters.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -576,6 +593,15 @@ pub struct ManageRecurringParams {
     /// Status filter for list (e.g. "active", "paused").
     #[serde(default)]
     pub status: Option<String>,
+    /// Maximum number of results (1..=100) for list.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Number of results to skip across pages for list.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Continuation cursor from the previous page for list.
+    #[serde(default)]
+    pub cursor: Option<String>,
     /// JSON data for create or update operations.
     #[serde(default)]
     pub data: Option<serde_json::Value>,
@@ -601,6 +627,12 @@ pub struct ManageQuotasParams {
     /// JSON data for create or update operations.
     #[serde(default)]
     pub data: Option<serde_json::Value>,
+    /// Candidate page size (1..=100); keep unchanged with cursor.
+    pub limit: Option<usize>,
+    /// Matching rows to skip across pages; keep unchanged with cursor.
+    pub offset: Option<usize>,
+    /// Follow continuation even on empty pages; preserve all filters.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -631,6 +663,12 @@ pub struct ManageTemplatesParams {
     /// JSON data for create or update operations.
     #[serde(default)]
     pub data: Option<serde_json::Value>,
+    /// List page limit (1..=100).
+    pub limit: Option<usize>,
+    /// List offset; preserve with cursor.
+    pub offset: Option<usize>,
+    /// Continuation; follow even when this page is empty.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -643,6 +681,12 @@ pub struct ManageTemplateProfilesParams {
     /// JSON data for create, update, or render operations.
     #[serde(default)]
     pub data: Option<serde_json::Value>,
+    /// List page limit (1..=100).
+    pub limit: Option<usize>,
+    /// List offset; preserve with cursor.
+    pub offset: Option<usize>,
+    /// Continuation; follow even when this page is empty.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -673,6 +717,15 @@ pub struct ManageSilencesParams {
     /// Include expired silences in list (defaults to false).
     #[serde(default)]
     pub include_expired: Option<bool>,
+    /// Maximum number of results (1..=100) for list.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Number of results to skip across pages for list.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Continuation cursor from the previous page for list.
+    #[serde(default)]
+    pub cursor: Option<String>,
     /// JSON data for create or update operations.
     #[serde(default)]
     pub data: Option<serde_json::Value>,
@@ -1092,7 +1145,7 @@ impl ActeonMcpServer {
     /// List stateful events in the authenticated context, optionally
     /// filtered by state.
     #[tool(
-        description = "List stateful events (open incidents, acknowledged alerts) in the authenticated context."
+        description = "List one bounded page of stateful events in the authenticated context. Follow next_cursor even on empty pages, preserving status and limit."
     )]
     async fn list_events(
         &self,
@@ -1101,6 +1154,7 @@ impl ActeonMcpServer {
         let query = EventQuery {
             status: p.status,
             limit: p.limit,
+            cursor: p.cursor,
         };
 
         match self.ops.list_events(query).await {
@@ -1317,7 +1371,9 @@ impl ActeonMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let filter = RecurringFilter {
             status: p.status,
-            ..Default::default()
+            limit: p.limit,
+            offset: p.offset,
+            cursor: p.cursor,
         };
 
         match self.ops.list_recurring(&filter).await {
@@ -1345,14 +1401,22 @@ impl ActeonMcpServer {
     }
 
     /// List tenant quotas.
-    #[tool(description = "List action quotas for tenants.")]
+    #[tool(
+        description = "List one bounded quota page in the credential scope. Follow next_cursor even on empty pages, preserving provider, principal, limit and offset."
+    )]
     async fn list_quotas(
         &self,
         Parameters(p): Parameters<ListQuotasParams>,
     ) -> Result<CallToolResult, McpError> {
         match self
             .ops
-            .list_quotas(p.provider.as_deref(), p.principal.as_deref())
+            .list_quotas_page(&acteon_ops::acteon_client::QuotaQuery {
+                provider: p.provider,
+                principal: p.principal,
+                limit: p.limit,
+                offset: p.offset,
+                cursor: p.cursor,
+            })
             .await
         {
             Ok(resp) => {
@@ -1523,7 +1587,9 @@ impl ActeonMcpServer {
             "list" => {
                 let filter = RecurringFilter {
                     status: p.status,
-                    ..Default::default()
+                    limit: p.limit,
+                    offset: p.offset,
+                    cursor: p.cursor,
                 };
                 match self.ops.list_recurring(&filter).await {
                     Ok(resp) => {
@@ -1617,7 +1683,7 @@ impl ActeonMcpServer {
 
     /// Manage quota policies (CRUD + usage).
     #[tool(
-        description = "Manage quota policies. Actions: list, get, create, update, delete, usage. id for get/update/delete/usage; data JSON for create/update."
+        description = "Manage quota policies. Actions: list, get, create, update, delete, usage. id for get/update/delete/usage; data JSON for create/update. For list, follow next_cursor even on empty pages, preserving provider, principal, limit and offset."
     )]
     async fn manage_quotas(
         &self,
@@ -1627,7 +1693,13 @@ impl ActeonMcpServer {
             "list" => {
                 match self
                     .ops
-                    .list_quotas(p.provider.as_deref(), p.principal.as_deref())
+                    .list_quotas_page(&acteon_ops::acteon_client::QuotaQuery {
+                        provider: p.provider,
+                        principal: p.principal,
+                        limit: p.limit,
+                        offset: p.offset,
+                        cursor: p.cursor,
+                    })
                     .await
                 {
                     Ok(resp) => {
@@ -1791,14 +1863,22 @@ impl ActeonMcpServer {
 
     /// Manage payload templates (CRUD).
     #[tool(
-        description = "Manage payload templates. Actions: list, get, create, update, delete. id for get/update/delete; data JSON for create/update."
+        description = "Manage payload templates. List accepts limit/offset/cursor: follow next_cursor even on empty pages, preserving limit/offset. Actions: list, get, create, update, delete. id for get/update/delete; data JSON for create/update."
     )]
     async fn manage_templates(
         &self,
         Parameters(p): Parameters<ManageTemplatesParams>,
     ) -> Result<CallToolResult, McpError> {
         match p.action.as_str() {
-            "list" => match self.ops.list_templates().await {
+            "list" => match self
+                .ops
+                .list_templates_page(&acteon_ops::acteon_client::TemplateQuery {
+                    limit: p.limit,
+                    offset: p.offset,
+                    cursor: p.cursor,
+                })
+                .await
+            {
                 Ok(resp) => {
                     let json = serde_json::to_string_pretty(&resp).map_err(mcp_err)?;
                     Ok(CallToolResult::success(vec![Content::text(json)]))
@@ -1865,14 +1945,22 @@ impl ActeonMcpServer {
 
     /// Manage template profiles (CRUD + render preview).
     #[tool(
-        description = "Manage template profiles. Actions: list, get, create, update, delete, render. id for get/update/delete; data JSON for create/update/render."
+        description = "Manage template profiles. List accepts limit/offset/cursor: follow next_cursor even on empty pages, preserving limit/offset. Actions: list, get, create, update, delete, render. id for get/update/delete; data JSON for create/update/render."
     )]
     async fn manage_template_profiles(
         &self,
         Parameters(p): Parameters<ManageTemplateProfilesParams>,
     ) -> Result<CallToolResult, McpError> {
         match p.action.as_str() {
-            "list" => match self.ops.list_profiles().await {
+            "list" => match self
+                .ops
+                .list_profiles_page(&acteon_ops::acteon_client::TemplateQuery {
+                    limit: p.limit,
+                    offset: p.offset,
+                    cursor: p.cursor,
+                })
+                .await
+            {
                 Ok(resp) => {
                     let json = serde_json::to_string_pretty(&resp).map_err(mcp_err)?;
                     Ok(CallToolResult::success(vec![Content::text(json)]))
@@ -2042,6 +2130,9 @@ impl ActeonMcpServer {
             "list" => {
                 let query = ListSilencesQuery {
                     include_expired: p.include_expired.unwrap_or(false),
+                    limit: p.limit,
+                    offset: p.offset,
+                    cursor: p.cursor.clone(),
                 };
                 match self.ops.list_silences(&query).await {
                     Ok(resp) => {

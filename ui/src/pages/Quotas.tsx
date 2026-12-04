@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useIdentity } from '../api/hooks/useIdentity'
 import { createDataTableColumnHelper } from '../components/ui/tableFeatures'
 import {
   Plus, Pencil, Trash2, Gauge,
@@ -115,7 +116,17 @@ const col = createDataTableColumnHelper<QuotaRow>()
 // ---- Component ----
 
 export function Quotas() {
+  const identity = useIdentity()
+  if (identity.error) return <p role="alert">{identity.error.message}</p>
+  if (!identity.data) return <p>Loading quotas…</p>
+  return <QuotasContent key={JSON.stringify(identity.data)} />
+}
+
+function QuotasContent() {
   const { toast } = useToast()
+
+  const [history, setHistory] = useState<string[]>([])
+  const cursor = history.at(-1)
 
   // Filter state
   const [providerFilter, setProviderFilter] = useState('')
@@ -135,10 +146,11 @@ export function Quotas() {
   const [deleteTarget, setDeleteTarget] = useState<QuotaPolicy | null>(null)
 
   // Data
-  const { data, isLoading } = useQuotas({
+  const { data, isPending: isLoading, isFetching, error, refetch } = useQuotas({
     provider: providerFilter.trim() || undefined,
     principal: principalFilter.trim() || undefined,
-  })
+    cursor,
+  }, history.length)
 
   const { data: selectedQuota } = useQuota(selectedId ?? undefined)
   const { data: selectedUsage } = useQuotaUsage(selectedId ?? undefined)
@@ -154,6 +166,7 @@ export function Quotas() {
       onSuccess: () => {
         toast('success', 'Quota deleted')
         setDeleteTarget(null)
+        setHistory([])
         if (selectedId === deleteTarget.id) setSelectedId(null)
       },
       onError: (e) => toast('error', 'Delete failed', (e as Error).message),
@@ -262,16 +275,24 @@ export function Quotas() {
         <Input
           placeholder="Provider (or `generic`)"
           value={providerFilter}
-          onChange={(e) => setProviderFilter(e.target.value)}
+          onChange={(e) => { setProviderFilter(e.target.value); setHistory([]) }}
         />
         <Input
           placeholder="Principal (or `any`)"
           value={principalFilter}
-          onChange={(e) => setPrincipalFilter(e.target.value)}
+          onChange={(e) => { setPrincipalFilter(e.target.value); setHistory([]) }}
         />
       </div>
 
-      <DataTable
+      <div className={shared.filterBar}>
+        <Button variant="secondary" disabled={isFetching} onClick={() => { setHistory([]); if (!cursor) void refetch() }}>Restart list</Button>
+        <Button variant="secondary" disabled={!history.length || isFetching} onClick={() => setHistory(pages => pages.slice(0, -1))}>Previous page</Button>
+        <Button variant="secondary" disabled={!data?.next_cursor || isFetching || !!error} onClick={() => { const next = data?.next_cursor; if (next) setHistory(pages => [...pages, next]) }}>Next page</Button>
+        <span>Quotas on this page: {data?.count ?? 0}</span>
+      </div>
+      {error && <p role="alert">Unable to load quotas: {error.message}</p>}
+      {data?.next_cursor && !data.quotas.length && <p role="status">No matching quotas on this page. Continue to the next page.</p>}
+      {!error && <DataTable
         data={data?.quotas ?? []}
         columns={columns}
         loading={isLoading}
@@ -279,9 +300,9 @@ export function Quotas() {
           setSelectedId(row.id)
           setDetailTab('overview')
         }}
-        emptyTitle="No quotas"
-        emptyDescription="Create a quota policy to limit actions per tenant."
-      />
+        emptyTitle={data?.next_cursor ? 'More pages available' : 'No quotas on this page'}
+        emptyDescription={data?.next_cursor ? 'Continue to finish discovery.' : 'Restart the list to include recently added policies.'}
+      />}
 
       {/* Create modal */}
       {showCreate && (
@@ -293,6 +314,7 @@ export function Quotas() {
               onSuccess: (res) => {
                 toast('success', 'Quota created', `ID: ${res.id}`)
                 setShowCreate(false)
+                setHistory([])
               },
               onError: (e) => toast('error', 'Create failed', (e as Error).message),
             })

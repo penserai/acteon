@@ -23,7 +23,9 @@ pub use key::{KeyKind, StateKey};
 pub use lock::{DistributedLock, LockGuard};
 pub use publication::PublicationRevision;
 pub use recurring::{
-    recurring_active_counter_key, remove_pending_recurring, set_pending_recurring,
+    CreateRecurringOutcome, create_recurring_atomic, delete_recurring_atomic,
+    is_recurring_claim_key, recurring_active_counter_key, recurring_scope_count_key,
+    remove_pending_recurring, set_pending_recurring, update_recurring_if_present,
 };
 pub use store::{BoundedStateScanPage, CasResult, StateScanPage, StateStore};
 pub use sync_version::{SyncDomain, bump_sync_version, read_sync_version, sync_version_key};

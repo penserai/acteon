@@ -2038,17 +2038,32 @@ impl TaskEngine {
         Err(TaskEngineError::CasExhausted(task_id.into()))
     }
 
-    /// List all tasks in a scope. O(N) scan of `A2aTask` keys for the
-    /// tenant — keep result sets bounded by the caller (pagination
-    /// lives in the API layer in a follow-up).
-    pub async fn list_tasks(&self, scope: &TaskScope) -> Result<Vec<Task>, TaskEngineError> {
-        let entries = self
-            .state
-            .scan_keys(&scope.namespace, &scope.tenant, KeyKind::A2aTask, None)
-            .await?;
-        let mut out = Vec::with_capacity(entries.len());
+    /// List one bounded page of tasks in a scope.
+    pub async fn list_tasks_page(
+        &self,
+        scope: &TaskScope,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::gateway::GatewayListPage<Task>, TaskEngineError> {
+        let bounded_limit = limit.clamp(1, 100);
+        let deadline = std::time::Duration::from_secs(2);
+        let page = tokio::time::timeout(
+            deadline,
+            self.state.scan_keys_page_bounded(
+                &scope.namespace,
+                &scope.tenant,
+                KeyKind::A2aTask,
+                None,
+                after,
+                bounded_limit,
+            ),
+        )
+        .await
+        .map_err(|_| TaskEngineError::State(acteon_state::StateError::Timeout(deadline)))??;
+
+        let mut out = Vec::with_capacity(page.entries.len());
         let key_prefix = scope.task_key("").canonical();
-        for (key, raw) in entries {
+        for (key, raw) in page.entries {
             let Some(id) = key.strip_prefix(&key_prefix) else {
                 warn!("skipping task row outside its canonical scope");
                 continue;
@@ -2062,6 +2077,35 @@ impl TaskEngine {
                 Err(e) => {
                     warn!(error = %e, "skipping malformed task row during list");
                 }
+            }
+        }
+        Ok(crate::gateway::GatewayListPage {
+            entries: out,
+            next_cursor: page.next_cursor,
+            examined: page.examined,
+            index_migration: page.index_migration,
+        })
+    }
+
+    /// List tasks in a scope using bounded candidate pages (up to 10 pages /
+    /// 1,000 candidates). Callers requiring explicit continuation should use
+    /// [`Self::list_tasks_page`].
+    pub async fn list_tasks(&self, scope: &TaskScope) -> Result<Vec<Task>, TaskEngineError> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut data_pages = 0usize;
+        let mut migration_hops = 0usize;
+        while data_pages < 10 && migration_hops < 256 {
+            let page = self.list_tasks_page(scope, cursor.as_deref(), 100).await?;
+            if page.entries.is_empty() && page.index_migration {
+                migration_hops += 1;
+            } else {
+                data_pages += 1;
+                out.extend(page.entries);
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
             }
         }
         Ok(out)

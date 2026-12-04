@@ -269,3 +269,32 @@ async fn retention_storage_deadline_bounds_a_stalled_page() {
     .unwrap_err();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn retention_cursor_binding_remains_compatible_after_shared_pager_extraction() {
+    use sha2::{Digest, Sha256};
+    let store = MemoryStateStore::new();
+    let identity = CallerIdentity::anonymous();
+    let mut query = params(2, 0);
+    query.cursor = list::page(&store, &identity, &query)
+        .await
+        .unwrap()
+        .next_cursor;
+    let cursor: Value = serde_json::from_str(query.cursor.as_deref().unwrap()).unwrap();
+    // Pin the original retention domain and context order, independently of the
+    // new shared pager's kind/filter context construction.
+    let prior = json!([
+        "retention-list-v1",
+        identity.scope,
+        identity.id,
+        identity.principal,
+        identity.auth_method,
+        identity.role,
+        identity.grants
+    ]);
+    assert_eq!(
+        cursor["binding"],
+        format!("{:x}", Sha256::digest(prior.to_string()))
+    );
+    assert!(list::page(&store, &identity, &query).await.is_ok());
+}

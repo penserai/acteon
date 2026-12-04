@@ -1618,14 +1618,18 @@ export class ActeonClient {
   }
 
   /**
-   * List quota policies, filtered within the credential context by
-   * and provider scope. Pass ``"generic"`` for ``provider`` to match
+   * Fetch one bounded quota page within the credential context.
+   * Follow nextCursor even on empty pages, preserving filters and page options.
+   * Provider scope: Pass ``"generic"`` for ``provider`` to match
    * only policies without a provider scope, or a provider name
    * (e.g. ``"slack"``) to match only per-provider policies.
    */
-  async listQuotas(provider?: string, principal?: string
+  async listQuotas(provider?: string, principal?: string, page: { limit?: number; offset?: number; cursor?: string } = {}
   ): Promise<ListQuotasResponse> {
     const params = new URLSearchParams();
+    if (page.limit !== undefined) params.set("limit", String(page.limit));
+    if (page.offset !== undefined) params.set("offset", String(page.offset));
+    if (page.cursor !== undefined) params.set("cursor", page.cursor);
 
     if (provider !== undefined) params.set("provider", provider);
     if (principal !== undefined) params.set("principal", principal);
@@ -2038,8 +2042,11 @@ export class ActeonClient {
   /**
    * List payload templates.
    */
-  async listTemplates(): Promise<ListTemplatesResponse> {
+  async listTemplates(page: { limit?: number; offset?: number; cursor?: string } = {}): Promise<ListTemplatesResponse> {
     const params = new URLSearchParams();
+    if (page.limit !== undefined) params.set("limit", String(page.limit));
+    if (page.offset !== undefined) params.set("offset", String(page.offset));
+    if (page.cursor !== undefined) params.set("cursor", page.cursor);
 
     const response = await this.request("GET", "/v1/templates", { params: params.toString() ? params : undefined });
 
@@ -2129,8 +2136,11 @@ export class ActeonClient {
   /**
    * List template profiles.
    */
-  async listProfiles(): Promise<ListProfilesResponse> {
+  async listProfiles(page: { limit?: number; offset?: number; cursor?: string } = {}): Promise<ListProfilesResponse> {
     const params = new URLSearchParams();
+    if (page.limit !== undefined) params.set("limit", String(page.limit));
+    if (page.offset !== undefined) params.set("offset", String(page.offset));
+    if (page.cursor !== undefined) params.set("cursor", page.cursor);
 
     const response = await this.request("GET", "/v1/templates/profiles", { params: params.toString() ? params : undefined });
 

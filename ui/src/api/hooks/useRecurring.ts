@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPost, apiPut, apiDelete } from '../client'
+import { useIdentity } from './useIdentity'
 import type {
   RecurringAction,
   RecurringActionListResponse,
@@ -9,19 +10,32 @@ import type {
   PauseResumeResponse,
 } from '../../types'
 
-export function useRecurringActions(params: { enabled?: string }) {
+export function useRecurringActions(
+  params: { status?: string; limit?: number; offset?: number; cursor?: string } = {},
+  pageIndex = 0,
+) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['recurring', params],
-    queryFn: () => apiGet<RecurringActionListResponse>('/v1/recurring', params),
+    queryKey: ['recurring', identity, params, pageIndex],
+    queryFn: () =>
+      apiGet<RecurringActionListResponse>('/v1/recurring', {
+        limit: params.limit ?? 100,
+        status: params.status,
+        offset: params.offset,
+        cursor: params.cursor,
+      }),
+    enabled: !!identity,
+    staleTime: 0,
     refetchInterval: 30000,
   })
 }
 
 export function useRecurringAction(id: string | undefined) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['recurring', id],
+    queryKey: ['recurring', identity, id],
     queryFn: () => apiGet<RecurringAction>(`/v1/recurring/${id}`),
-    enabled: !!id,
+    enabled: !!id && !!identity,
     refetchInterval: 30000,
   })
 }

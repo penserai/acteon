@@ -1,33 +1,52 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiGet, apiPost, apiPut, apiDelete } from '../client'
+import { useIdentity } from './useIdentity'
 import type {
   CreateTimeIntervalRequest,
   TimeInterval,
   UpdateTimeIntervalRequest,
 } from '../../types'
 
-export function useTimeIntervals() {
+export interface ListTimeIntervalsParams {
+  limit?: number
+  offset?: number
+  cursor?: string
+}
+
+export interface TimeIntervalPage {
+  time_intervals: TimeInterval[]
+  count: number
+  next_cursor?: string | null
+  examined?: number
+  index_migration?: boolean
+}
+
+export function useTimeIntervals(params: ListTimeIntervalsParams = {}, pageIndex = 0) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['time-intervals'],
-    queryFn: async () => {
-      const res = await apiGet<{ time_intervals: TimeInterval[]; count: number }>(
-        '/v1/time-intervals',
-      )
-      return res.time_intervals
-    },
+    queryKey: ['time-intervals', identity, params, pageIndex],
+    queryFn: () =>
+      apiGet<TimeIntervalPage>('/v1/time-intervals', {
+        limit: params.limit ?? 100,
+        offset: params.offset,
+        cursor: params.cursor,
+      }),
+    enabled: !!identity,
+    staleTime: 0,
   })
 }
 
 export function useTimeIntervalDetail(
   name: string | undefined,
 ) {
+  const { data: identity } = useIdentity()
   return useQuery({
-    queryKey: ['time-interval', name],
+    queryKey: ['time-interval', identity, name],
     queryFn: () =>
       apiGet<TimeInterval>(
         `/v1/time-intervals/${encodeURIComponent(name!)}`,
       ),
-    enabled: !!name,
+    enabled: !!name && !!identity,
   })
 }
 

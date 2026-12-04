@@ -158,7 +158,7 @@ if let Some(record) = client.get_audit_record("action-id").await? {
 ### Events (State Machines)
 
 ```rust
-// List events
+// One page; follow next_cursor even when events is empty.
 let events = client.list_events(&EventQuery::default()).await?;
 
 // Get event state
@@ -167,6 +167,10 @@ let event = client.get_event("fingerprint").await?;
 // Transition event
 let result = client.transition_event("fingerprint", "acknowledged").await?;
 ```
+
+Set `EventQuery.cursor` from the previous response's `next_cursor`, preserving
+`status` and `limit`. See [event pagination](../features/state-machines.md#list-events)
+for migration, candidate budgets and continuation semantics.
 
 ### Approvals
 

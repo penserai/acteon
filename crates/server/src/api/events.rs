@@ -79,12 +79,13 @@ pub struct EventQueryParams {
     #[schema(ignore)]
     pub tenant: String,
     /// Filter by state (e.g., "open", "closed").
-    #[allow(dead_code)]
     pub status: Option<String>,
     /// Maximum number of results to return.
     #[serde(default = "default_limit")]
-    #[allow(dead_code)]
     pub limit: usize,
+    /// Opaque continuation; preserve the original limit and status.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 fn default_limit() -> usize {
@@ -99,6 +100,15 @@ pub struct ListEventsResponse {
     /// Total number of events returned.
     #[schema(example = 10)]
     pub count: usize,
+    /// Continue even when this page is empty.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// Candidate records examined in this page.
+    #[serde(default)]
+    pub examined: usize,
+    /// Whether this page advances legacy backend index migration.
+    #[serde(default)]
+    pub index_migration: bool,
 }
 
 /// `GET /v1/events` -- list events, optionally filtered by status.
@@ -107,115 +117,101 @@ pub struct ListEventsResponse {
     path = "/v1/events",
     tag = "Events",
     summary = "List events",
-    description = "Lists events filtered by namespace, tenant, and optionally status.",
+    description = "Lists one bounded event page in the authenticated scope. Follow next_cursor even when empty, preserving status and limit.",
     params(
         ("status" = Option<String>, description = "Filter by status (e.g., 'open', 'closed')"),
-        ("limit" = Option<usize>, description = "Maximum results to return (default: 100)"),
+        ("limit" = Option<usize>, description = "Maximum results per page (1..=100; default: 100)"),
+        ("cursor" = Option<String>, description = "Opaque continuation; preserve status and limit"),
     ),
     responses(
         (status = 200, description = "List of events", body = ListEventsResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
         (status = 403, description = "Forbidden", body = ErrorResponse),
+        (status = 400, description = "Invalid pagination query", body = ErrorResponse),
+        (status = 503, description = "Discovery unavailable", body = ErrorResponse),
     )
 )]
 pub async fn list_events(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     ScopedQuery(params): ScopedQuery<EventQueryParams>,
-) -> Result<impl IntoResponse, ServerError> {
-    // Check role permission.
+) -> axum::response::Response {
     if !identity.role.has_permission(Permission::AuditRead) {
-        return Ok((
+        return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!(ErrorResponse {
+            Json(ErrorResponse {
                 error: "insufficient permissions".into(),
-            })),
-        ));
-    }
-    if !identity.can_manage_scope(&params.tenant, &params.namespace) {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!(ErrorResponse {
-                error: format!(
-                    "forbidden: no grant covers tenant={} namespace={}",
-                    params.tenant, params.namespace
-                ),
-            })),
-        ));
-    }
-
-    let gw = state.gateway.as_ref();
-    let state_store = gw.state_store();
-
-    // Scan for all EventState keys in the namespace/tenant
-    let results = match state_store
-        .scan_keys(
-            params.namespace.as_str(),
-            params.tenant.as_str(),
-            KeyKind::EventState,
-            None,
+            }),
         )
-        .await
+            .into_response();
+    }
+    let prefix = format!(
+        "{}:{}:{}:",
+        identity.scope.namespace,
+        identity.scope.tenant,
+        KeyKind::EventState
+    );
+    let page = match super::catalog_page::scoped_page(
+        state.gateway.state_store().as_ref(),
+        &identity,
+        super::catalog_page::CatalogQuery {
+            kind: KeyKind::EventState,
+            limit: params.limit,
+            offset: 0,
+            cursor: params.cursor.as_deref(),
+            filters: serde_json::json!([params.status]),
+        },
+        |key, raw| event_from_row(&prefix, key, raw),
+        |event| {
+            params
+                .status
+                .as_ref()
+                .is_none_or(|status| event.state == *status)
+        },
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => {
-            return Ok((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!(ErrorResponse {
-                    error: e.to_string(),
-                })),
-            ));
-        }
+        Ok(page) => page,
+        Err(response) => return response,
     };
+    Json(ListEventsResponse {
+        count: page.entries.len(),
+        events: page.entries,
+        next_cursor: page.next_cursor,
+        examined: page.examined,
+        index_migration: page.index_migration,
+    })
+    .into_response()
+}
 
-    let mut events = Vec::new();
-    let status_filter = params.status.as_deref();
-    let limit = params.limit;
-
-    for (key, value) in results {
-        if events.len() >= limit {
-            break;
-        }
-
-        // Extract fingerprint from key (format: namespace:tenant:event_state:fingerprint)
-        let fingerprint = key.rsplit(':').next().unwrap_or(&key).to_string();
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&value).unwrap_or(serde_json::json!({"state": value}));
-
-        let event_state = parsed
+fn event_from_row(
+    prefix: &str,
+    key: &str,
+    raw: &str,
+) -> Result<EventStateResponse, acteon_state::StateError> {
+    let fingerprint = key
+        .strip_prefix(prefix)
+        .ok_or_else(|| acteon_state::StateError::Backend("foreign event discovery row".into()))?
+        .to_owned();
+    // Preserve legacy plaintext states alongside JSON event records.
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({"state":raw}));
+    Ok(EventStateResponse {
+        fingerprint,
+        state: parsed
             .get("state")
             .and_then(|s| s.as_str())
             .unwrap_or("unknown")
-            .to_string();
-
-        // Apply status filter if provided
-        if let Some(filter) = status_filter
-            && event_state != filter
-        {
-            continue;
-        }
-
-        events.push(EventStateResponse {
-            fingerprint,
-            state: event_state,
-            action_type: parsed
-                .get("action_type")
-                .and_then(|s| s.as_str())
-                .map(String::from),
-            updated_at: parsed
-                .get("updated_at")
-                .and_then(|s| s.as_str())
-                .map(String::from),
-        });
-    }
-
-    let response = ListEventsResponse {
-        count: events.len(),
-        events,
-    };
-
-    Ok((StatusCode::OK, Json(serde_json::json!(response))))
+            .to_owned(),
+        action_type: parsed
+            .get("action_type")
+            .and_then(|s| s.as_str())
+            .map(str::to_owned),
+        updated_at: parsed
+            .get("updated_at")
+            .and_then(|s| s.as_str())
+            .map(str::to_owned),
+    })
 }
 
 /// `GET /v1/events/{fingerprint}` -- get the current state of an event.
