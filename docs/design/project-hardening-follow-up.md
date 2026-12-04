@@ -16,7 +16,7 @@ the integrated validation gates below are satisfied.
 | H04 | Concurrent template/profile mutations preserve uniqueness and references | Complete | Concurrent create, update/delete, and cross-replica reference tests with version-fenced mutation ownership |
 | H05 | Configuration snapshots cannot replace newer accepted changes | Complete | Barrier-controlled scan/mutation races; templates and profiles installed as one revision |
 | H06 | HTTP and HTTPS share bounded graceful shutdown | Complete | Active request, SSE, TLS handshake and worker shutdown tests under one overall deadline |
-| H07 | DLQ supports recoverable inspection, claim/ack, replay and discard | Pending | Scoped API/SDK/UI contracts; no payload loss on response loss/decryption/storage failure; stable entry identity and retention |
+| H07 | DLQ supports recoverable inspection, claim/ack, replay and discard | In progress | Scoped API/SDK/UI contracts; no payload loss on response loss/decryption/storage failure; stable entry identity and retention |
 | H08 | Webhook logs and transport errors never expose URL secrets | Complete | Captured-log and failure-response tests with path/query secrets across execute, multipart, and health |
 | H09 | Health checks have bounded concurrency/deadlines and cached freshness | Complete | Slow/hung provider and concurrent-reader tests; explicit freshness contract in API and UI |
 | H10 | SSE connection limits are atomic | Complete | Concurrent admission never exceeds cap; release/cancellation restores capacity |
@@ -302,3 +302,35 @@ shared state conformance suite, then repair every backend's literal matching.
   Administrative quota pagination must still expose oversized legacy scopes for
   repair. Scope indexes and legacy records require a compatible discovery path;
   do not silently hide canonical records when introducing bounded reads.
+
+### Recoverable dead-letter storage foundation
+
+- H07: failed actions now have a stable failure ID separate from the action ID.
+  Memory and state-backed sinks share leased claims, fenced replay intent/result
+  transitions, acknowledgement and explicit discard. Inspection retains the
+  original payload, failure time and attempt count. Scoped pages bound candidate
+  reads and preserve continuations across unauthorized or index-migration rows.
+- Only a newly committed replay intent authorizes execution. A lost response or
+  cancellation after that commit leaves an uncertain intent; retrying cannot
+  authorize a second send. Uncertain and recorded replays do not expire through
+  ordinary retention. Resolution retains a receipt for at least one day and
+  preserves any recorded replay outcome.
+- The encryption adapter no longer drains then reinserts unreadable ciphertext.
+  Legacy in-process extraction removes an entry only after decryption succeeds.
+  Inspection redacts unavailable content while preserving metadata for explicit
+  resolution; replay refuses unavailable payloads. Replay outcomes are encrypted
+  at rest, and retries compare decrypted receipts rather than randomized nonces.
+- This is an incremental storage foundation, not H07 completion. Still required:
+  replace the destructive HTTP drain flow, wire durable storage as the default,
+  bind claims and replay to current caller authority, reconcile abandoned intents,
+  and deliver API/Rust/polyglot SDK/UI/CLI/MCP contracts and end-to-end tests.
+  Replay must use the authorized dispatch path with original action identity and
+  accounting, and must not bypass normal execution admission.
+- Seven recovery tests and ten encryption-boundary tests pass. Independent
+  Redis, PostgreSQL and DynamoDB clients pass the recovery contract, including
+  retained receipts after restart and competing replay admission. Redis's legacy
+  index migration can yield empty pages; tests follow its cursor to completion
+  under a deadline rather than interpreting an empty page as absence.
+- Required formatting, workspace Clippy, 4,204 tests (56 environment-gated tests
+  ignored), all-target compilation and frontend lint/build pass. Route,
+  permission and fixture inventories pass. H07, H11 and S02 remain open.

@@ -1,13 +1,24 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use acteon_core::Action;
 use acteon_time::{Clock, SystemClock};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+pub mod recovery;
+pub mod store;
+use recovery::{
+    DeadLetterCommand, DeadLetterPage, DeadLetterRecord, DeadLetterRecoveryError,
+    DeadLetterTransition,
+};
 
 /// An entry in the dead-letter queue representing a permanently failed action.
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeadLetterEntry {
+    /// Stable identity of this failure, independent of the action's identity.
+    pub id: String,
     /// The action that could not be executed successfully.
     pub action: Action,
     /// Human-readable description of the final error.
@@ -48,6 +59,61 @@ impl DeadLetterSelection {
 /// Implementations must be `Send + Sync` for use across async tasks.
 #[async_trait]
 pub trait DeadLetterSink: Send + Sync {
+    /// Whether inspection and fenced recovery operations are supported.
+    fn supports_recovery(&self) -> bool {
+        false
+    }
+
+    /// Preserve the original failure identity and timestamp when importing an entry.
+    async fn push_entry(&self, _entry: DeadLetterEntry) -> Result<(), DeadLetterError> {
+        Err(DeadLetterError(
+            "entry-preserving writes are unsupported".into(),
+        ))
+    }
+
+    /// Read without removing or leasing an entry. Includes resolved receipts.
+    async fn inspect(
+        &self,
+        _selection: &DeadLetterSelection,
+        _id: &str,
+    ) -> Result<Option<DeadLetterRecord>, DeadLetterRecoveryError> {
+        Err(DeadLetterRecoveryError::Unsupported)
+    }
+
+    /// One bounded page; an empty result can still have a continuation cursor.
+    async fn page(
+        &self,
+        _selection: &DeadLetterSelection,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> Result<DeadLetterPage, DeadLetterRecoveryError> {
+        Err(DeadLetterRecoveryError::Unsupported)
+    }
+
+    /// Apply an authorized, value/version-fenced recovery transition.
+    async fn transition(
+        &self,
+        _selection: &DeadLetterSelection,
+        _id: &str,
+        _command: &DeadLetterCommand,
+    ) -> Result<DeadLetterTransition, DeadLetterRecoveryError> {
+        Err(DeadLetterRecoveryError::Unsupported)
+    }
+
+    /// Legacy in-process extraction: transform while retaining the source,
+    /// then remove only entries whose transform succeeded. Custom sinks must
+    /// implement this atomically; destructive drain/reinsert is not a fallback.
+    async fn drain_transform(
+        &self,
+        _selection: Option<&DeadLetterSelection>,
+        _transform: &(
+             dyn for<'entry> Fn(&'entry DeadLetterEntry) -> Option<DeadLetterEntry> + Send + Sync
+         ),
+    ) -> Result<Vec<DeadLetterEntry>, DeadLetterError> {
+        Err(DeadLetterError(
+            "atomic transformed extraction is unsupported".into(),
+        ))
+    }
     /// Append a failed action to the dead-letter queue.
     async fn push(
         &self,
@@ -102,9 +168,40 @@ pub trait DeadLetterSink: Send + Sync {
 /// must not hold the lock across `.await` points. The public API ensures this
 /// by never returning a guard.
 pub struct DeadLetterQueue {
-    entries: Mutex<Vec<DeadLetterEntry>>,
+    entries: Mutex<MemoryEntries>,
     clock: Arc<dyn Clock>,
     retention: Option<Duration>,
+}
+
+#[derive(Default)]
+struct MemoryEntries {
+    records: Vec<DeadLetterRecord>,
+    scoped: BTreeMap<(String, String, String), usize>,
+}
+
+impl MemoryEntries {
+    fn key(entry: &DeadLetterEntry) -> (String, String, String) {
+        (
+            entry.action.namespace.to_string(),
+            entry.action.tenant.to_string(),
+            entry.id.clone(),
+        )
+    }
+
+    fn push(&mut self, record: DeadLetterRecord) {
+        self.scoped
+            .insert(Self::key(&record.entry), self.records.len());
+        self.records.push(record);
+    }
+
+    fn reindex(&mut self) {
+        self.scoped = self
+            .records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| (Self::key(&record.entry), index))
+            .collect();
+    }
 }
 
 impl DeadLetterQueue {
@@ -135,7 +232,7 @@ impl DeadLetterQueue {
     #[must_use]
     pub fn with_clock_and_retention(clock: Arc<dyn Clock>, retention: Option<Duration>) -> Self {
         Self {
-            entries: Mutex::new(Vec::new()),
+            entries: Mutex::new(MemoryEntries::default()),
             clock,
             retention,
         }
@@ -146,59 +243,78 @@ impl DeadLetterQueue {
     /// The entry is timestamped with the current system time.
     pub fn push(&self, action: Action, error: String, attempts: u32) {
         let entry = DeadLetterEntry {
+            id: uuid::Uuid::new_v4().to_string(),
             action,
             error,
             attempts,
             timestamp: self.clock.now().into(),
         };
-        self.entries.lock().expect("dlq mutex poisoned").push(entry);
+        self.entries
+            .lock()
+            .expect("dlq mutex poisoned")
+            .push(DeadLetterRecord::new(entry));
     }
 
     /// Remove entries whose retention window has elapsed.
     pub fn cleanup_expired(&self) -> usize {
-        let Some(retention) = self.retention else {
-            return 0;
-        };
         let now: SystemTime = self.clock.now().into();
         let mut guard = self.entries.lock().expect("dlq mutex poisoned");
-        let before = guard.len();
-        guard.retain(|entry| {
-            now.duration_since(entry.timestamp)
-                .map_or(true, |age| age < retention)
-        });
-        before - guard.len()
+        let before = guard.records.len();
+        guard
+            .records
+            .retain(|record| !record.can_expire(now, self.retention));
+        guard.reindex();
+        before - guard.records.len()
     }
 
-    /// Drain all entries from the queue, returning them as a `Vec`.
+    /// Legacy destructive extraction of available entries as a `Vec`.
     ///
-    /// After this call the queue is empty.
+    /// Active claims, replay intents/results and resolved receipts are retained.
+    /// Prefer inspection and fenced acknowledgement for recoverable processing.
     pub fn drain(&self) -> Vec<DeadLetterEntry> {
         let mut guard = self.entries.lock().expect("dlq mutex poisoned");
-        std::mem::take(&mut *guard)
+        let now = self.clock.now().into();
+        let (selected, retained): (Vec<_>, Vec<_>) = std::mem::take(&mut guard.records)
+            .into_iter()
+            .partition(|record| record.available_at(now));
+        guard.records = retained;
+        guard.reindex();
+        selected.into_iter().map(|record| record.entry).collect()
     }
 
     /// Atomically remove authorized entries without touching other tenants.
     pub fn drain_selected(&self, selection: &DeadLetterSelection) -> Vec<DeadLetterEntry> {
         let mut guard = self.entries.lock().expect("dlq mutex poisoned");
-        let (selected, retained) = std::mem::take(&mut *guard)
+        let (selected, retained) = std::mem::take(&mut guard.records)
             .into_iter()
-            .partition(|entry| selection.matches(&entry.action));
-        *guard = retained;
-        selected
+            .partition::<Vec<_>, _>(|record| {
+                selection.matches(&record.entry.action)
+                    && record.available_at(self.clock.now().into())
+            });
+        guard.records = retained;
+        guard.reindex();
+        selected.into_iter().map(|record| record.entry).collect()
     }
 
     pub fn len_selected(&self, selection: &DeadLetterSelection) -> usize {
         self.entries
             .lock()
             .expect("dlq mutex poisoned")
+            .records
             .iter()
-            .filter(|entry| selection.matches(&entry.action))
+            .filter(|record| !record.resolved() && selection.matches(&record.entry.action))
             .count()
     }
 
     /// Return the number of entries currently in the queue.
     pub fn len(&self) -> usize {
-        self.entries.lock().expect("dlq mutex poisoned").len()
+        self.entries
+            .lock()
+            .expect("dlq mutex poisoned")
+            .records
+            .iter()
+            .filter(|record| !record.resolved())
+            .count()
     }
 
     /// Return `true` if the queue contains no entries.
@@ -215,6 +331,143 @@ impl Default for DeadLetterQueue {
 
 #[async_trait]
 impl DeadLetterSink for DeadLetterQueue {
+    async fn drain_transform(
+        &self,
+        selection: Option<&DeadLetterSelection>,
+        transform: &(
+             dyn for<'entry> Fn(&'entry DeadLetterEntry) -> Option<DeadLetterEntry> + Send + Sync
+         ),
+    ) -> Result<Vec<DeadLetterEntry>, DeadLetterError> {
+        let mut entries = self.entries.lock().expect("dlq mutex poisoned");
+        let now = self.clock.now().into();
+        let mut selected = Vec::new();
+        entries.records.retain(|record| {
+            if record.available_at(now)
+                && selection.is_none_or(|selection| selection.matches(&record.entry.action))
+                && let Some(decoded) = transform(&record.entry)
+            {
+                selected.push(decoded);
+                return false;
+            }
+            true
+        });
+        entries.reindex();
+        Ok(selected)
+    }
+    fn supports_recovery(&self) -> bool {
+        true
+    }
+
+    async fn push_entry(&self, entry: DeadLetterEntry) -> Result<(), DeadLetterError> {
+        recovery::validate_entry(&entry).map_err(|error| DeadLetterError(error.to_string()))?;
+        let mut entries = self.entries.lock().expect("dlq mutex poisoned");
+        if let Some(index) = entries.scoped.get(&MemoryEntries::key(&entry)) {
+            let existing = &entries.records[*index];
+            return if serde_json::to_value(&existing.entry)
+                .map_err(|error| DeadLetterError(error.to_string()))?
+                == serde_json::to_value(&entry)
+                    .map_err(|error| DeadLetterError(error.to_string()))?
+            {
+                Ok(())
+            } else {
+                Err(DeadLetterError("failure identity already exists".into()))
+            };
+        }
+        entries.push(DeadLetterRecord::new(entry));
+        Ok(())
+    }
+
+    async fn inspect(
+        &self,
+        selection: &DeadLetterSelection,
+        id: &str,
+    ) -> Result<Option<DeadLetterRecord>, DeadLetterRecoveryError> {
+        let entries = self.entries.lock().expect("dlq mutex poisoned");
+        let key = (
+            selection.scope.namespace.clone(),
+            selection.scope.tenant.clone(),
+            id.to_owned(),
+        );
+        Ok(entries
+            .scoped
+            .get(&key)
+            .map(|index| &entries.records[*index])
+            .filter(|record| selection.matches(&record.entry.action))
+            .cloned())
+    }
+
+    async fn page(
+        &self,
+        selection: &DeadLetterSelection,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<DeadLetterPage, DeadLetterRecoveryError> {
+        recovery::validate_page(limit)?;
+        let entries = self.entries.lock().expect("dlq mutex poisoned");
+        let start = (
+            selection.scope.namespace.clone(),
+            selection.scope.tenant.clone(),
+            after.unwrap_or_default().to_owned(),
+        );
+        let bound = if after.is_some() {
+            std::ops::Bound::Excluded(start)
+        } else {
+            std::ops::Bound::Included(start)
+        };
+        let mut candidates: Vec<_> = entries
+            .scoped
+            .range((bound, std::ops::Bound::Unbounded))
+            .take_while(|((namespace, tenant, _), _)| {
+                namespace == &selection.scope.namespace && tenant == &selection.scope.tenant
+            })
+            .take(limit + 1)
+            .map(|(_, index)| &entries.records[*index])
+            .collect();
+        let examined = candidates.len();
+        let more = candidates.len() > limit;
+        candidates.truncate(limit);
+        let next_cursor = if more {
+            candidates.last().map(|record| record.entry.id.clone())
+        } else {
+            None
+        };
+        Ok(DeadLetterPage {
+            entries: candidates
+                .into_iter()
+                .filter(|record| selection.matches(&record.entry.action))
+                .cloned()
+                .collect(),
+            next_cursor,
+            examined,
+        })
+    }
+
+    async fn transition(
+        &self,
+        selection: &DeadLetterSelection,
+        id: &str,
+        command: &DeadLetterCommand,
+    ) -> Result<DeadLetterTransition, DeadLetterRecoveryError> {
+        let mut entries = self.entries.lock().expect("dlq mutex poisoned");
+        let key = (
+            selection.scope.namespace.clone(),
+            selection.scope.tenant.clone(),
+            id.to_owned(),
+        );
+        let index = *entries
+            .scoped
+            .get(&key)
+            .ok_or(DeadLetterRecoveryError::NotFound)?;
+        let record = &mut entries.records[index];
+        if !selection.matches(&record.entry.action) {
+            return Err(DeadLetterRecoveryError::NotFound);
+        }
+        let applied = record.apply(command, self.clock.now().into())?;
+        Ok(DeadLetterTransition {
+            record: record.clone(),
+            applied,
+        })
+    }
     async fn push(
         &self,
         action: Action,

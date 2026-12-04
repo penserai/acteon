@@ -4,12 +4,18 @@
 
 use acteon_core::Action;
 use acteon_crypto::{CryptoError, PayloadEncryptor};
+use acteon_executor::dlq::recovery::{
+    DeadLetterCommand, DeadLetterPage, DeadLetterRecord, DeadLetterRecoveryError,
+    DeadLetterTransition,
+};
 use acteon_executor::{DeadLetterEntry, DeadLetterError, DeadLetterSelection, DeadLetterSink};
 use async_trait::async_trait;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+
+mod recovery;
 
 /// Injectable cryptographic boundary, including key-service failure handling.
 pub trait DeadLetterCipher: Send + Sync {
@@ -49,31 +55,21 @@ impl EncryptingDeadLetterSink {
         }
     }
 
-    async fn decrypt_entries(&self, entries: Vec<DeadLetterEntry>) -> Vec<DeadLetterEntry> {
-        let mut readable = Vec::new();
-        for mut entry in entries {
-            if let serde_json::Value::String(ref encrypted) = entry.action.payload
-                && acteon_crypto::is_encrypted(encrypted)
-            {
-                if let Ok(payload) = self.encryptor.decrypt(encrypted) {
-                    entry.action.payload = payload;
-                } else {
-                    self.failure("decryption");
-                    // Bypass this wrapper: the entry is already encrypted.
-                    if self
-                        .inner
-                        .push(entry.action, entry.error, entry.attempts)
-                        .await
-                        .is_err()
-                    {
-                        self.failure("ciphertext retention");
-                    }
-                    continue;
-                }
-            }
-            readable.push(entry);
-        }
-        readable
+    async fn extract_readable(
+        &self,
+        selection: Option<&DeadLetterSelection>,
+    ) -> Vec<DeadLetterEntry> {
+        self.inner
+            .drain_transform(selection, &|entry| {
+                let mut decoded = entry.clone();
+                decoded.action.payload = self.decode_value(&entry.action.payload).ok()?;
+                Some(decoded)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                self.failure("atomic extraction");
+                Vec::new()
+            })
     }
 
     fn failure(&self, operation: &str) -> DeadLetterError {
@@ -86,6 +82,49 @@ impl EncryptingDeadLetterSink {
 
 #[async_trait]
 impl DeadLetterSink for EncryptingDeadLetterSink {
+    fn supports_recovery(&self) -> bool {
+        self.inner.supports_recovery()
+    }
+
+    async fn push_entry(&self, entry: DeadLetterEntry) -> Result<(), DeadLetterError> {
+        self.import_entry(entry).await
+    }
+
+    async fn inspect(
+        &self,
+        selection: &DeadLetterSelection,
+        id: &str,
+    ) -> Result<Option<DeadLetterRecord>, DeadLetterRecoveryError> {
+        Ok(self
+            .inner
+            .inspect(selection, id)
+            .await?
+            .map(|record| self.decode_record(record)))
+    }
+
+    async fn page(
+        &self,
+        selection: &DeadLetterSelection,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<DeadLetterPage, DeadLetterRecoveryError> {
+        let mut page = self.inner.page(selection, after, limit).await?;
+        page.entries = page
+            .entries
+            .into_iter()
+            .map(|record| self.decode_record(record))
+            .collect();
+        Ok(page)
+    }
+
+    async fn transition(
+        &self,
+        selection: &DeadLetterSelection,
+        id: &str,
+        command: &DeadLetterCommand,
+    ) -> Result<DeadLetterTransition, DeadLetterRecoveryError> {
+        self.recover_transition(selection, id, command).await
+    }
     async fn push(
         &self,
         mut action: Action,
@@ -108,12 +147,11 @@ impl DeadLetterSink for EncryptingDeadLetterSink {
     }
 
     async fn drain(&self) -> Vec<DeadLetterEntry> {
-        self.decrypt_entries(self.inner.drain().await).await
+        self.extract_readable(None).await
     }
 
     async fn drain_selected(&self, selection: &DeadLetterSelection) -> Vec<DeadLetterEntry> {
-        self.decrypt_entries(self.inner.drain_selected(selection).await)
-            .await
+        self.extract_readable(Some(selection)).await
     }
 
     async fn len_selected(&self, selection: &DeadLetterSelection) -> usize {
@@ -295,5 +333,229 @@ mod tests {
         assert!(sink.drain().await.is_empty());
         assert_eq!(sink.failure_count(), 1);
         assert_eq!(inner.drain()[0].action.payload, encrypted);
+    }
+
+    fn selection() -> DeadLetterSelection {
+        DeadLetterSelection {
+            scope: acteon_core::TenantContext::new("ns", "tenant"),
+            operations: vec![("provider".into(), "type".into())],
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_extraction_keeps_identity_and_original_retention_deadline() {
+        use acteon_time::ManualClock;
+        use chrono::{TimeZone, Utc};
+        use std::time::Duration;
+        let clock = Arc::new(ManualClock::new(
+            Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+        ));
+        let inner = Arc::new(DeadLetterQueue::with_clock_and_retention(
+            clock.clone(),
+            Some(Duration::from_secs(10)),
+        ));
+        let writer = EncryptingDeadLetterSink::new(inner.clone(), test_encryptor());
+        writer
+            .push(
+                test_action(serde_json::json!({"secret":"original"})),
+                "failed".into(),
+                2,
+            )
+            .await
+            .unwrap();
+        let original = inner
+            .page(&selection(), None, 1)
+            .await
+            .unwrap()
+            .entries
+            .remove(0);
+        clock.advance_to(Duration::from_secs(9)).unwrap();
+        let reader = EncryptingDeadLetterSink::with_cipher(inner.clone(), Arc::new(FailingCipher));
+        assert!(reader.drain_selected(&selection()).await.is_empty());
+        let retained = inner
+            .inspect(&selection(), &original.entry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.entry.timestamp, original.entry.timestamp);
+        assert_eq!(retained.entry.action.payload, original.entry.action.payload);
+        clock.advance_to(Duration::from_secs(10)).unwrap();
+        assert_eq!(inner.cleanup_expired(), 1);
+    }
+
+    #[tokio::test]
+    async fn unreadable_entries_can_be_inspected_claimed_and_discarded_without_replay() {
+        use acteon_executor::dlq::recovery::DeadLetterStatus;
+        let inner = Arc::new(DeadLetterQueue::new());
+        let writer = EncryptingDeadLetterSink::new(inner.clone(), test_encryptor());
+        writer
+            .push(
+                test_action(serde_json::json!({"secret":"original"})),
+                "failed".into(),
+                2,
+            )
+            .await
+            .unwrap();
+        let original = inner
+            .page(&selection(), None, 1)
+            .await
+            .unwrap()
+            .entries
+            .remove(0);
+        let reader = EncryptingDeadLetterSink::with_cipher(inner.clone(), Arc::new(FailingCipher));
+        let viewed = reader
+            .inspect(&selection(), &original.entry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(viewed.payload_unavailable);
+        assert!(viewed.entry.action.payload.is_null());
+        let claimed = reader
+            .transition(
+                &selection(),
+                &original.entry.id,
+                &DeadLetterCommand::Claim {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    owner: "operator".into(),
+                    lease_seconds: 30,
+                },
+            )
+            .await
+            .unwrap();
+        let DeadLetterStatus::Claimed { claim, .. } = claimed.record.status else {
+            panic!("expected claim");
+        };
+        assert!(
+            reader
+                .transition(
+                    &selection(),
+                    &original.entry.id,
+                    &DeadLetterCommand::StartReplay {
+                        claim: claim.clone()
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            inner
+                .inspect(&selection(), &original.entry.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            DeadLetterStatus::Claimed { .. }
+        ));
+        reader
+            .transition(
+                &selection(),
+                &original.entry.id,
+                &DeadLetterCommand::Discard {
+                    claim,
+                    reason: "operator discarded unreadable failure".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let retained = inner
+            .inspect(&selection(), &original.entry.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.entry.timestamp, original.entry.timestamp);
+        assert_eq!(retained.entry.action.payload, original.entry.action.payload);
+        assert!(retained.resolved());
+    }
+
+    #[tokio::test]
+    async fn encrypted_imports_and_replay_receipts_are_idempotent_and_survive_acknowledgement() {
+        use acteon_executor::dlq::recovery::DeadLetterStatus;
+        let inner = Arc::new(DeadLetterQueue::new());
+        let sink = EncryptingDeadLetterSink::new(inner.clone(), test_encryptor());
+        let original = DeadLetterEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            action: test_action(serde_json::json!({"secret":"original"})),
+            error: "failed".into(),
+            attempts: 2,
+            timestamp: std::time::SystemTime::now(),
+        };
+        sink.push_entry(original.clone()).await.unwrap();
+        sink.push_entry(original.clone()).await.unwrap();
+        assert_eq!(inner.len(), 1);
+        let claimed = sink
+            .transition(
+                &selection(),
+                &original.id,
+                &DeadLetterCommand::Claim {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    owner: "operator".into(),
+                    lease_seconds: 30,
+                },
+            )
+            .await
+            .unwrap();
+        let DeadLetterStatus::Claimed { claim, .. } = claimed.record.status else {
+            panic!("expected claim");
+        };
+        let started = sink
+            .transition(
+                &selection(),
+                &original.id,
+                &DeadLetterCommand::StartReplay {
+                    claim: claim.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(started.applied);
+        assert_eq!(started.record.entry.action.payload, original.action.payload);
+        let outcome = serde_json::json!({"secret_response":"sensitive provider response"});
+        let complete = DeadLetterCommand::CompleteReplay {
+            claim: claim.clone(),
+            outcome: outcome.clone(),
+        };
+        assert!(
+            sink.transition(&selection(), &original.id, &complete)
+                .await
+                .unwrap()
+                .applied
+        );
+        assert!(
+            !sink
+                .transition(&selection(), &original.id, &complete)
+                .await
+                .unwrap()
+                .applied
+        );
+        sink.transition(
+            &selection(),
+            &original.id,
+            &DeadLetterCommand::Acknowledge {
+                claim,
+                receipt: "confirmed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let raw = inner
+            .inspect(&selection(), &original.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(acteon_crypto::is_encrypted(
+            raw.replay_outcome.as_ref().unwrap().as_str().unwrap()
+        ));
+        assert!(
+            !serde_json::to_string(&raw)
+                .unwrap()
+                .contains("sensitive provider response")
+        );
+        let clear = sink
+            .inspect(&selection(), &original.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(clear.replay_outcome, Some(outcome));
+        assert_eq!(clear.entry.timestamp, original.timestamp);
     }
 }
