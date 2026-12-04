@@ -334,11 +334,14 @@ impl Gateway {
 
         let mut leased = Vec::new();
         let mut current_cursor = initial_cursor.clone();
-        // At most two bounded pages: the current rotating window, plus one
-        // wrap-around from the start if the tail window yielded no tasks.
+        // At most two bounded data passes (current rotating window + one
+        // wrap-around if the tail yielded no tasks), plus up to 4 empty
+        // index-migration continuation pages (e.g. Redis initial index build).
         let max_passes = if initial_cursor.is_some() { 2 } else { 1 };
+        let mut data_passes = 0usize;
+        let mut migration_hops = 0usize;
 
-        for pass in 0..max_passes {
+        while data_passes < max_passes {
             let page = self
                 .state
                 .scan_keys_page_bounded(
@@ -350,6 +353,15 @@ impl Gateway {
                     poll_budget,
                 )
                 .await?;
+
+            if page.entries.is_empty() && page.index_migration && migration_hops < 4 {
+                migration_hops += 1;
+                if let Some(next) = page.next_cursor {
+                    current_cursor = Some(next);
+                    continue;
+                }
+            }
+            data_passes += 1;
 
             for (index_key, _) in page.entries {
                 let Some(task_id) = index_key.strip_prefix(&prefix) else {
@@ -431,7 +443,7 @@ impl Gateway {
                 break;
             }
             self.queue_poll_cursors.lock().remove(&cursor_key);
-            if !leased.is_empty() || pass + 1 >= max_passes {
+            if !leased.is_empty() || data_passes >= max_passes {
                 break;
             }
             current_cursor = None;

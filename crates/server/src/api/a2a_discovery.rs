@@ -521,14 +521,33 @@ pub(crate) async fn resolve_tenant_card(
         gw.state_store().clone()
     };
     let deadline = std::time::Duration::from_secs(2);
-    let page = tokio::time::timeout(
-        deadline,
-        store.scan_keys_page_bounded(namespace, tenant, KeyKind::BusAgentCard, None, None, 100),
-    )
-    .await
-    .map_err(|_| "agent card discovery timed out".to_owned())?
-    .map_err(|e| e.to_string())?;
-    let entries = page.entries;
+    let started = tokio::time::Instant::now();
+    let mut entries = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..8 {
+        let remaining = deadline
+            .checked_sub(started.elapsed())
+            .ok_or_else(|| "agent card discovery timed out".to_owned())?;
+        let page = tokio::time::timeout(
+            remaining,
+            store.scan_keys_page_bounded(
+                namespace,
+                tenant,
+                KeyKind::BusAgentCard,
+                None,
+                cursor.as_deref(),
+                100,
+            ),
+        )
+        .await
+        .map_err(|_| "agent card discovery timed out".to_owned())?
+        .map_err(|e| e.to_string())?;
+        entries.extend(page.entries);
+        match page.next_cursor {
+            Some(next) if entries.len() < 100 => cursor = Some(next),
+            _ => break,
+        }
+    }
     let mut cards: Vec<AgentCard> = Vec::with_capacity(entries.len());
     for (_, raw) in entries {
         if let Ok(card) = serde_json::from_str::<AgentCard>(&raw) {

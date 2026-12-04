@@ -186,27 +186,34 @@ async fn migrate_legacy_configs(
         })?;
     if cutover_complete {
         let prefix = format!("{task_id}:");
-        let legacy = store
-            .scan_keys_page_bounded(
-                &scope.namespace,
-                &scope.tenant,
-                KeyKind::A2aTaskPushConfig,
-                Some(&prefix),
-                None,
-                1,
-            )
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, task_id, "push-config: post-cutover legacy scan failed");
-                PushConfigError::Internal
-            })?;
-        if !legacy.entries.is_empty() {
-            tracing::error!(
-                task_id,
-                rows = legacy.entries.len(),
-                "push-config: post-cutover legacy rows detected"
-            );
-            return Err(PushConfigError::Internal);
+        let mut cursor: Option<String> = None;
+        for _ in 0..8 {
+            let legacy = store
+                .scan_keys_page_bounded(
+                    &scope.namespace,
+                    &scope.tenant,
+                    KeyKind::A2aTaskPushConfig,
+                    Some(&prefix),
+                    cursor.as_deref(),
+                    1,
+                )
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, task_id, "push-config: post-cutover legacy scan failed");
+                    PushConfigError::Internal
+                })?;
+            if !legacy.entries.is_empty() {
+                tracing::error!(
+                    task_id,
+                    rows = legacy.entries.len(),
+                    "push-config: post-cutover legacy rows detected"
+                );
+                return Err(PushConfigError::Internal);
+            }
+            match legacy.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
         }
         return Ok(engine);
     }
@@ -218,21 +225,29 @@ async fn migrate_legacy_configs(
         return Ok(engine);
     }
     let prefix = format!("{task_id}:");
-    let entries = store
-        .scan_keys_page_bounded(
-            &scope.namespace,
-            &scope.tenant,
-            KeyKind::A2aTaskPushConfig,
-            Some(&prefix),
-            None,
-            100,
-        )
-        .await
-        .map_err(|error| {
-            tracing::warn!(%error, task_id, "push-config: legacy scan failed");
-            PushConfigError::Internal
-        })?
-        .entries;
+    let mut entries = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..8 {
+        let page = store
+            .scan_keys_page_bounded(
+                &scope.namespace,
+                &scope.tenant,
+                KeyKind::A2aTaskPushConfig,
+                Some(&prefix),
+                cursor.as_deref(),
+                100,
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, task_id, "push-config: legacy scan failed");
+                PushConfigError::Internal
+            })?;
+        entries.extend(page.entries);
+        match page.next_cursor {
+            Some(next) if entries.len() < 100 => cursor = Some(next),
+            _ => break,
+        }
+    }
     let mut configs = Vec::with_capacity(entries.len());
     for (key, raw) in &entries {
         let config = serde_json::from_str::<TaskPushNotificationConfig>(raw).map_err(|error| {
