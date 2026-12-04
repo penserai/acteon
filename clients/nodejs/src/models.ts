@@ -2023,6 +2023,8 @@ export interface DlqStatsResponse {
   enabled: boolean;
   /** Number of entries in the DLQ. */
   count: number;
+  recoverable: boolean;
+  countIsExact: boolean;
 }
 
 /** Parse a DlqStatsResponse from API response. */
@@ -2030,6 +2032,8 @@ export function parseDlqStatsResponse(data: Record<string, unknown>): DlqStatsRe
   return {
     enabled: data.enabled as boolean,
     count: data.count as number,
+    recoverable: (data.recoverable as boolean | undefined) ?? false,
+    countIsExact: (data.count_is_exact as boolean | undefined) ?? true,
   };
 }
 

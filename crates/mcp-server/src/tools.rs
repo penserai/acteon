@@ -667,8 +667,16 @@ pub struct ManageSilencesParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ManageDlqParams {
-    /// Action to perform: "stats", "drain".
+    /// Action: stats, list, get, claim, replay, acknowledge, discard, resolve.
     pub action: String,
+    /// Stable dead-letter ID for entry operations.
+    pub id: Option<String>,
+    /// Request JSON. List: `cursor/limit/include_resolved`; claim: `request_id` UUID and `lease_seconds`;
+    /// replay: `claim_token`; acknowledge: `claim_token/receipt`; discard: `claim_token/reason`;
+    /// resolve: `attempt_id/resolution/evidence`. Resolution never dispatches.
+    pub data: Option<serde_json::Value>,
+    /// Current execution permit references for replay (`id`, `accepted_revision`).
+    pub permits: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2073,32 +2081,20 @@ impl ActeonMcpServer {
         }
     }
 
-    /// Manage the dead letter queue (stats, drain).
+    /// Inspect and explicitly recover retained dead letters.
     #[tool(
-        description = "Manage the dead letter queue. Actions: stats (view statistics), drain (reprocess all DLQ entries)."
+        description = "Inspect and recover retained dead letters: stats, list, get, claim, replay, acknowledge, discard, resolve. Reuse a claim request_id after a lost response. Replay uses current admission; a recorded result is not necessarily provider success. Never resend an uncertain attempt: inspect and resolve with independent evidence. Drain is removed."
     )]
     async fn manage_dlq(
         &self,
         Parameters(p): Parameters<ManageDlqParams>,
     ) -> Result<CallToolResult, McpError> {
-        match p.action.as_str() {
-            "stats" => match self.ops.dlq_stats().await {
-                Ok(resp) => {
-                    let json = serde_json::to_string_pretty(&resp).map_err(mcp_err)?;
-                    Ok(CallToolResult::success(vec![Content::text(json)]))
-                }
-                Err(e) => Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
-            },
-            "drain" => match self.ops.dlq_drain().await {
-                Ok(resp) => {
-                    let json = serde_json::to_string_pretty(&resp).map_err(mcp_err)?;
-                    Ok(CallToolResult::success(vec![Content::text(json)]))
-                }
-                Err(e) => Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
-            },
-            other => Ok(CallToolResult::error(vec![Content::text(format!(
-                "Unknown action: {other}. Valid: stats, drain"
-            ))])),
+        let result = crate::dlq::manage(&self.ops, p).await;
+        match result {
+            Ok(value) => Ok(CallToolResult::success(vec![Content::text(
+                serde_json::to_string_pretty(&value).map_err(mcp_err)?,
+            )])),
+            Err(error) => Ok(CallToolResult::error(vec![Content::text(error)])),
         }
     }
 

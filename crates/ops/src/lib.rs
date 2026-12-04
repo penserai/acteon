@@ -4,6 +4,7 @@
 //! Both the CLI and MCP server build on top of this crate.
 
 mod config;
+mod dlq_recovery;
 mod error;
 pub mod test_rules;
 
@@ -617,7 +618,7 @@ impl OpsClient {
         Ok(self.inner.dlq_stats().await?)
     }
 
-    /// Drain the DLQ.
+    /// Legacy endpoint; current servers return 410. Use explicit recovery.
     pub async fn dlq_drain(&self) -> Result<DlqDrainResponse, OpsError> {
         Ok(self.inner.dlq_drain().await?)
     }

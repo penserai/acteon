@@ -251,7 +251,7 @@ nav:
       - Circuit breakers: features/circuit-breaker.md
       - Action replay: features/action-replay.md
       - Data retention: features/data-retention.md
-      - Dead-letter retention: features/dlq-retention.md
+      - Dead-letter recovery: features/dlq-retention.md
   - Reference:
     - reference/index.md
     - Types: reference/types.md

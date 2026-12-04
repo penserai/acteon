@@ -1,18 +1,31 @@
-//! Dead-letter queue API endpoints.
+//! Scoped inspection and explicit recovery of retained dead letters.
+use super::{AppState, schemas::ErrorResponse};
+use crate::auth::{identity::CallerIdentity, role::Permission};
+use acteon_executor::dlq::recovery::DeadLetterRecoveryError;
+use acteon_executor::{DeadLetterSelection, DeadLetterSink};
+use axum::{
+    Json,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use std::sync::Arc;
 
-use axum::Json;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+mod models;
+pub(crate) mod operations;
+pub use models::{
+    DlqAcknowledgeRequest, DlqClaimRequest, DlqClaimResponse, DlqDiscardRequest, DlqDrainResponse,
+    DlqEntry, DlqPageResponse, DlqRecord, DlqResolution, DlqResolveRequest, DlqStatsResponse,
+    DlqStatus, DlqTokenRequest, ListDlqParams,
+};
+pub use operations::{
+    acknowledge_entry, claim_entry, discard_entry, get_entry, list_entries, replay_entry,
+    resolve_entry,
+};
 
-use super::AppState;
-use super::schemas::ErrorResponse;
-use crate::auth::identity::CallerIdentity;
-use crate::auth::role::Permission;
+type Reply = super::dispatch::DispatchHttpResponse;
 
-fn selection(identity: &CallerIdentity) -> acteon_executor::DeadLetterSelection {
+fn selection(identity: &CallerIdentity) -> DeadLetterSelection {
     let operations = identity
         .grants
         .iter()
@@ -21,7 +34,7 @@ fn selection(identity: &CallerIdentity) -> acteon_executor::DeadLetterSelection 
                 && grant
                     .namespaces
                     .iter()
-                    .any(|n| n == "*" || n == &identity.scope.namespace)
+                    .any(|name| name == "*" || name == &identity.scope.namespace)
         })
         .flat_map(|grant| {
             grant.providers.iter().flat_map(|provider| {
@@ -32,148 +45,111 @@ fn selection(identity: &CallerIdentity) -> acteon_executor::DeadLetterSelection 
             })
         })
         .collect();
-    acteon_executor::DeadLetterSelection {
+    DeadLetterSelection {
         scope: identity.scope.clone(),
         operations,
     }
 }
 
-/// Response for DLQ stats endpoint.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct DlqStatsResponse {
-    /// Whether the DLQ is enabled.
-    #[schema(example = true)]
-    pub enabled: bool,
-    /// Number of entries in the DLQ.
-    #[schema(example = 5)]
-    pub count: usize,
-}
-
-/// A single dead-letter queue entry.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct DlqEntry {
-    /// The failed action's unique identifier.
-    #[schema(example = "act_12345")]
-    pub action_id: String,
-    /// Namespace the action belongs to.
-    #[schema(example = "notifications")]
-    pub namespace: String,
-    /// Tenant that owns the action.
-    #[schema(example = "tenant-1")]
-    pub tenant: String,
-    /// Target provider for the action.
-    #[schema(example = "email")]
-    pub provider: String,
-    /// Action type discriminator.
-    #[schema(example = "send_email")]
-    pub action_type: String,
-    /// Human-readable description of the final error.
-    #[schema(example = "connection timeout after 3 attempts")]
-    pub error: String,
-    /// Number of execution attempts made.
-    #[schema(example = 3)]
-    pub attempts: u32,
-    /// Unix timestamp (seconds) when the entry was created.
-    #[schema(example = 1_706_800_000)]
-    pub timestamp: u64,
-}
-
-/// Response for DLQ drain endpoint.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct DlqDrainResponse {
-    /// Entries drained from the DLQ.
-    pub entries: Vec<DlqEntry>,
-    /// Number of entries drained.
-    #[schema(example = 5)]
-    pub count: usize,
-}
-
-/// `GET /v1/dlq/stats` -- get dead-letter queue statistics.
-#[utoipa::path(
-    get,
-    path = "/v1/dlq/stats",
-    tag = "DLQ",
-    summary = "Get DLQ statistics",
-    description = "Returns the current count of entries in the dead-letter queue.",
-    responses(
-        (status = 200, description = "DLQ statistics", body = DlqStatsResponse)
+fn owner(identity: &CallerIdentity) -> String {
+    identity.principal.as_ref().map_or_else(
+        || serde_json::json!({"method":identity.auth_method,"credential":identity.id}).to_string(),
+        |principal| serde_json::json!({"principal":principal}).to_string(),
     )
-)]
+}
+
+fn error(status: StatusCode, message: &str) -> Reply {
+    (
+        status,
+        Json(serde_json::json!(ErrorResponse {
+            error: message.into()
+        })),
+    )
+}
+
+fn recovery_error(error_value: DeadLetterRecoveryError) -> Reply {
+    match error_value {
+        DeadLetterRecoveryError::NotFound => {
+            error(StatusCode::NOT_FOUND, "dead-letter entry not found")
+        }
+        DeadLetterRecoveryError::Conflict(message) => error(StatusCode::CONFLICT, &message),
+        DeadLetterRecoveryError::Invalid(message) => error(StatusCode::BAD_REQUEST, &message),
+        DeadLetterRecoveryError::Unsupported => error(
+            StatusCode::NOT_IMPLEMENTED,
+            "configured dead-letter sink does not support recovery",
+        ),
+        DeadLetterRecoveryError::Storage(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dead-letter storage unavailable; inspect the retained entry before retrying",
+        ),
+    }
+}
+
+fn recovery_sink(
+    state: &AppState,
+    identity: &CallerIdentity,
+) -> Result<Arc<dyn DeadLetterSink>, Reply> {
+    if !identity.role.has_permission(Permission::OperationsManage) {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "dead-letter recovery requires operator or admin permission",
+        ));
+    }
+    read_sink(state)
+}
+
+fn read_sink(state: &AppState) -> Result<Arc<dyn DeadLetterSink>, Reply> {
+    let sink = state
+        .gateway
+        .dlq_sink()
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "dead-letter queue is not enabled"))?;
+    if !sink.supports_recovery() {
+        return Err(recovery_error(DeadLetterRecoveryError::Unsupported));
+    }
+    Ok(sink)
+}
+
+#[utoipa::path(get, path = "/v1/dlq/stats", tag = "DLQ", summary = "Get bounded DLQ statistics", description = "Counts unresolved authorized entries in one bounded page. count_is_exact=false means count is a lower bound; follow the entry-list cursor for complete discovery. recoverable=false identifies a disabled or legacy custom sink.", responses((status=200, body=DlqStatsResponse), (status=503, body=ErrorResponse)))]
 pub async fn dlq_stats(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
-) -> impl IntoResponse {
-    let gw = state.gateway.as_ref();
-    let enabled = gw.dlq_enabled();
-    let count = gw
-        .dlq_len_selected(&selection(&identity))
-        .await
-        .unwrap_or(0);
-    (StatusCode::OK, Json(DlqStatsResponse { enabled, count })).into_response()
+) -> Response {
+    let Some(sink) = state.gateway.dlq_sink() else {
+        return Json(DlqStatsResponse {
+            enabled: false,
+            count: 0,
+            recoverable: false,
+            count_is_exact: true,
+        })
+        .into_response();
+    };
+    if !sink.supports_recovery() {
+        return Json(DlqStatsResponse {
+            enabled: true,
+            count: 0,
+            recoverable: false,
+            count_is_exact: false,
+        })
+        .into_response();
+    }
+    match sink.page(&selection(&identity), None, 100).await {
+        Ok(page) => Json(DlqStatsResponse {
+            enabled: true,
+            count: page
+                .entries
+                .iter()
+                .filter(|record| !record.resolved())
+                .count(),
+            recoverable: true,
+            count_is_exact: page.next_cursor.is_none(),
+        })
+        .into_response(),
+        Err(err) => recovery_error(err).into_response(),
+    }
 }
 
-/// `POST /v1/dlq/drain` -- drain authorized entries from the dead-letter queue.
-#[utoipa::path(
-    post,
-    path = "/v1/dlq/drain",
-    tag = "DLQ",
-    summary = "Drain DLQ entries",
-    description = "Removes and returns authorized entries from the dead-letter queue. Use this to retrieve failed actions for manual processing or resubmission.",
-    responses(
-        (status = 200, description = "Drained entries", body = DlqDrainResponse),
-        (status = 404, description = "DLQ not enabled", body = ErrorResponse)
-    )
-)]
-pub async fn dlq_drain(
-    State(state): State<AppState>,
-    axum::Extension(identity): axum::Extension<CallerIdentity>,
-) -> impl IntoResponse {
-    // Draining changes only entries authorized by this credential.
-    if !identity.role.has_permission(Permission::Dispatch) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!(ErrorResponse {
-                error: "draining the dead-letter queue requires admin or operator role".into(),
-            })),
-        )
-            .into_response();
-    }
-
-    let gw = state.gateway.as_ref();
-
-    if !gw.dlq_enabled() {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!(ErrorResponse {
-                error: "dead-letter queue is not enabled".into(),
-            })),
-        )
-            .into_response();
-    }
-
-    let entries: Vec<DlqEntry> = gw
-        .dlq_drain_selected(&selection(&identity))
-        .await
-        .into_iter()
-        .map(|e| DlqEntry {
-            action_id: e.action.id.to_string(),
-            namespace: e.action.namespace.to_string(),
-            tenant: e.action.tenant.to_string(),
-            provider: e.action.provider.to_string(),
-            action_type: e.action.action_type.clone(),
-            error: e.error,
-            attempts: e.attempts,
-            timestamp: e
-                .timestamp
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-        })
-        .collect();
-
-    let count = entries.len();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!(DlqDrainResponse { entries, count })),
-    )
-        .into_response()
+#[utoipa::path(post, path = "/v1/dlq/drain", tag = "DLQ", summary = "Removed destructive DLQ drain", description = "Returns 410 without changing entries. Use GET /v1/dlq/entries, claim, then replay, acknowledge or explicitly discard. Responses lost during inspection no longer remove failed actions.", responses((status=410, body=ErrorResponse)))]
+#[allow(clippy::unused_async)]
+pub async fn dlq_drain() -> Response {
+    error(StatusCode::GONE, "destructive DLQ drain was removed; inspect /v1/dlq/entries and use claim/replay/acknowledge/discard").into_response()
 }

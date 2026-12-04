@@ -115,11 +115,21 @@ impl ActionExecutor {
                 attempts,
                 "pushing failed action to dead-letter queue"
             );
-            if dlq
-                .push(action.clone(), error.to_owned(), attempts)
+            let original = crate::dlq::original_action(action);
+            let result = if dlq.supports_recovery() {
+                dlq.push_entry(crate::DeadLetterEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    action: original,
+                    failed_provider: Some(action.provider.to_string()),
+                    error: error.to_owned(),
+                    attempts,
+                    timestamp: self.clock.now().into(),
+                })
                 .await
-                .is_err()
-            {
+            } else {
+                dlq.push(original, error.to_owned(), attempts).await
+            };
+            if result.is_err() {
                 tracing::error!(action_id = %action.id, "failed action was not retained in dead-letter storage");
             }
         }

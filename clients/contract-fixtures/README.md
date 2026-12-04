@@ -81,3 +81,12 @@ explicit false updates, empty label/description replacements, immutable-field
 refusal, and custom windows with parameterized overage behaviors. Native SDKs
 retain string accessors while encoding and decoding the structured wire shapes.
 The server, all five SDKs, and the browser use these cases.
+
+`dlq-recovery.json` pins stable failure identity, original action input, bounded
+empty-page continuations, claim tokens, recovery request bodies, explicit permit
+references and recorded failed outcomes. All five SDKs execute the seven recovery
+operations against fixture-backed HTTP transports and preserve 409 uncertainty
+without automatic retries. Server schema tests consume the same fixture; desktop
+and mobile browser tests cover lost claim responses, uncertain replay resolution
+and metadata-only viewer access. Count tests retain the lower-bound flag and
+legacy-server defaults.

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use acteon_audit::store::AuditStore;
 use acteon_core::{ChainConfig, StateMachineConfig};
-use acteon_executor::{DeadLetterQueue, DeadLetterSink, ExecutorConfig};
+use acteon_executor::{DeadLetterSink, ExecutorConfig, dlq::store::StateDeadLetterSink};
 use acteon_provider::{DynProvider, ProviderRegistry};
 use acteon_rules::{Rule, RuleEngine};
 use acteon_state::{DistributedLock, StateStore};
@@ -228,8 +228,8 @@ impl GatewayBuilder {
     /// Enable the dead-letter queue for failed actions.
     ///
     /// When enabled, actions that exhaust all retry attempts are stored in the
-    /// DLQ for later inspection or reprocessing. By default, an in-memory DLQ
-    /// is used. Use [`dlq_sink`](Self::dlq_sink) to provide a custom implementation.
+    /// DLQ for later inspection or reprocessing. The default sink uses the
+    /// configured state backend. Use [`dlq_sink`](Self::dlq_sink) for a custom sink.
     #[must_use]
     pub fn dlq_enabled(mut self, enabled: bool) -> Self {
         self.dlq_enabled = enabled;
@@ -247,7 +247,7 @@ impl GatewayBuilder {
         self
     }
 
-    /// Set how long entries in the built-in in-memory DLQ are retained.
+    /// Set how long available entries in the built-in DLQ are retained.
     ///
     /// Custom [`DeadLetterSink`] implementations own their persistence and
     /// retention policy. Durable A2A callback failures require an explicit
@@ -778,7 +778,8 @@ impl GatewayBuilder {
         // Create the DLQ if enabled, wrapping with encryption if configured.
         let dlq: Option<Arc<dyn DeadLetterSink>> = if self.dlq_enabled {
             let raw_dlq = self.dlq.unwrap_or_else(|| {
-                Arc::new(DeadLetterQueue::with_clock_and_retention(
+                Arc::new(StateDeadLetterSink::new(
+                    Arc::clone(&state),
                     Arc::clone(&self.clock),
                     self.dlq_retention,
                 ))

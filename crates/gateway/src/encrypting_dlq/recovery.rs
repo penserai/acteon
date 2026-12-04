@@ -91,7 +91,10 @@ impl EncryptingDeadLetterSink {
                     .ok_or(DeadLetterRecoveryError::NotFound)?;
                 // Encryption uses fresh nonces; compare decrypted receipts for
                 // idempotence rather than comparing independently encrypted bytes.
-                if matches!(&before.status, DeadLetterStatus::Replayed { claim: prior, .. } if prior == claim)
+                if before.replay_outcome.is_some()
+                    && matches!(&before.status, DeadLetterStatus::Replayed { claim: prior, .. }
+                        | DeadLetterStatus::Acknowledged { claim: prior, .. }
+                        | DeadLetterStatus::Discarded { claim: prior, .. } if prior == claim)
                 {
                     let record = self.decode_record(before);
                     if !record.receipt_unavailable

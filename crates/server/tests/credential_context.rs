@@ -578,10 +578,24 @@ async fn audit_lookup_verification_and_dlq_are_credential_scoped() {
         let (status, stats) = call(app.clone(), "/v1/dlq/stats", credential, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(stats["count"], 1);
-        let (status, entries) =
-            call(app.clone(), "/v1/dlq/drain", credential, Some(json!({}))).await;
+        let (status, _) = call(app.clone(), "/v1/dlq/drain", credential, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::GONE);
+        let (status, entries) = call(app.clone(), "/v1/dlq/entries", credential, None).await;
         assert_eq!(status, StatusCode::OK, "{entries}");
-        assert_eq!(entries["count"], 1);
+        assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
+        assert!(entries["entries"][0].get("action").is_none());
+        let id = entries["entries"][0]["id"].as_str().unwrap();
+        let (status, claimed) = call(
+            app.clone(),
+            &format!("/v1/dlq/entries/{id}/claim"),
+            credential,
+            Some(json!({"request_id":uuid::Uuid::new_v4().to_string()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{claimed}");
+        let (status, acknowledged) = call(app.clone(), &format!("/v1/dlq/entries/{id}/acknowledge"), credential,
+            Some(json!({"claim_token":claimed["claim_token"],"receipt":"operator confirmed manual processing"}))).await;
+        assert_eq!(status, StatusCode::OK, "{acknowledged}");
         let (_, stats) = call(app.clone(), "/v1/dlq/stats", credential, None).await;
         assert_eq!(stats["count"], 0);
     }

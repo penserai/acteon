@@ -254,7 +254,14 @@ View registered providers and their circuit breaker states. Click a provider car
 
 ![Dead-Letter Queue](assets/dlq.png)
 
-Browse actions that failed after exhausting all retries. The DLQ page lets you inspect failures and replay them.
+Browse retained failures with bounded pages and an optional resolved-entry filter.
+A `+` count is a lower bound; continue through empty pages when a next cursor is
+available. Viewers see metadata; operators can inspect original payloads and
+recorded outcomes, recover a claim using its stable request UUID, review a replay,
+and explicitly acknowledge or discard a failure. An uncertain replay must be
+checked independently and reconciled with evidence; it cannot be blindly resent.
+See [dead-letter recovery](../features/dlq-retention.md) for claim expiry, current
+permit references, retention and migration from the removed drain endpoint.
 
 ## Recurring Actions
 

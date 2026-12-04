@@ -421,7 +421,22 @@ export interface ProviderHealthStatus {
 export interface DlqStats {
   enabled: boolean
   count: number
+  recoverable: boolean
+  count_is_exact: boolean
 }
+export interface DlqRecord {
+  id: string; action_id: string; namespace: string; tenant: string
+  provider: string; action_type: string; error: string; attempts: number; timestamp: number
+  status: 'available' | 'claimed' | 'replaying' | 'replayed' | 'acknowledged' | 'discarded'
+  failed_provider: string | null; claim_owner: string | null; attempt_id: string | null
+  claim_expires_at: number | null; replay_started_at: number | null; completed_at: number | null
+  resolved_by: string | null; resolution: string | null
+  payload_unavailable: boolean; receipt_unavailable: boolean
+  action?: Record<string, unknown>
+  replay_outcome?: { http_status: number; body: unknown }
+}
+export interface DlqPage { entries: DlqRecord[]; next_cursor: string | null; examined: number }
+export interface DlqClaim { entry: DlqRecord; claim_token: string; expires_at: number }
 
 // ---- Events ----
 export interface EventState {

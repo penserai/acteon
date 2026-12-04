@@ -1,0 +1,150 @@
+{
+  "record": {
+    "id": "85f8050b-e297-47ec-8661-f314ee9fe85e",
+    "action_id": "action-1",
+    "namespace": "notifications",
+    "tenant": "tenant-1",
+    "provider": "email",
+    "action_type": "send",
+    "error": "connection reset",
+    "attempts": 1,
+    "timestamp": 1720000000,
+    "status": "replayed",
+    "failed_provider": "fallback",
+    "claim_owner": "{\"credential\":\"alice\",\"method\":\"api_key\"}",
+    "attempt_id": "11e594f481958c10e3015d0bf0447a22f068a8a647f475df15ce2c7ab4b8f3f1",
+    "claim_expires_at": null,
+    "replay_started_at": null,
+    "completed_at": 1720000001,
+    "resolved_by": null,
+    "resolution": null,
+    "payload_unavailable": false,
+    "receipt_unavailable": false,
+    "action": {
+      "id": "action-1",
+      "namespace": "notifications",
+      "tenant": "tenant-1",
+      "provider": "email",
+      "action_type": "send",
+      "payload": {
+        "value": "original"
+      },
+      "created_at": "2024-07-03T09:46:40Z",
+      "metadata": {}
+    },
+    "replay_outcome": {
+      "http_status": 200,
+      "body": {
+        "Failed": {
+          "code": "CONNECTION_ERROR",
+          "message": "still failed",
+          "retryable": true,
+          "attempts": 1
+        }
+      }
+    }
+  },
+  "page": {
+    "entries": [
+      {
+        "id": "85f8050b-e297-47ec-8661-f314ee9fe85e",
+        "action_id": "action-1",
+        "namespace": "notifications",
+        "tenant": "tenant-1",
+        "provider": "email",
+        "action_type": "send",
+        "error": "connection reset",
+        "attempts": 1,
+        "timestamp": 1720000000,
+        "status": "replayed",
+        "failed_provider": "fallback",
+        "claim_owner": "{\"credential\":\"alice\",\"method\":\"api_key\"}",
+        "attempt_id": "11e594f481958c10e3015d0bf0447a22f068a8a647f475df15ce2c7ab4b8f3f1",
+        "claim_expires_at": null,
+        "replay_started_at": null,
+        "completed_at": 1720000001,
+        "resolved_by": null,
+        "resolution": null,
+        "payload_unavailable": false,
+        "receipt_unavailable": false
+      }
+    ],
+    "next_cursor": "opaque:next/page",
+    "examined": 7
+  },
+  "empty_page": {
+    "entries": [],
+    "next_cursor": "opaque:next/page",
+    "examined": 10
+  },
+  "claim": {
+    "entry": {
+      "id": "85f8050b-e297-47ec-8661-f314ee9fe85e",
+      "action_id": "action-1",
+      "namespace": "notifications",
+      "tenant": "tenant-1",
+      "provider": "email",
+      "action_type": "send",
+      "error": "connection reset",
+      "attempts": 1,
+      "timestamp": 1720000000,
+      "status": "claimed",
+      "failed_provider": "fallback",
+      "claim_owner": "{\"credential\":\"alice\",\"method\":\"api_key\"}",
+      "attempt_id": "11e594f481958c10e3015d0bf0447a22f068a8a647f475df15ce2c7ab4b8f3f1",
+      "claim_expires_at": 1720000060,
+      "replay_started_at": null,
+      "completed_at": null,
+      "resolved_by": null,
+      "resolution": null,
+      "payload_unavailable": false,
+      "receipt_unavailable": false,
+      "action": {
+        "id": "action-1",
+        "namespace": "notifications",
+        "tenant": "tenant-1",
+        "provider": "email",
+        "action_type": "send",
+        "payload": {
+          "value": "original"
+        },
+        "created_at": "2024-07-03T09:46:40Z",
+        "metadata": {}
+      }
+    },
+    "claim_token": "00000000-0000-4000-8000-000000000001",
+    "expires_at": 1720000060
+  },
+  "claim_request": {
+    "request_id": "5785d36c-697c-49ec-868c-7cf2863f6f37",
+    "lease_seconds": 60
+  },
+  "token_request": {
+    "claim_token": "00000000-0000-4000-8000-000000000001"
+  },
+  "acknowledge_request": {
+    "claim_token": "00000000-0000-4000-8000-000000000001",
+    "receipt": "provider receipt verified"
+  },
+  "discard_request": {
+    "claim_token": "00000000-0000-4000-8000-000000000001",
+    "reason": "superseded by corrected action"
+  },
+  "resolve_request": {
+    "attempt_id": "11e594f481958c10e3015d0bf0447a22f068a8a647f475df15ce2c7ab4b8f3f1",
+    "resolution": "acknowledged",
+    "evidence": "provider receipt verified independently"
+  },
+  "permits": [
+    {
+      "id": "permit-1",
+      "accepted_revision": 3
+    }
+  ],
+  "stats": {
+    "enabled": true,
+    "count": 2,
+    "recoverable": true,
+    "count_is_exact": false
+  }
+}

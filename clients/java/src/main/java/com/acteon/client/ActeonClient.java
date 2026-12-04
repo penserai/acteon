@@ -3331,6 +3331,54 @@ public class ActeonClient implements AutoCloseable {
     // Dead-Letter Queue (DLQ)
     // =========================================================================
 
+    /** Follow nextCursor even when a bounded page contains no matching entries. */
+    public DlqRecovery.Page dlqEntries(String cursor, int limit, boolean includeResolved) throws ActeonException {
+        String path = "/v1/dlq/entries?limit=" + limit + "&include_resolved=" + includeResolved;
+        if (cursor != null) path += "&cursor=" + java.net.URLEncoder.encode(cursor, java.nio.charset.StandardCharsets.UTF_8);
+        return dlqRequest(path, null, null, DlqRecovery.Page.class);
+    }
+    public DlqRecovery.Entry dlqEntry(String id) throws ActeonException {
+        return dlqRequest(dlqEntryPath(id), null, null, DlqRecovery.Entry.class);
+    }
+    /** Reuse requestId to recover a lost claim response before expiry. */
+    public DlqRecovery.Claim dlqClaim(String id, DlqRecovery.ClaimRequest request) throws ActeonException {
+        return dlqRequest(dlqEntryPath(id) + "/claim", request, null, DlqRecovery.Claim.class);
+    }
+    /** Uses current dispatch admission. Inspect/reconcile uncertain attempts. */
+    public DlqRecovery.Entry dlqReplay(String id, String claimToken, List<PermitReference> permits) throws ActeonException {
+        return dlqRequest(dlqEntryPath(id) + "/replay", Map.of("claim_token", claimToken), permits, DlqRecovery.Entry.class);
+    }
+    public DlqRecovery.Entry dlqAcknowledge(String id, DlqRecovery.AcknowledgeRequest request) throws ActeonException {
+        return dlqRequest(dlqEntryPath(id) + "/acknowledge", request, null, DlqRecovery.Entry.class);
+    }
+    public DlqRecovery.Entry dlqDiscard(String id, DlqRecovery.DiscardRequest request) throws ActeonException {
+        return dlqRequest(dlqEntryPath(id) + "/discard", request, null, DlqRecovery.Entry.class);
+    }
+    /** Records independent evidence without dispatching an action. */
+    public DlqRecovery.Entry dlqResolve(String id, DlqRecovery.ResolveRequest request) throws ActeonException {
+        return dlqRequest(dlqEntryPath(id) + "/resolve", request, null, DlqRecovery.Entry.class);
+    }
+    private String dlqEntryPath(String id) {
+        if (id == null || id.isEmpty() || id.equals(".") || id.equals("..")) throw new IllegalArgumentException("invalid dead-letter ID");
+        return "/v1/dlq/entries/" + java.net.URLEncoder.encode(id, java.nio.charset.StandardCharsets.UTF_8).replace("+", "%20");
+    }
+    private <T> T dlqRequest(String path, Object body, List<PermitReference> permits, Class<T> type) throws ActeonException {
+        try {
+            var builder = requestBuilder(path);
+            if (body == null) builder.GET();
+            else builder.POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body)));
+            if (permits != null) builder.header("x-acteon-execution-permits", objectMapper.writeValueAsString(permits));
+            var response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) throw new HttpException(response.statusCode(), response.body());
+            return parseResponse(response, type);
+        } catch (IOException e) {
+            throw new ConnectionException(e.getMessage(), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ConnectionException("Request interrupted", e);
+        }
+    }
+
     /**
      * Gets dead-letter queue statistics.
      */
@@ -3356,8 +3404,7 @@ public class ActeonClient implements AutoCloseable {
     }
 
     /**
-     * Drains all entries from the dead-letter queue.
-     * Returns the drained entries for manual processing or resubmission.
+     * Legacy endpoint: current servers return 410. Use explicit recovery operations.
      */
     public DlqDrainResponse dlqDrain() throws ActeonException {
         try {

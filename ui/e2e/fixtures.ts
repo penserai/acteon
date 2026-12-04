@@ -59,7 +59,8 @@ export const test = base.extend<{ apiKey: string }>({
         '/v1/chains/chain-1': { ...chain, namespace: 'prod', tenant: 'acme', steps: [], execution_path: [] },
         '/v1/chains/chain-1/dag': { chain_name: 'notify', nodes: [], edges: [], execution_path: [] },
         '/v1/executions/chain-1/history': { events: [] },
-        '/v1/dlq/stats': { enabled: true, count: 0 },
+        '/v1/dlq/stats': { enabled: true, count: 0, recoverable: true, count_is_exact: true },
+        '/v1/dlq/entries': { entries: [], next_cursor: null, examined: 0 },
         '/v1/retention': { policies: [], count: 0 },
         '/v1/timeline/ledger/status': { records: 0, bytes: 0, pending: 0, oldestReceivedAt: null },
       }

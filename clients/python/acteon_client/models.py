@@ -2351,12 +2351,16 @@ class DlqStatsResponse:
 
     enabled: bool
     count: int
+    recoverable: bool = False
+    count_is_exact: bool = True
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DlqStatsResponse":
         return cls(
             enabled=data["enabled"],
             count=data["count"],
+            recoverable=data.get("recoverable", False),
+            count_is_exact=data.get("count_is_exact", True),
         )
 
 

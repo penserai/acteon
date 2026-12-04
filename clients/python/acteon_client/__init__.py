@@ -67,6 +67,7 @@ from .bus_models import (
     SetBusAgentAdminState,
 )
 from .client import ActeonClient, AsyncActeonClient
+from .dlq import DlqClaimResponse, DlqPageResponse, DlqRecord, DlqStatus
 from .errors import (
     ActeonError,
     ApiError,
@@ -569,3 +570,5 @@ __all__ += [
     "GovernanceRegistryMutationReceipt",
     "RegistryProjection",
 ]
+
+__all__ += ["DlqClaimResponse", "DlqPageResponse", "DlqRecord", "DlqStatus"]

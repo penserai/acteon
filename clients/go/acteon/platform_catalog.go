@@ -115,8 +115,15 @@ const (
 	OpConfigGetConfig PlatformOperation = "config_get_config"
 	OpDispatchDispatch PlatformOperation = "dispatch_dispatch"
 	OpDispatchDispatchBatch PlatformOperation = "dispatch_dispatch_batch"
+	OpDlqAcknowledgeEntry PlatformOperation = "dlq_acknowledge_entry"
+	OpDlqClaimEntry PlatformOperation = "dlq_claim_entry"
+	OpDlqDiscardEntry PlatformOperation = "dlq_discard_entry"
 	OpDlqDlqDrain PlatformOperation = "dlq_dlq_drain"
 	OpDlqDlqStats PlatformOperation = "dlq_dlq_stats"
+	OpDlqGetEntry PlatformOperation = "dlq_get_entry"
+	OpDlqListEntries PlatformOperation = "dlq_list_entries"
+	OpDlqReplayEntry PlatformOperation = "dlq_replay_entry"
+	OpDlqResolveEntry PlatformOperation = "dlq_resolve_entry"
 	OpEmbeddingsSimilarity PlatformOperation = "embeddings_similarity"
 	OpEventsGetEvent PlatformOperation = "events_get_event"
 	OpEventsListEvents PlatformOperation = "events_list_events"
@@ -348,8 +355,15 @@ var platformOperations = map[PlatformOperation]platformDescriptor{
 	OpConfigGetConfig: {"GET", "/admin/config", []string{}, false},
 	OpDispatchDispatch: {"POST", "/v1/dispatch", []string{}, false},
 	OpDispatchDispatchBatch: {"POST", "/v1/dispatch/batch", []string{}, false},
+	OpDlqAcknowledgeEntry: {"POST", "/v1/dlq/entries/{id}/acknowledge", []string{"id"}, false},
+	OpDlqClaimEntry: {"POST", "/v1/dlq/entries/{id}/claim", []string{"id"}, false},
+	OpDlqDiscardEntry: {"POST", "/v1/dlq/entries/{id}/discard", []string{"id"}, false},
 	OpDlqDlqDrain: {"POST", "/v1/dlq/drain", []string{}, false},
 	OpDlqDlqStats: {"GET", "/v1/dlq/stats", []string{}, false},
+	OpDlqGetEntry: {"GET", "/v1/dlq/entries/{id}", []string{"id"}, false},
+	OpDlqListEntries: {"GET", "/v1/dlq/entries", []string{}, false},
+	OpDlqReplayEntry: {"POST", "/v1/dlq/entries/{id}/replay", []string{"id"}, false},
+	OpDlqResolveEntry: {"POST", "/v1/dlq/entries/{id}/resolve", []string{"id"}, false},
 	OpEmbeddingsSimilarity: {"POST", "/v1/embeddings/similarity", []string{}, false},
 	OpEventsGetEvent: {"GET", "/v1/events/{fingerprint}", []string{"fingerprint"}, false},
 	OpEventsListEvents: {"GET", "/v1/events", []string{}, false},

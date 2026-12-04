@@ -9,6 +9,12 @@ pub struct DlqStatsResponse {
     pub enabled: bool,
     /// Number of entries currently in the DLQ.
     pub count: usize,
+    /// Whether the configured sink supports recovery.
+    #[serde(default)]
+    pub recoverable: bool,
+    /// False means count is only a lower bound.
+    #[serde(default = "exact_count")]
+    pub count_is_exact: bool,
 }
 
 /// A single entry in the dead letter queue.
@@ -39,6 +45,10 @@ pub struct DlqDrainResponse {
     pub entries: Vec<DlqEntry>,
     /// Number of entries drained.
     pub count: usize,
+}
+
+fn exact_count() -> bool {
+    true
 }
 
 impl ActeonClient {
@@ -79,25 +89,8 @@ impl ActeonClient {
         }
     }
 
-    /// Drain all entries from the dead letter queue.
-    ///
-    /// Returns the drained entries along with a count.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// # async fn example() -> Result<(), acteon_client::Error> {
-    /// use acteon_client::ActeonClient;
-    ///
-    /// let client = ActeonClient::new("http://localhost:8080");
-    /// let result = client.dlq_drain().await?;
-    /// println!("Drained {} entries", result.count);
-    /// for entry in &result.entries {
-    ///     println!("  {}: {} ({})", entry.action_id, entry.error, entry.attempts);
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Legacy endpoint. Current servers return HTTP 410 without removing entries.
+    /// Use `dlq_entries` and explicit claim/replay/acknowledge/discard operations.
     pub async fn dlq_drain(&self) -> Result<DlqDrainResponse, Error> {
         let url = format!("{}/v1/dlq/drain", self.base_url);
 

@@ -665,8 +665,32 @@ impl Gateway {
             .await
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn dispatch_pipeline(
+        &self,
+        action: Action,
+        caller: Option<&Caller>,
+        dry_run: bool,
+        origin: DispatchOrigin,
+        admission: Option<&crate::admission::DispatchAttempt>,
+        execution_admission: Option<&dyn ProviderExecutionAdmission>,
+    ) -> Result<ActionOutcome, GatewayError> {
+        let original = self.dlq.as_ref().map(|_| action.clone());
+        let pipeline = Box::pin(self.dispatch_pipeline_inner(
+            action,
+            caller,
+            dry_run,
+            origin,
+            admission,
+            execution_admission,
+        ));
+        match original {
+            Some(original) => acteon_executor::dlq::with_original_action(original, pipeline).await,
+            None => pipeline.await,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn dispatch_pipeline_inner(
         &self,
         mut action: Action,
         caller: Option<&Caller>,
@@ -1440,6 +1464,13 @@ impl Gateway {
         info!("gateway shutdown complete");
     }
 
+    /// Access the configured sink for scoped, recoverable dead-letter operations.
+    /// Embedded callers are responsible for deriving selections from trusted
+    /// authorization. The HTTP API supplies the authenticated context and grants.
+    pub fn dlq_sink(&self) -> Option<Arc<dyn DeadLetterSink>> {
+        self.dlq.clone()
+    }
+
     /// Return the number of entries in the dead-letter queue.
     ///
     /// Returns `None` if the DLQ is not enabled.
@@ -1460,9 +1491,10 @@ impl Gateway {
         }
     }
 
-    /// Drain all entries from the dead-letter queue.
+    /// Legacy destructive extraction for custom sinks.
     ///
-    /// Returns an empty vector if the DLQ is not enabled.
+    /// The default state-backed sink refuses extraction and retains entries.
+    /// Use recovery operations through `dlq_sink` instead. Disabled queues return empty.
     pub async fn dlq_drain(&self) -> Vec<DeadLetterEntry> {
         if let Some(ref dlq) = self.dlq {
             dlq.drain().await
@@ -1482,7 +1514,8 @@ impl Gateway {
         }
     }
 
-    /// Drain only entries permitted by a credential's exact context and grants.
+    /// Legacy scoped extraction for custom sinks. The default state-backed sink
+    /// refuses destructive extraction; use recovery operations through `dlq_sink`.
     pub async fn dlq_drain_selected(
         &self,
         selection: &acteon_executor::DeadLetterSelection,

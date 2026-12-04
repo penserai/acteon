@@ -716,6 +716,69 @@
       "response": "json"
     },
     {
+      "name": "dlq_list_entries",
+      "method": "GET",
+      "path": "/v1/dlq/entries",
+      "handler": "dlq::list_entries",
+      "visibility": "protected",
+      "permission": "AuditRead",
+      "response": "json"
+    },
+    {
+      "name": "dlq_get_entry",
+      "method": "GET",
+      "path": "/v1/dlq/entries/{id}",
+      "handler": "dlq::get_entry",
+      "visibility": "protected",
+      "permission": "OperationsManage",
+      "response": "json"
+    },
+    {
+      "name": "dlq_claim_entry",
+      "method": "POST",
+      "path": "/v1/dlq/entries/{id}/claim",
+      "handler": "dlq::claim_entry",
+      "visibility": "protected",
+      "permission": "OperationsManage",
+      "response": "json"
+    },
+    {
+      "name": "dlq_replay_entry",
+      "method": "POST",
+      "path": "/v1/dlq/entries/{id}/replay",
+      "handler": "dlq::replay_entry",
+      "visibility": "protected",
+      "permission": "OperationsManage",
+      "response": "json"
+    },
+    {
+      "name": "dlq_acknowledge_entry",
+      "method": "POST",
+      "path": "/v1/dlq/entries/{id}/acknowledge",
+      "handler": "dlq::acknowledge_entry",
+      "visibility": "protected",
+      "permission": "OperationsManage",
+      "response": "json"
+    },
+    {
+      "name": "dlq_discard_entry",
+      "method": "POST",
+      "path": "/v1/dlq/entries/{id}/discard",
+      "handler": "dlq::discard_entry",
+      "visibility": "protected",
+      "permission": "OperationsManage",
+      "response": "json"
+    },
+    {
+      "name": "dlq_resolve_entry",
+      "method": "POST",
+      "path": "/v1/dlq/entries/{id}/resolve",
+      "handler": "dlq::resolve_entry",
+      "visibility": "protected",
+      "permission": "OperationsManage",
+      "response": "json"
+    },
+    {
       "name": "events_list_events",
       "method": "GET",
       "path": "/v1/events",
