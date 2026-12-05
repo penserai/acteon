@@ -5,13 +5,13 @@
 //! `acteon-rules`.
 
 use nom::{
-    IResult,
+    IResult, Parser,
     branch::alt,
     bytes::complete::{tag, take_while, take_while1},
     character::complete::{char, multispace0},
     combinator::{opt, recognize},
     multi::separated_list0,
-    sequence::{delimited, tuple},
+    sequence::delimited,
 };
 
 use acteon_rules::RuleError;
@@ -95,9 +95,9 @@ pub fn parse_cel_expr(input: &str) -> Result<Expr, RuleError> {
 // ---------------------------------------------------------------------------
 
 /// Consume optional whitespace around a parser.
-fn ws<'a, F, O>(inner: F) -> impl FnMut(&'a str) -> IResult<&'a str, O>
+fn ws<'a, F, O>(inner: F) -> impl Parser<&'a str, Output = O, Error = nom::error::Error<&'a str>>
 where
-    F: FnMut(&'a str) -> IResult<&'a str, O>,
+    F: Parser<&'a str, Output = O, Error = nom::error::Error<&'a str>>,
 {
     delimited(multispace0, inner, multispace0)
 }
@@ -118,7 +118,8 @@ fn parse_atom(input: &str) -> IResult<&str, Expr> {
         parse_map_literal,
         parse_paren,
         parse_function_or_ident,
-    ))(input)
+    ))
+    .parse(input)
 }
 
 /// Parse the `null` keyword.
@@ -140,7 +141,7 @@ fn parse_null(input: &str) -> IResult<&str, Expr> {
 
 /// Parse boolean literals `true` and `false`.
 fn parse_bool(input: &str) -> IResult<&str, Expr> {
-    let (rest, word) = alt((tag("true"), tag("false")))(input)?;
+    let (rest, word) = alt((tag("true"), tag("false"))).parse(input)?;
     // Ensure it's not just a prefix of an identifier.
     if rest
         .chars()
@@ -157,14 +158,12 @@ fn parse_bool(input: &str) -> IResult<&str, Expr> {
 
 /// Parse a number literal (integer or float).
 fn parse_number(input: &str) -> IResult<&str, Expr> {
-    let (rest, num_str) = recognize(tuple((
+    let (rest, num_str) = recognize((
         opt(char('-')),
         take_while1(|c: char| c.is_ascii_digit()),
-        opt(tuple((
-            char('.'),
-            take_while1(|c: char| c.is_ascii_digit()),
-        ))),
-    )))(input)?;
+        opt((char('.'), take_while1(|c: char| c.is_ascii_digit()))),
+    ))
+    .parse(input)?;
 
     // Do not consume a leading `-` in number parsing when it appears as part
     // of a binary expression such as `5 - 3`.  Number parsing should only
@@ -261,7 +260,7 @@ fn parse_string_literal(input: &str) -> IResult<&str, Expr> {
 fn parse_list_literal(input: &str) -> IResult<&str, Expr> {
     let (input, _) = char('[')(input)?;
     let (input, _) = multispace0(input)?;
-    let (input, items) = separated_list0(ws(char(',')), parse_ternary)(input)?;
+    let (input, items) = separated_list0(ws(char(',')), parse_ternary).parse(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = char(']')(input)?;
     Ok((input, Expr::List(items)))
@@ -273,7 +272,7 @@ fn parse_list_literal(input: &str) -> IResult<&str, Expr> {
 fn parse_map_literal(input: &str) -> IResult<&str, Expr> {
     let (input, _) = char('{')(input)?;
     let (input, _) = multispace0(input)?;
-    let (input, entries) = separated_list0(ws(char(',')), parse_map_entry)(input)?;
+    let (input, entries) = separated_list0(ws(char(',')), parse_map_entry).parse(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = char('}')(input)?;
     Ok((input, Expr::Map(entries)))
@@ -282,8 +281,8 @@ fn parse_map_literal(input: &str) -> IResult<&str, Expr> {
 /// Parse a single map entry: `key: value`.
 fn parse_map_entry(input: &str) -> IResult<&str, (String, Expr)> {
     let (input, _) = multispace0(input)?;
-    let (input, key) = alt((parse_map_key_string, parse_map_key_ident))(input)?;
-    let (input, _) = ws(char(':'))(input)?;
+    let (input, key) = alt((parse_map_key_string, parse_map_key_ident)).parse(input)?;
+    let (input, _) = ws(char(':')).parse(input)?;
     let (input, value) = parse_ternary(input)?;
     Ok((input, (key, value)))
 }
@@ -315,10 +314,11 @@ fn parse_paren(input: &str) -> IResult<&str, Expr> {
 
 /// Parse a bare identifier string matching `[a-zA-Z_][a-zA-Z0-9_]*`.
 fn parse_ident_str(input: &str) -> IResult<&str, &str> {
-    let (rest, ident) = recognize(tuple((
+    let (rest, ident) = recognize((
         take_while1(|c: char| c.is_ascii_alphabetic() || c == '_'),
         take_while(|c: char| c.is_alphanumeric() || c == '_'),
-    )))(input)?;
+    ))
+    .parse(input)?;
     Ok((rest, ident))
 }
 
@@ -334,7 +334,7 @@ fn parse_function_or_ident(input: &str) -> IResult<&str, Expr> {
     if rest2.starts_with('(') {
         let (rest3, _) = char('(')(rest2)?;
         let (rest3, _) = multispace0(rest3)?;
-        let (rest3, args) = separated_list0(ws(char(',')), parse_ternary)(rest3)?;
+        let (rest3, args) = separated_list0(ws(char(',')), parse_ternary).parse(rest3)?;
         let (rest3, _) = multispace0(rest3)?;
         let (rest3, _) = char(')')(rest3)?;
 
@@ -418,7 +418,7 @@ fn parse_postfix(input: &str) -> IResult<&str, Expr> {
             if rest2.starts_with('(') {
                 let (rest3, _) = char('(')(rest2)?;
                 let (rest3, _) = multispace0(rest3)?;
-                let (rest3, args) = separated_list0(ws(char(',')), parse_ternary)(rest3)?;
+                let (rest3, args) = separated_list0(ws(char(',')), parse_ternary).parse(rest3)?;
                 let (rest3, _) = multispace0(rest3)?;
                 let (rest3, _) = char(')')(rest3)?;
 

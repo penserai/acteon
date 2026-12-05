@@ -642,15 +642,16 @@ mod tests {
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
         let server_key = rcgen::KeyPair::generate().unwrap();
         let server_cert = rcgen::CertificateParams::new(vec!["localhost".into()])
             .unwrap()
-            .signed_by(&server_key, &ca, &ca_key)
+            .signed_by(&server_key, &issuer)
             .unwrap();
         let client_key = rcgen::KeyPair::generate().unwrap();
         let client_cert = rcgen::CertificateParams::new(Vec::<String>::new())
             .unwrap()
-            .signed_by(&client_key, &ca, &ca_key)
+            .signed_by(&client_key, &issuer)
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let cert_path = dir.path().join("client.pem");
@@ -740,7 +741,7 @@ mod tests {
         let ca_path = dir.path().join("ca.pem");
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         fs::write(&cert_path, certificate.cert.pem()).unwrap();
-        fs::write(&key_path, certificate.key_pair.serialize_pem()).unwrap();
+        fs::write(&key_path, certificate.signing_key.serialize_pem()).unwrap();
         fs::write(&ca_path, certificate.cert.pem()).unwrap();
         let load = || {
             LoadedTlsClientConfig::load(
@@ -757,7 +758,7 @@ mod tests {
         assert_eq!(original, load().qualification_fingerprint(&key).unwrap());
         let replacement = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         fs::write(&cert_path, replacement.cert.pem()).unwrap();
-        fs::write(&key_path, replacement.key_pair.serialize_pem()).unwrap();
+        fs::write(&key_path, replacement.signing_key.serialize_pem()).unwrap();
         fs::write(&ca_path, replacement.cert.pem()).unwrap();
         assert_ne!(original, load().qualification_fingerprint(&key).unwrap());
         fs::remove_file(cert_path).unwrap();
@@ -883,7 +884,7 @@ mod tests {
         let key_path = dir.path().join("key.pem");
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         fs::write(&cert_path, certificate.cert.pem()).unwrap();
-        fs::write(&key_path, certificate.key_pair.serialize_pem()).unwrap();
+        fs::write(&key_path, certificate.signing_key.serialize_pem()).unwrap();
         (
             dir,
             cert_path.to_string_lossy().into_owned(),

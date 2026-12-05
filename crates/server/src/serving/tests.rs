@@ -28,7 +28,7 @@ impl TestServer {
             client.http1_only()
         };
         let (tls_config, client) = if tls {
-            let rcgen::CertifiedKey { cert, key_pair } =
+            let rcgen::CertifiedKey { cert, signing_key } =
                 rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let client = client.add_root_certificate(
                 reqwest::Certificate::from_pem(cert.pem().as_bytes()).unwrap(),
@@ -41,7 +41,7 @@ impl TestServer {
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
+                rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
             )
             .unwrap();
             config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
