@@ -43,7 +43,7 @@ impl EmailProvider {
     /// Create a new `EmailProvider` from the given configuration.
     ///
     /// Automatically selects the SMTP backend. For SES, use
-    /// [`EmailProvider::ses`] instead.
+    /// `EmailProvider::ses` (requires the `ses` feature) instead.
     ///
     /// Returns a [`ProviderError::Configuration`] if the SMTP transport
     /// cannot be built.
