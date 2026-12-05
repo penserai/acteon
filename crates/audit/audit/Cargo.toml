@@ -4,11 +4,12 @@ description = "Audit trail trait and core types for Acteon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [features]
 default = []
-openapi = ["utoipa"]
+openapi = ["dep:utoipa"]
 
 [dependencies]
 acteon-core = { workspace = true }

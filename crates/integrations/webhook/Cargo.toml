@@ -4,6 +4,7 @@ description = "Generic HTTP webhook provider for Acteon — dispatches actions t
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [features]

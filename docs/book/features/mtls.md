@@ -16,7 +16,8 @@ cert_path = "/etc/acteon/tls/server.crt"
 key_path = "/etc/acteon/tls/server.key"
 # Optional: require client certificates (inbound mTLS)
 # client_ca_path = "/etc/acteon/tls/client-ca.crt"
-min_version = "1.2"  # "1.2" (default) or "1.3"
+min_version = "1.2"                  # "1.2" (default) or "1.3"
+post_quantum = "hybrid_preferred"    # "hybrid_preferred" (default), "hybrid_required", or "classical"
 
 # Client-side: outbound mTLS for backends and providers
 [tls.client]
@@ -24,6 +25,8 @@ cert_path = "/etc/acteon/tls/client.crt"
 key_path = "/etc/acteon/tls/client.key"
 ca_bundle_path = "/etc/acteon/tls/ca-bundle.crt"  # omit to use Mozilla roots
 danger_accept_invalid_certs = false                # dev/test only
+min_version = "1.2"                                # "1.2" (default) or "1.3"
+post_quantum = "hybrid_preferred"                  # "hybrid_preferred", "hybrid_required", or "classical"
 ```
 
 ## Server HTTPS

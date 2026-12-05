@@ -29,6 +29,8 @@ impl ElasticsearchAuditStore {
     /// correct mapping.
     pub async fn new(config: &ElasticsearchAuditConfig) -> Result<Self, AuditError> {
         let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| AuditError::Storage(e.to_string()))?;
 

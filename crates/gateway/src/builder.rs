@@ -61,6 +61,7 @@ pub struct GatewayBuilder {
     quota_policies: Vec<acteon_core::QuotaPolicy>,
     retention_policies: HashMap<String, acteon_core::RetentionPolicy>,
     payload_encryptor: Option<Arc<PayloadEncryptor>>,
+    server_signing_key: Option<Arc<acteon_crypto::signing::ActionSigningKey>>,
     wasm_runtime: Option<Arc<dyn acteon_wasm_runtime::WasmPluginRuntime>>,
     compliance_config: Option<acteon_core::ComplianceConfig>,
     enrichments: Vec<EnrichmentConfig>,
@@ -86,6 +87,17 @@ impl GatewayBuilder {
         self.workflow_context_store = Some(store);
         self
     }
+    /// Set the server signing key used to sign server-originated actions
+    /// (chain steps, recurring actions, DLQ replays).
+    #[must_use]
+    pub fn server_signing_key(
+        mut self,
+        key: Arc<acteon_crypto::signing::ActionSigningKey>,
+    ) -> Self {
+        self.server_signing_key = Some(key);
+        self
+    }
+
     /// Create a new builder with all optional fields set to their defaults.
     pub fn new() -> Self {
         Self {
@@ -127,6 +139,7 @@ impl GatewayBuilder {
             quota_policies: Vec::new(),
             retention_policies: HashMap::new(),
             payload_encryptor: None,
+            server_signing_key: None,
             wasm_runtime: None,
             compliance_config: None,
             enrichments: Vec::new(),
@@ -917,6 +930,7 @@ impl GatewayBuilder {
             stream_tx,
             retention: crate::retention_authority::LocalRetention::new(self.retention_policies),
             payload_encryptor: self.payload_encryptor,
+            server_signing_key: self.server_signing_key,
             provider_metrics: Arc::new(crate::metrics::ProviderMetrics::default()),
             wasm_runtime: self.wasm_runtime,
             compliance_config: self.compliance_config,

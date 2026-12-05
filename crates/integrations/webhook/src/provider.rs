@@ -33,7 +33,9 @@ impl WebhookProvider {
     /// Uses a default `reqwest::Client` with the configured timeout.
     pub fn new(name: impl Into<String>, config: WebhookConfig) -> Self {
         let client = GuardedClient::from_builder(
-            reqwest::Client::builder().timeout(config.timeout),
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .timeout(config.timeout),
             config.outbound_policy.clone(),
             config.follow_redirects,
         )
