@@ -149,6 +149,8 @@ use std::time::Duration;
 
 use reqwest::Client;
 
+pub use acteon_crypto::tls::{MinTlsVersion, PostQuantumTlsMode};
+
 /// Default request timeout.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -176,6 +178,8 @@ pub struct ActeonClientBuilder {
     client_cert_path: Option<String>,
     client_key_path: Option<String>,
     danger_accept_invalid_certs: bool,
+    min_tls_version: MinTlsVersion,
+    post_quantum_tls: PostQuantumTlsMode,
 }
 
 impl ActeonClientBuilder {
@@ -191,6 +195,8 @@ impl ActeonClientBuilder {
             client_cert_path: None,
             client_key_path: None,
             danger_accept_invalid_certs: false,
+            min_tls_version: MinTlsVersion::default(),
+            post_quantum_tls: PostQuantumTlsMode::default(),
         }
     }
 
@@ -244,6 +250,25 @@ impl ActeonClientBuilder {
         self
     }
 
+    /// Set the minimum TLS protocol version (`1.2` or `1.3`).
+    ///
+    /// Defaults to [`MinTlsVersion::Tls12`]. When [`PostQuantumTlsMode::HybridRequired`]
+    /// is configured, TLS 1.3 is always enforced.
+    #[must_use]
+    pub fn min_tls_version(mut self, min_version: MinTlsVersion) -> Self {
+        self.min_tls_version = min_version;
+        self
+    }
+
+    /// Set the post-quantum hybrid key exchange policy (`X25519MLKEM768`, NIST FIPS 203).
+    ///
+    /// Defaults to [`PostQuantumTlsMode::HybridPreferred`].
+    #[must_use]
+    pub fn post_quantum_tls(mut self, mode: PostQuantumTlsMode) -> Self {
+        self.post_quantum_tls = mode;
+        self
+    }
+
     /// Use a custom reqwest Client.
     ///
     /// Useful for configuring TLS, proxies, or other advanced settings.
@@ -266,43 +291,37 @@ impl ActeonClientBuilder {
 
     /// Build the client.
     pub fn build(self) -> Result<ActeonClient, Error> {
+        let needs_default_client = self.client.is_none() || self.stream_client.is_none();
+        let loaded_tls = if needs_default_client {
+            Some(
+                acteon_crypto::tls::LoadedTlsClientConfig::load_with_policy(
+                    self.client_cert_path.as_deref(),
+                    self.client_key_path.as_deref(),
+                    self.ca_cert_path.as_deref(),
+                    self.danger_accept_invalid_certs,
+                    self.min_tls_version,
+                    self.post_quantum_tls,
+                )
+                .map_err(|e| Error::Configuration(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
         let build_client = |streaming: bool| -> Result<Client, Error> {
-            let mut builder = Client::builder()
+            let tls = loaded_tls
+                .as_ref()
+                .expect("loaded_tls initialized whenever a default client is built");
+            let mut builder = tls
+                .client_builder()
+                .map_err(|e| Error::Configuration(e.to_string()))?
                 .retry(reqwest::retry::never())
-                .redirect(reqwest::redirect::Policy::none())
-                .use_rustls_tls()
-                .danger_accept_invalid_certs(self.danger_accept_invalid_certs);
+                .redirect(reqwest::redirect::Policy::none());
             builder = if streaming {
                 builder.connect_timeout(self.timeout)
             } else {
                 builder.timeout(self.timeout)
             };
-
-            if let Some(ref ca_path) = self.ca_cert_path {
-                let ca_pem = std::fs::read(ca_path).map_err(|e| {
-                    Error::Configuration(format!("failed to read CA cert {ca_path}: {e}"))
-                })?;
-                let ca_cert = reqwest::Certificate::from_pem(&ca_pem)
-                    .map_err(|e| Error::Configuration(format!("invalid CA cert: {e}")))?;
-                builder = builder.add_root_certificate(ca_cert);
-            }
-
-            if let (Some(cert_path), Some(key_path)) =
-                (&self.client_cert_path, &self.client_key_path)
-            {
-                let cert_pem = std::fs::read(cert_path).map_err(|e| {
-                    Error::Configuration(format!("failed to read client cert {cert_path}: {e}"))
-                })?;
-                let key_pem = std::fs::read(key_path).map_err(|e| {
-                    Error::Configuration(format!("failed to read client key {key_path}: {e}"))
-                })?;
-                let mut combined = cert_pem;
-                combined.push(b'\n');
-                combined.extend_from_slice(&key_pem);
-                let identity = reqwest::Identity::from_pem(&combined)
-                    .map_err(|e| Error::Configuration(format!("invalid client identity: {e}")))?;
-                builder = builder.identity(identity);
-            }
 
             builder
                 .build()

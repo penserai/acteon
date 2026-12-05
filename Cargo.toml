@@ -265,7 +265,6 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 # OpenAPI / Swagger
 utoipa = { version = "6", features = ["chrono"] }
 utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
-utoipa-axum = "0.2"
 
 # File watching
 notify = "8"
@@ -313,7 +312,7 @@ webpki-roots = "1.0"
 tokio-rustls = "0.26"
 
 # WASM
-wasmtime = { version = "36.0.21", default-features = false, features = ["runtime", "cranelift", "wat", "std"] }
+wasmtime = { version = "36.0.24", default-features = false, features = ["runtime", "cranelift", "wat", "std"] }
 
 # Benchmarking
 criterion = { version = "0.5", features = ["async_tokio"] }

@@ -312,7 +312,7 @@ impl VerifyOutcome {
                     outcome = "invalid_signature",
                     signer_id = signer_id.as_str(),
                     kid = kid.as_deref(),
-                    "signature verification rejected: Ed25519 signature did not validate"
+                    "signature verification rejected: signature did not validate"
                 );
             }
             Self::ScopeDenied {
@@ -482,6 +482,13 @@ pub async fn verify_action(
             .into_response();
     };
 
+    let sig_bytes = base64::engine::general_purpose::STANDARD.decode(signature);
+    let detected_alg = sig_bytes
+        .as_ref()
+        .ok()
+        .and_then(|b| acteon_crypto::signing::SigningAlgorithm::from_signature_len(b.len()));
+    let detected_alg_name = detected_alg.map(|a| a.as_str().to_owned());
+
     // Verify against the keyring.
     let Some(ref verifier) = state.signature_verifier else {
         return (
@@ -490,7 +497,7 @@ pub async fn verify_action(
                 signer_known: false,
                 signature_well_formed: false,
                 signer_id: Some(signer_id.clone()),
-                algorithm: Some("Ed25519".into()),
+                algorithm: detected_alg_name,
                 canonical_hash: None,
                 reason: Some("signing is not enabled on this server".into()),
             })),
@@ -513,7 +520,7 @@ pub async fn verify_action(
                 signer_known: verifier.keyring_contains(signer_id),
                 signature_well_formed: false,
                 signer_id: Some(signer_id.clone()),
-                algorithm: Some("Ed25519".into()),
+                algorithm: detected_alg_name,
                 canonical_hash: None,
                 reason: Some(
                     "audit record has no canonical_hash — action was \
@@ -528,9 +535,9 @@ pub async fn verify_action(
     // We cannot cryptographically verify the signature here: that needs the
     // original signed bytes, and the audit record keeps only their hash. So we
     // report the two facts we CAN establish — the signer is known to the
-    // keyring, and the stored signature is well-formed (decodes to 64 bytes,
-    // the Ed25519 signature size) — and hand back the canonical_hash for the
-    // caller to verify independently.
+    // keyring, and the stored signature is well-formed (matches Ed25519,
+    // ML-DSA-65, or Ed25519+ML-DSA-65 signature length) — and hand back the
+    // canonical_hash for the caller to verify independently.
     if !verifier.keyring_contains(signer_id) {
         return (
             StatusCode::OK,
@@ -538,7 +545,7 @@ pub async fn verify_action(
                 signer_known: false,
                 signature_well_formed: false,
                 signer_id: Some(signer_id.clone()),
-                algorithm: Some("Ed25519".into()),
+                algorithm: detected_alg_name,
                 canonical_hash: Some(stored_hash.clone()),
                 reason: Some(format!("unknown signer: {signer_id}")),
             })),
@@ -546,11 +553,6 @@ pub async fn verify_action(
             .into_response();
     }
 
-    let sig_bytes = base64::engine::general_purpose::STANDARD.decode(signature);
-    let detected_alg = sig_bytes
-        .as_ref()
-        .ok()
-        .and_then(|b| acteon_crypto::signing::SigningAlgorithm::from_signature_len(b.len()));
     let signature_well_formed = detected_alg.is_some();
 
     (
@@ -559,11 +561,7 @@ pub async fn verify_action(
             signer_known: true,
             signature_well_formed,
             signer_id: Some(signer_id.clone()),
-            algorithm: Some(
-                detected_alg
-                    .map_or("unknown", acteon_crypto::signing::SigningAlgorithm::as_str)
-                    .to_owned()
-            ),
+            algorithm: Some(detected_alg_name.unwrap_or_else(|| "unknown".to_owned())),
             canonical_hash: Some(stored_hash.clone()),
             reason: Some(if signature_well_formed {
                 "signer known and signature well-formed; this is NOT a full \
