@@ -160,7 +160,7 @@ acteon-swarm-provider = { path = "crates/swarm-provider" }
 acteon-bus = { path = "crates/bus" }
 
 # Parsing
-nom = "7"
+nom = "8"
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
@@ -313,7 +313,7 @@ criterion = { version = "0.5", features = ["async_tokio"] }
 
 # Testing
 proptest = "1"
-rcgen = "0.13"
+rcgen = "0.14"
 tempfile = "3"
 
 # Shared utilities

@@ -41,6 +41,7 @@ fn generate_certs() -> CertBundle {
         .push(rcgen::DnType::CommonName, "Acteon Simulation CA");
     let ca_key = KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
 
     // --- Server cert (signed by CA) ---
     let mut server_params =
@@ -54,9 +55,7 @@ fn generate_certs() -> CertBundle {
             "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
         ));
     let server_key = KeyPair::generate().unwrap();
-    let server_cert = server_params
-        .signed_by(&server_key, &ca_cert, &ca_key)
-        .unwrap();
+    let server_cert = server_params.signed_by(&server_key, &ca_issuer).unwrap();
 
     // --- Client cert (signed by CA) ---
     let mut client_params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -64,9 +63,7 @@ fn generate_certs() -> CertBundle {
         .distinguished_name
         .push(rcgen::DnType::CommonName, "acteon-client");
     let client_key = KeyPair::generate().unwrap();
-    let client_cert = client_params
-        .signed_by(&client_key, &ca_cert, &ca_key)
-        .unwrap();
+    let client_cert = client_params.signed_by(&client_key, &ca_issuer).unwrap();
 
     CertBundle {
         ca_cert_pem: ca_cert.pem(),

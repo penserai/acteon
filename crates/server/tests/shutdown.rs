@@ -49,12 +49,12 @@ type = "log"
         );
         let mut client = reqwest::Client::builder().timeout(Duration::from_secs(3));
         if tls {
-            let rcgen::CertifiedKey { cert, key_pair } =
+            let rcgen::CertifiedKey { cert, signing_key } =
                 rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let cert_path = directory.join("cert.pem");
             let key_path = directory.join("key.pem");
             std::fs::write(&cert_path, cert.pem()).unwrap();
-            std::fs::write(&key_path, key_pair.serialize_pem()).unwrap();
+            std::fs::write(&key_path, signing_key.serialize_pem()).unwrap();
             config.push_str(&format!("\n[tls]\nenabled = true\n[tls.server]\ncert_path = {cert_path:?}\nkey_path = {key_path:?}\n"));
             client = client.add_root_certificate(
                 reqwest::Certificate::from_pem(cert.pem().as_bytes()).unwrap(),
