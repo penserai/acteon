@@ -319,15 +319,20 @@ pub fn build_client_config_with_pqc(
         .map_err(|e| TlsError::RustlsConfig(e.to_string()))?
         .with_root_certificates(root_store);
 
-    let mut config = if let (Some(cert_path), Some(key_path)) = (client_cert_path, client_key_path)
-    {
-        let certs = load_certs(cert_path)?;
-        let key = load_private_key(key_path)?;
-        builder
-            .with_client_auth_cert(certs, key)
-            .map_err(|e| TlsError::RustlsConfig(e.to_string()))?
-    } else {
-        builder.with_no_client_auth()
+    let mut config = match (client_cert_path, client_key_path) {
+        (Some(cert_path), Some(key_path)) => {
+            let certs = load_certs(cert_path)?;
+            let key = load_private_key(key_path)?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| TlsError::RustlsConfig(e.to_string()))?
+        }
+        (None, None) => builder.with_no_client_auth(),
+        _ => {
+            return Err(TlsError::RustlsConfig(
+                "client certificate and key must be supplied together".into(),
+            ));
+        }
     };
 
     if danger_accept_invalid_certs {

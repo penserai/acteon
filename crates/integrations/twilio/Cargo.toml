@@ -4,6 +4,7 @@ description = "Twilio SMS provider for Acteon — sends messages via the Twilio 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [features]

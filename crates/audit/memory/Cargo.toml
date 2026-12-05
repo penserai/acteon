@@ -4,6 +4,7 @@ description = "In-memory audit store backend for Acteon (dev/test)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]

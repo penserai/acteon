@@ -138,7 +138,7 @@ pub struct MetricsResponse {
     #[schema(example = 0)]
     #[serde(default)]
     pub signing_verified: u64,
-    /// Signed actions rejected because the Ed25519 signature did not
+    /// Signed actions rejected because the cryptographic signature did not
     /// validate against the registered public key.
     #[schema(example = 0)]
     #[serde(default)]

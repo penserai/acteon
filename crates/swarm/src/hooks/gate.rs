@@ -120,6 +120,7 @@ pub async fn dispatch_to_acteon(
     });
 
     let client = reqwest::Client::builder()
+        .use_rustls_tls()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
     let url = format!("{acteon_url}/v1/dispatch");
