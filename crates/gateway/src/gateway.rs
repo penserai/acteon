@@ -335,6 +335,8 @@ pub struct Gateway {
     pub(crate) stream_tx: tokio::sync::broadcast::Sender<StreamEvent>,
     /// Optional payload encryptor for encrypting action payloads at rest.
     pub(crate) payload_encryptor: Option<Arc<acteon_crypto::PayloadEncryptor>>,
+    /// Optional signing key for server-originated actions (chains, recurring, DLQ replays).
+    pub(crate) server_signing_key: Option<Arc<acteon_crypto::signing::ActionSigningKey>>,
     /// Explicit embedded policy ownership; persisted policies are read live.
     pub(crate) retention: crate::retention_authority::LocalRetention,
     /// Revisioned configuration; templates and profiles share one snapshot.
@@ -1392,6 +1394,21 @@ impl Gateway {
     /// Return a reference to the gateway metrics.
     pub fn metrics(&self) -> &GatewayMetrics {
         &self.metrics
+    }
+
+    /// Sign a server-originated action with the configured server signing key.
+    ///
+    /// Does nothing when no server signing key is configured or when the action
+    /// already carries a signature.
+    pub fn sign_server_action(&self, action: &mut Action) {
+        if action.signature.is_some() {
+            return;
+        }
+        if let Some(ref key) = self.server_signing_key {
+            let canonical = action.canonical_bytes();
+            action.signature = Some(key.sign(&canonical));
+            action.signer_id = Some(key.signer_id().to_owned());
+        }
     }
 
     /// Return a shared reference to the gateway's metrics.
@@ -4394,6 +4411,7 @@ impl Gateway {
                 ))
             };
         }
+        self.sign_server_action(&mut step_action);
 
         // Idempotency: ensure this step is not executed twice.
         let step_dedup_key = StateKey::new(

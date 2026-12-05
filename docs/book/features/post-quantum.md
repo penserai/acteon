@@ -28,9 +28,11 @@ By default, TLS 1.3 connections negotiate **`X25519MLKEM768`** (a hybrid combini
 ```toml
 [tls]
 enabled = true
+
+[tls.server]
 cert_path = "/etc/acteon/server.crt"
 key_path = "/etc/acteon/server.key"
-ca_path = "/etc/acteon/ca.crt"
+client_ca_path = "/etc/acteon/ca.crt"
 min_version = "1.3"
 # Options:
 # - "hybrid_preferred" (default): prefer X25519MLKEM768, allow classical fallback
@@ -39,7 +41,7 @@ min_version = "1.3"
 post_quantum = "hybrid_preferred"
 
 [tls.client]
-ca_path = "/etc/acteon/outbound-ca.crt"
+ca_bundle_path = "/etc/acteon/outbound-ca.crt"
 min_version = "1.3"
 post_quantum = "hybrid_preferred"
 ```

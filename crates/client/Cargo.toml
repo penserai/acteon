@@ -9,7 +9,7 @@ rust-version.workspace = true
 
 [features]
 default = []
-signing = ["dep:acteon-crypto"]
+signing = ["acteon-crypto/signing"]
 # Opt-in managed stream adapters (also builds the Kafka-capable bus crate).
 stream-processing = ["dep:acteon-bus", "dep:async-trait", "dep:uuid"]
 
@@ -17,7 +17,7 @@ stream-processing = ["dep:acteon-bus", "dep:async-trait", "dep:uuid"]
 acteon-core.workspace = true
 acteon-bus = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
-acteon-crypto = { workspace = true, features = ["signing"], optional = true }
+acteon-crypto = { workspace = true, features = ["tls"] }
 
 chrono.workspace = true
 base64.workspace = true

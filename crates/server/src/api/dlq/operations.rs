@@ -326,6 +326,8 @@ pub async fn replay_entry(
         id,
         claim,
     };
+    let mut replay_action = record.entry.action;
+    state.gateway.sign_server_action(&mut replay_action);
     match dispatch::dispatch_observed(
         DispatchInput {
             state,
@@ -334,7 +336,7 @@ pub async fn replay_entry(
             authentication,
             headers,
             context,
-            request: record.entry.action.into(),
+            request: replay_action.into(),
         },
         Some(&observer),
     )

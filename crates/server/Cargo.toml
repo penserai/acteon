@@ -23,22 +23,22 @@ dynamodb = ["dep:acteon-state-dynamodb", "dep:acteon-audit-dynamodb"]
 elasticsearch = ["dep:acteon-audit-elasticsearch"]
 all-backends = ["redis", "postgres", "clickhouse", "dynamodb", "elasticsearch"]
 # AWS provider features — only compile the SDKs you need
-aws-sns = ["acteon-aws/sns"]
-aws-lambda = ["acteon-aws/lambda"]
-aws-eventbridge = ["acteon-aws/eventbridge"]
-aws-sqs = ["acteon-aws/sqs"]
-aws-ses = ["acteon-aws/ses"]
-aws-s3 = ["acteon-aws/s3"]
-aws-ec2 = ["acteon-aws/ec2"]
-aws-autoscaling = ["acteon-aws/autoscaling"]
+aws-sns = ["dep:acteon-aws", "acteon-aws/sns"]
+aws-lambda = ["dep:acteon-aws", "acteon-aws/lambda"]
+aws-eventbridge = ["dep:acteon-aws", "acteon-aws/eventbridge"]
+aws-sqs = ["dep:acteon-aws", "acteon-aws/sqs"]
+aws-ses = ["dep:acteon-aws", "acteon-aws/ses", "acteon-email/ses"]
+aws-s3 = ["dep:acteon-aws", "acteon-aws/s3"]
+aws-ec2 = ["dep:acteon-aws", "acteon-aws/ec2"]
+aws-autoscaling = ["dep:acteon-aws", "acteon-aws/autoscaling"]
 aws-all = ["aws-sns", "aws-lambda", "aws-eventbridge", "aws-sqs", "aws-ses", "aws-s3", "aws-ec2", "aws-autoscaling"]
 # Azure provider features — only compile the SDKs you need
-azure-blob = ["acteon-azure/blob"]
-azure-eventhubs = ["acteon-azure/eventhubs"]
+azure-blob = ["dep:acteon-azure", "acteon-azure/blob"]
+azure-eventhubs = ["dep:acteon-azure", "acteon-azure/eventhubs"]
 azure-all = ["azure-blob", "azure-eventhubs"]
 # GCP provider features — only compile the SDKs you need
-gcp-pubsub = ["acteon-gcp/pubsub"]
-gcp-storage = ["acteon-gcp/storage"]
+gcp-pubsub = ["dep:acteon-gcp", "acteon-gcp/pubsub"]
+gcp-storage = ["dep:acteon-gcp", "acteon-gcp/storage"]
 gcp-all = ["gcp-pubsub", "gcp-storage"]
 # Niche / regional messaging providers — opt-in to keep the default
 # binary from shipping support for integrations most deployments do
@@ -76,7 +76,7 @@ acteon-state-dynamodb = { workspace = true, optional = true }
 acteon-rules = { workspace = true }
 acteon-rules-yaml = { workspace = true }
 acteon-provider = { workspace = true, features = ["webhook"] }
-acteon-email = { workspace = true, features = ["ses"] }
+acteon-email = { workspace = true }
 acteon-aws = { workspace = true, optional = true }
 acteon-azure = { workspace = true, optional = true }
 acteon-gcp = { workspace = true, optional = true }
@@ -131,7 +131,6 @@ opentelemetry-otlp = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 utoipa = { workspace = true }
 utoipa-swagger-ui = { workspace = true }
-utoipa-axum = { workspace = true }
 minijinja = { workspace = true }
 jsonwebtoken = { workspace = true }
 argon2 = { workspace = true }
