@@ -11,7 +11,7 @@ acteon-time.workspace = true
 acteon-audit = { workspace = true }
 acteon-core = { workspace = true }
 acteon-governance.workspace = true
-acteon-crypto = { workspace = true }
+acteon-crypto = { workspace = true, features = ["signing"] }
 acteon-llm = { workspace = true }
 acteon-state = { workspace = true }
 acteon-state-memory = { workspace = true }
