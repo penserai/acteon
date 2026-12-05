@@ -4,11 +4,12 @@ description = "GCP service providers for Acteon (Pub/Sub, Cloud Storage)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [features]
 default = []
-pubsub = ["dep:google-cloud-pubsub"]
+pubsub = ["dep:google-cloud-pubsub", "dep:dashmap"]
 storage = ["dep:google-cloud-storage"]
 full = ["pubsub", "storage"]
 
@@ -19,16 +20,13 @@ google-cloud-pubsub = { workspace = true, optional = true }
 google-cloud-storage = { workspace = true, optional = true }
 google-cloud-auth = { workspace = true }
 async-trait = { workspace = true }
-dashmap = { workspace = true }
+dashmap = { workspace = true, optional = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-tokio = { workspace = true }
-
-[dev-dependencies]
 tokio = { workspace = true }
 
 [lints]

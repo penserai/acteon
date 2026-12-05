@@ -4,12 +4,13 @@ description = "Provider traits, registry, and webhook provider for Acteon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [features]
 default = []
-trace-context = ["reqwest"]
-webhook = ["reqwest", "dep:acteon-http"]
+trace-context = ["dep:reqwest"]
+webhook = ["dep:reqwest", "dep:acteon-http"]
 
 [dependencies]
 acteon-http = { workspace = true, optional = true }

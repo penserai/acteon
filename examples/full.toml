@@ -79,3 +79,71 @@ timeout_seconds = 30
 
 # Maximum number of concurrent action executions
 max_concurrent = 10
+
+# ──────────────────────────────────────────────────────────────────────────────
+# TLS / Mutual TLS (mTLS) & Post-Quantum Hybrid Key Exchange
+# ──────────────────────────────────────────────────────────────────────────────
+[tls]
+enabled = false
+
+# [tls.server]
+# cert_path = "/etc/acteon/tls/server.crt"
+# key_path = "/etc/acteon/tls/server.key"
+# client_ca_path = "/etc/acteon/tls/client-ca.crt"
+# min_version = "1.2"                  # "1.2" or "1.3"
+# post_quantum = "hybrid_preferred"    # "hybrid_preferred", "hybrid_required", or "classical"
+#
+# [tls.client]
+# cert_path = "/etc/acteon/tls/client.crt"
+# key_path = "/etc/acteon/tls/client.key"
+# ca_bundle_path = "/etc/acteon/tls/ca-bundle.crt"
+# danger_accept_invalid_certs = false
+# min_version = "1.2"
+# post_quantum = "hybrid_preferred"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Action Signing & Verification (Ed25519, ML-DSA-65, Ed25519+ML-DSA-65)
+# ──────────────────────────────────────────────────────────────────────────────
+[signing]
+enabled = false
+reject_unsigned = false
+reject_replay = false
+replay_ttl_seconds = 86400
+# server_key = "ENC[AES256-GCM,...]"
+# server_key_algorithm = "Ed25519+ML-DSA-65"
+# server_signer_id = "acteon-server"
+#
+# [[signing.keyring]]
+# signer_id = "ci-bot"
+# kid = "k0"
+# algorithm = "Ed25519+ML-DSA-65"
+# public_key = "base64-or-hex-public-key"
+# tenants = ["*"]
+# namespaces = ["*"]
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Authentication, Rate Limiting, WASM, Compliance, Attachments & Telemetry
+# ──────────────────────────────────────────────────────────────────────────────
+[auth]
+enabled = false
+# config_path = "./auth.toml"
+
+[rate_limit]
+enabled = false
+# config_path = "./ratelimit.toml"
+
+[wasm]
+enabled = false
+# plugin_dir = "./plugins"
+
+[compliance]
+mode = "none"  # "none", "soc2", or "hipaa"
+
+[attachments]
+max_inline_bytes = 5242880
+max_attachments_per_action = 10
+
+[telemetry]
+enabled = false
+# endpoint = "http://localhost:4317"
+# service_name = "acteon"

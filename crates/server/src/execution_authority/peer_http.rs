@@ -41,7 +41,7 @@ impl ActeonPeerHttpAdapter {
             revision,
             credential,
             capability,
-            reqwest::Client::builder(),
+            reqwest::Client::builder().use_rustls_tls(),
             policy,
             timeout,
         )

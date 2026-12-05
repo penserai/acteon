@@ -19,6 +19,7 @@ use serde::Deserialize;
 /// ca_bundle_path = "/etc/acteon/tls/ca-bundle.crt"
 /// ```
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     /// Whether TLS is enabled.
     #[serde(default)]
@@ -35,6 +36,7 @@ pub struct TlsConfig {
 
 /// Server-side TLS configuration for HTTPS termination.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerTlsConfig {
     /// Path to the server certificate PEM file.
     #[serde(default)]
@@ -72,6 +74,7 @@ impl Default for ServerTlsConfig {
 
 /// Client-side TLS configuration for outbound mTLS.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientTlsConfig {
     /// Path to the client certificate PEM file.
     #[serde(default)]
@@ -118,4 +121,67 @@ fn default_min_version() -> String {
 
 fn default_post_quantum() -> String {
     "hybrid_preferred".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_misplaced_server_keys_under_tls() {
+        let toml = r#"
+enabled = true
+cert_path = "/etc/acteon/tls/server.crt"
+key_path = "/etc/acteon/tls/server.key"
+"#;
+        let err = toml::from_str::<TlsConfig>(toml).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field"),
+            "expected unknown field error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_client_ca_path_field() {
+        let toml = r#"
+enabled = true
+[client]
+ca_path = "/etc/acteon/tls/ca.crt"
+"#;
+        let err = toml::from_str::<TlsConfig>(toml).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field"),
+            "expected unknown field error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn parses_valid_nested_tls_config() {
+        let toml = r#"
+enabled = true
+[server]
+cert_path = "/etc/acteon/tls/server.crt"
+key_path = "/etc/acteon/tls/server.key"
+client_ca_path = "/etc/acteon/tls/client-ca.crt"
+min_version = "1.3"
+post_quantum = "hybrid_required"
+
+[client]
+ca_bundle_path = "/etc/acteon/tls/ca-bundle.crt"
+min_version = "1.3"
+post_quantum = "hybrid_preferred"
+"#;
+        let cfg: TlsConfig = toml::from_str(toml).unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(
+            cfg.server.cert_path.as_deref(),
+            Some("/etc/acteon/tls/server.crt")
+        );
+        assert_eq!(cfg.server.min_version, "1.3");
+        assert_eq!(cfg.server.post_quantum, "hybrid_required");
+        assert_eq!(
+            cfg.client.ca_bundle_path.as_deref(),
+            Some("/etc/acteon/tls/ca-bundle.crt")
+        );
+    }
 }

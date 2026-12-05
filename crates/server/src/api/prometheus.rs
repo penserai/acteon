@@ -415,7 +415,7 @@ fn render_snapshot(snap: &MetricsSnapshot) -> String {
     write_counter(
         &mut buf,
         "acteon_signing_invalid_total",
-        "Signed actions rejected because the Ed25519 signature did not validate.",
+        "Signed actions rejected because the cryptographic signature did not validate.",
         snap.signing_invalid,
     );
     write_counter(

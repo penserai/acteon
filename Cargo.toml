@@ -98,7 +98,6 @@ acteon-client = { path = "crates/client" }
 acteon-server = { path = "crates/server" }
 acteon-gateway = { path = "crates/gateway" }
 acteon-governance = { path = "crates/governance" }
-acteon-simulation = { path = "crates/simulation" }
 acteon-executor = { path = "crates/executor" }
 acteon-http = { path = "crates/http" }
 acteon-provider = { path = "crates/provider" }
@@ -145,22 +144,17 @@ acteon-gcp = { path = "crates/gcp" }
 
 # Integrations
 acteon-email = { path = "crates/integrations/email" }
-acteon-slack = { path = "crates/integrations/slack" }
-acteon-pagerduty = { path = "crates/integrations/pagerduty" }
 acteon-opsgenie = { path = "crates/integrations/opsgenie" }
 acteon-victorops = { path = "crates/integrations/victorops" }
 acteon-pushover = { path = "crates/integrations/pushover" }
 acteon-telegram = { path = "crates/integrations/telegram" }
 acteon-wechat = { path = "crates/integrations/wechat" }
-acteon-webhook = { path = "crates/integrations/webhook" }
 acteon-twilio = { path = "crates/integrations/twilio" }
 acteon-teams = { path = "crates/integrations/teams" }
 acteon-discord = { path = "crates/integrations/discord" }
 
 # Operations / CLI / MCP
 acteon-ops = { path = "crates/ops" }
-acteon-mcp-server = { path = "crates/mcp-server" }
-acteon-cli = { path = "crates/cli" }
 acteon-swarm = { path = "crates/swarm" }
 acteon-swarm-provider = { path = "crates/swarm-provider" }
 acteon-bus = { path = "crates/bus" }
@@ -240,7 +234,7 @@ clickhouse = "0.13"
 lettre = { version = "0.11", default-features = false, features = ["builder", "tokio1-rustls-tls", "smtp-transport"] }
 
 # HTTP client
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "charset", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "query", "multipart", "stream", "rustls", "charset", "http2"] }
 
 # URL-encoded forms
 serde_urlencoded = "0.7"
@@ -265,7 +259,6 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 # OpenAPI / Swagger
 utoipa = { version = "6", features = ["chrono"] }
 utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
-utoipa-axum = "0.2"
 
 # File watching
 notify = "8"
@@ -313,14 +306,20 @@ webpki-roots = "1.0"
 tokio-rustls = "0.26"
 
 # WASM
-wasmtime = { version = "36.0.21", default-features = false, features = ["runtime", "cranelift", "wat", "std"] }
+wasmtime = { version = "36.0.24", default-features = false, features = ["runtime", "cranelift", "wat", "std"] }
 
 # Benchmarking
 criterion = { version = "0.5", features = ["async_tokio"] }
 
 # Testing
-axum-test = "19"
 proptest = "1"
+rcgen = "0.13"
+tempfile = "3"
+
+# Shared utilities
+anyhow = "1"
+jsonschema = { version = "0.49", default-features = false }
+parking_lot = "0.12"
 
 # ---------------------------------------------------------------------------
 # Build profiles
@@ -339,6 +338,10 @@ opt-level = 2
 [profile.dev.package.regalloc2]
 opt-level = 2
 [profile.dev.package.ring]
+opt-level = 2
+[profile.dev.package.aws-lc-rs]
+opt-level = 2
+[profile.dev.package.aws-lc-sys]
 opt-level = 2
 [profile.dev.package.rustls]
 opt-level = 2

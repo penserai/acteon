@@ -95,6 +95,7 @@ impl OpsGenieProvider {
     /// Uses a default `reqwest::Client` with a 30-second timeout.
     pub fn new(config: OpsGenieConfig) -> Self {
         let client = Client::builder()
+            .use_rustls_tls()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("failed to build HTTP client");

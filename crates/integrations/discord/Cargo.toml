@@ -4,6 +4,7 @@ description = "Discord provider for Acteon — posts messages via Discord webhoo
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [features]

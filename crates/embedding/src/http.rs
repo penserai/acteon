@@ -20,16 +20,24 @@ impl HttpEmbeddingProvider {
     /// Create a new HTTP embedding provider from the given configuration.
     pub fn new(config: EmbeddingConfig) -> Result<Self, EmbeddingError> {
         let client = reqwest::Client::builder()
+            .use_rustls_tls()
             .timeout(Duration::from_secs(config.timeout_seconds))
             .build()
             .map_err(|e| EmbeddingError::HttpError(e.to_string()))?;
 
-        Ok(Self {
+        Ok(Self::with_client(config, client))
+    }
+
+    /// Create a new HTTP embedding provider using a preconfigured `reqwest::Client`
+    /// (for example, one built from `[tls.client]` policy).
+    #[must_use]
+    pub fn with_client(config: EmbeddingConfig, client: reqwest::Client) -> Self {
+        Self {
             client,
             endpoint: config.endpoint,
             model: config.model,
             api_key: config.api_key,
-        })
+        }
     }
 }
 
