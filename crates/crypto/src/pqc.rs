@@ -277,7 +277,7 @@ impl SecurityPosture {
             at_rest_cipher: "AES-256-GCM",
             envelope_kem: "ML-KEM-768",
             envelope_kdf: "HKDF-SHA-384",
-            signing_algorithms: &["ed25519", "mldsa65", "hybrid-ed25519-mldsa65"],
+            signing_algorithms: &["Ed25519", "ML-DSA-65", "Ed25519+ML-DSA-65"],
             rsa_excluded: true,
         }
     }
@@ -336,12 +336,9 @@ mod tests {
         assert_eq!(posture.at_rest_cipher, "AES-256-GCM");
         assert_eq!(posture.envelope_kem, "ML-KEM-768");
         assert_eq!(posture.envelope_kdf, "HKDF-SHA-384");
-        assert!(posture.signing_algorithms.contains(&"mldsa65"));
-        assert!(
-            posture
-                .signing_algorithms
-                .contains(&"hybrid-ed25519-mldsa65")
-        );
+        assert!(posture.signing_algorithms.contains(&"Ed25519"));
+        assert!(posture.signing_algorithms.contains(&"ML-DSA-65"));
+        assert!(posture.signing_algorithms.contains(&"Ed25519+ML-DSA-65"));
         assert!(posture.rsa_excluded);
     }
 }

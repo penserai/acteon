@@ -321,6 +321,7 @@ impl ActionSigningKey {
     ///
     /// Panics if called on a [`SigningAlgorithm::HybridEd25519MlDsa65`] key
     /// whose seed is 64 bytes. Use [`Self::secret_bytes`] instead.
+    #[deprecated(note = "use secret_bytes() for algorithm-agile keys")]
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 32] {
         match &self.inner {
@@ -498,6 +499,7 @@ impl ActionVerifyingKey {
     /// # Panics
     ///
     /// Panics if called on a non-Ed25519 key. Use [`Self::public_key_vec`] instead.
+    #[deprecated(note = "use public_key_vec() for algorithm-agile keys")]
     #[must_use]
     pub fn public_key_bytes(&self) -> [u8; 32] {
         match &self.inner {
@@ -918,7 +920,7 @@ mod tests {
     #[test]
     fn parse_signing_key_hex() {
         let (sk, _) = generate_keypair("test");
-        let hex_str = hex::encode(sk.to_bytes());
+        let hex_str = hex::encode(sk.secret_bytes());
         let parsed = parse_signing_key(&hex_str, "test").expect("parse hex key");
         assert_eq!(parsed.signer_id(), "test");
 
@@ -931,7 +933,7 @@ mod tests {
     #[test]
     fn parse_signing_key_base64() {
         let (sk, _) = generate_keypair("b64-test");
-        let b64_str = B64.encode(sk.to_bytes());
+        let b64_str = B64.encode(sk.secret_bytes());
         let parsed = parse_signing_key(&b64_str, "b64-test").expect("parse b64 key");
         assert_eq!(parsed.signer_id(), "b64-test");
     }
@@ -939,7 +941,7 @@ mod tests {
     #[test]
     fn parse_verifying_key_hex() {
         let (sk, vk) = generate_keypair("pub-test");
-        let hex_str = hex::encode(vk.public_key_bytes());
+        let hex_str = hex::encode(vk.public_key_vec());
         let parsed = parse_verifying_key(&hex_str, "pub-test").expect("parse hex pubkey");
 
         let msg = b"verify me";
@@ -958,7 +960,7 @@ mod tests {
         let (sk, _) = generate_keypair("debug-test");
         let debug = format!("{sk:?}");
         assert!(debug.contains("[REDACTED]"));
-        assert!(!debug.contains(&hex::encode(sk.to_bytes())));
+        assert!(!debug.contains(&hex::encode(sk.secret_bytes())));
     }
 
     // =====================================================================

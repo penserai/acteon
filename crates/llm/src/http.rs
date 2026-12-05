@@ -21,11 +21,19 @@ impl HttpLlmEvaluator {
     /// Create a new HTTP evaluator with the given configuration.
     pub fn new(config: LlmGuardrailConfig) -> Result<Self, LlmEvaluatorError> {
         let client = reqwest::Client::builder()
+            .use_rustls_tls()
             .timeout(Duration::from_secs(config.timeout_seconds))
             .build()
             .map_err(|e| LlmEvaluatorError::Configuration(e.to_string()))?;
 
         Ok(Self { client, config })
+    }
+
+    /// Create a new HTTP evaluator using a preconfigured `reqwest::Client`
+    /// (for example, one built from `[tls.client]` policy).
+    #[must_use]
+    pub fn with_client(config: LlmGuardrailConfig, client: reqwest::Client) -> Self {
+        Self { client, config }
     }
 
     /// Build the user message summarising the action for the LLM.

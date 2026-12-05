@@ -4,6 +4,7 @@ description = "VictorOps / Splunk On-Call provider for Acteon — posts alerts t
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [features]

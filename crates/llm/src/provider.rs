@@ -94,6 +94,7 @@ impl GovernedModelProvider {
         }
         let health_endpoint = parse_endpoint(&config.health_endpoint)?;
         let health_client = reqwest::Client::builder()
+            .use_rustls_tls()
             .timeout(config.timeout)
             .redirect(Policy::none())
             .no_proxy()

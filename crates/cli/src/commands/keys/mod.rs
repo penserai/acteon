@@ -1,4 +1,5 @@
-//! `acteon keys` — local Ed25519 key management for action signing.
+//! `acteon keys` — local cryptographic key management for action signing
+//! (`Ed25519`, `ML-DSA-65`, and composite hybrid `Ed25519+ML-DSA-65`).
 //!
 //! These commands run entirely client-side; they do not talk to a
 //! running gateway. They exist to remove the bootstrap friction of
@@ -35,7 +36,11 @@ pub enum KeyAlgorithm {
     #[value(name = "mldsa65", alias = "ml-dsa-65")]
     MlDsa65,
     /// Composite Hybrid Ed25519 + ML-DSA-65 (recommended for PQ migration).
-    #[value(name = "hybrid-ed25519-mldsa65", alias = "hybrid")]
+    #[value(
+        name = "hybrid-ed25519-mldsa65",
+        alias = "hybrid",
+        alias = "ed25519+ml-dsa-65"
+    )]
     HybridEd25519MlDsa65,
 }
 
@@ -79,12 +84,13 @@ pub struct KeysArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum KeysCommand {
-    /// Generate a fresh Ed25519 keypair for action signing.
+    /// Generate a fresh cryptographic keypair (`Ed25519`, `ML-DSA-65`, or
+    /// `Ed25519+ML-DSA-65`) for action signing.
     ///
-    /// Prints the secret key, public key, and a ready-to-paste TOML
-    /// `[[signing.keyring]]` entry. The secret is emitted to stdout
-    /// once and never persisted by this command — capture it into a
-    /// secret manager immediately.
+    /// Emits the ready-to-paste TOML `[[signing.keyring]]` entry (public
+    /// material only) to stdout, and prints the secret key to stderr once
+    /// (or writes it to `--secret-out` with mode 0600 on Unix) without
+    /// persisting it — capture the secret into a secret manager immediately.
     Generate(GenerateArgs),
     /// List the active signing keys configured in a server config file.
     ///
@@ -162,10 +168,11 @@ pub struct RotateArgs {
     pub signer_id: String,
 
     /// Cryptographic signing algorithm for the new key (`ed25519`,
-    /// `mldsa65`, or `hybrid-ed25519-mldsa65`). Use this to stage a
-    /// zero-downtime migration from Ed25519 to post-quantum signing.
-    #[arg(long, value_enum, default_value_t = KeyAlgorithm::Ed25519)]
-    pub algorithm: KeyAlgorithm,
+    /// `mldsa65`, or `hybrid-ed25519-mldsa65`). When omitted, inherits
+    /// the algorithm of the signer's latest existing key (or defaults to
+    /// `ed25519` if no existing entry is found).
+    #[arg(long, value_enum)]
+    pub algorithm: Option<KeyAlgorithm>,
 
     /// Encoding for the printed secret/public key bytes.
     #[arg(long, value_enum, default_value_t = KeyEncoding::Hex)]
@@ -220,6 +227,7 @@ fn run_list(args: &ListArgs) -> anyhow::Result<()> {
             (
                 e.signer_id.as_str(),
                 e.kid.as_str(),
+                e.display_algorithm(),
                 e.tenants.join(","),
                 e.namespaces.join(","),
             )
@@ -238,19 +246,27 @@ fn run_list(args: &ListArgs) -> anyhow::Result<()> {
         .max()
         .unwrap_or(0)
         .max("KID".len());
-    let w_tenants = rows
+    let w_alg = rows
         .iter()
         .map(|r| r.2.len())
+        .max()
+        .unwrap_or(0)
+        .max("ALGORITHM".len());
+    let w_tenants = rows
+        .iter()
+        .map(|r| r.3.len())
         .max()
         .unwrap_or(0)
         .max("TENANTS".len());
 
     println!(
-        "{:<w_signer$}  {:<w_kid$}  {:<w_tenants$}  NAMESPACES",
-        "SIGNER_ID", "KID", "TENANTS"
+        "{:<w_signer$}  {:<w_kid$}  {:<w_alg$}  {:<w_tenants$}  NAMESPACES",
+        "SIGNER_ID", "KID", "ALGORITHM", "TENANTS"
     );
-    for (signer, kid, tenants, namespaces) in &rows {
-        println!("{signer:<w_signer$}  {kid:<w_kid$}  {tenants:<w_tenants$}  {namespaces}");
+    for (signer, kid, alg, tenants, namespaces) in &rows {
+        println!(
+            "{signer:<w_signer$}  {kid:<w_kid$}  {alg:<w_alg$}  {tenants:<w_tenants$}  {namespaces}"
+        );
     }
     Ok(())
 }
@@ -259,7 +275,14 @@ fn run_rotate(args: &RotateArgs) -> anyhow::Result<()> {
     let entries = read_keyring(&args.config)?;
     let next_kid = next_kid_for(&entries, &args.signer_id);
 
-    let alg: SigningAlgorithm = args.algorithm.into();
+    let alg: SigningAlgorithm = match args.algorithm {
+        Some(explicit) => explicit.into(),
+        None => entries
+            .iter()
+            .rfind(|e| e.signer_id == args.signer_id)
+            .and_then(KeyringEntry::resolved_algorithm)
+            .unwrap_or(SigningAlgorithm::Ed25519),
+    };
     let (sk, vk) = generate_keypair_for(alg, &args.signer_id, &next_kid)
         .context("failed to generate rotated signing keypair")?;
 
@@ -423,15 +446,38 @@ struct KeyringEntry {
     #[serde(default = "default_kid")]
     kid: String,
     #[serde(default)]
-    #[allow(dead_code)] // mirrored from acteon_server::config::signing::KeyringEntry
     algorithm: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)] // surfaced via the printed table
+    // Used to infer the algorithm when `algorithm` is omitted in legacy entries.
     public_key: String,
     #[serde(default = "default_wildcard")]
     tenants: Vec<String>,
     #[serde(default = "default_wildcard")]
     namespaces: Vec<String>,
+}
+
+impl KeyringEntry {
+    fn resolved_algorithm(&self) -> Option<SigningAlgorithm> {
+        if let Some(ref alg) = self.algorithm {
+            return SigningAlgorithm::parse(alg).ok();
+        }
+        let raw = self.public_key.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let decoded = hex::decode(raw).or_else(|_| B64.decode(raw)).ok()?;
+        SigningAlgorithm::from_public_key_len(decoded.len())
+    }
+
+    fn display_algorithm(&self) -> String {
+        if let Some(alg) = self.resolved_algorithm() {
+            alg.as_str().to_owned()
+        } else if let Some(ref alg) = self.algorithm {
+            alg.clone()
+        } else {
+            SigningAlgorithm::Ed25519.as_str().to_owned()
+        }
+    }
 }
 
 fn default_kid() -> String {
@@ -490,7 +536,7 @@ mod tests {
         // parse_signing_key path that the CLI exposes to operators.
         let (sk, _vk) =
             generate_keypair_for(SigningAlgorithm::Ed25519, "test-signer", "k0").unwrap();
-        let bytes = sk.to_bytes();
+        let bytes = sk.secret_bytes();
         let hex_encoded = KeyEncoding::Hex.encode(&bytes);
         let b64_encoded = KeyEncoding::Base64.encode(&bytes);
 
@@ -499,8 +545,8 @@ mod tests {
         let parsed_b64 =
             acteon_crypto::signing::parse_signing_key(&b64_encoded, "test-signer").unwrap();
 
-        assert_eq!(parsed_hex.to_bytes(), bytes);
-        assert_eq!(parsed_b64.to_bytes(), bytes);
+        assert_eq!(parsed_hex.secret_bytes().as_slice(), bytes.as_slice());
+        assert_eq!(parsed_b64.secret_bytes().as_slice(), bytes.as_slice());
     }
 
     #[test]
