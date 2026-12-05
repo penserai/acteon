@@ -319,7 +319,7 @@ wasmtime = { version = "36.0.21", default-features = false, features = ["runtime
 criterion = { version = "0.5", features = ["async_tokio"] }
 
 # Testing
-axum-test = "19"
+axum-test = "21"
 proptest = "1"
 
 # ---------------------------------------------------------------------------
