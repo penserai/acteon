@@ -101,6 +101,7 @@ impl WeChatProvider {
     /// client (30-second timeout).
     pub fn new(config: WeChatConfig) -> Self {
         let client = Client::builder()
+            .use_rustls_tls()
             .timeout(Duration::from_secs(30))
             .build()
             .expect("failed to build HTTP client");
@@ -1171,6 +1172,7 @@ mod tests {
             server.respond_once(200, &huge_body_clone).await;
         });
         let client = Client::builder()
+            .use_rustls_tls()
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
@@ -1199,6 +1201,7 @@ mod tests {
         let server_handle =
             tokio::spawn(async move { server.respond_once(200, "small body").await });
         let client = Client::builder()
+            .use_rustls_tls()
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();

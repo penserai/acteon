@@ -1,8 +1,8 @@
 //! Action signature verification.
 //!
-//! Provides [`SignatureVerifier`] for verifying Ed25519 signatures on
-//! incoming actions and a `GET /v1/actions/{id}/verify` endpoint for
-//! post-hoc cryptographic proof of action origin.
+//! Provides [`SignatureVerifier`] for verifying cryptographic signatures
+//! (`Ed25519`, `ML-DSA-65`, `Ed25519+ML-DSA-65`) on incoming actions and a
+//! `GET /v1/actions/{id}/verify` endpoint for post-hoc proof of action origin.
 
 use std::sync::Arc;
 
@@ -37,10 +37,11 @@ impl SignerScope {
     }
 }
 
-/// Verifies Ed25519 signatures on dispatched actions.
+/// Verifies cryptographic signatures (`Ed25519`, `ML-DSA-65`,
+/// `Ed25519+ML-DSA-65`) on dispatched actions.
 ///
 /// Performs three checks on signed actions:
-/// 1. **Signature validity** — the Ed25519 signature verifies against
+/// 1. **Signature validity** — the signature verifies against
 ///    the keyring's public key for the given `signer_id`.
 /// 2. **Scope enforcement** — the signer is authorized for the
 ///    action's `(tenant, namespace)` pair. Prevents a compromised
@@ -371,7 +372,7 @@ impl VerifyOutcome {
 /// IMPORTANT: this endpoint does NOT perform a full cryptographic
 /// verification. The audit record stores only the SHA-256 `canonical_hash` of
 /// the bytes that were signed, not the bytes themselves, so the original
-/// Ed25519 signature cannot be re-checked server-side. It reports whether the
+/// cryptographic signature cannot be re-checked server-side. It reports whether the
 /// signer is known and whether the stored signature is well-formed, and
 /// returns the `canonical_hash` so a caller holding the original action can
 /// verify independently. There is deliberately no single `verified: true`
@@ -381,7 +382,8 @@ pub struct VerifyResponse {
     /// Whether the action's `signer_id` is present in the server keyring.
     pub signer_known: bool,
     /// Whether the stored signature is well-formed — it base64-decodes to a
-    /// 64-byte Ed25519 signature. This is a structural check only, NOT a
+    /// valid signature length for `Ed25519` (64 B), `ML-DSA-65` (3309 B), or
+    /// `Ed25519+ML-DSA-65` (3373 B). This is a structural check only, NOT a
     /// cryptographic verification (see the type-level note).
     pub signature_well_formed: bool,
     /// The `signer_id` from the action (if signed).
@@ -405,7 +407,7 @@ pub struct VerifyResponse {
     path = "/v1/actions/{id}/verify",
     tag = "Signing",
     summary = "Verify action signature",
-    description = "Looks up an audit record by action ID and reports whether its signer is known and the stored Ed25519 signature is well-formed. NOTE: this is not a full cryptographic verification — the audit record stores only the canonical-bytes hash, so re-verification requires the original action (the canonical_hash is returned for that purpose).",
+    description = "Looks up an audit record by action ID and reports whether its signer is known and the stored signature (Ed25519, ML-DSA-65, or Ed25519+ML-DSA-65) is well-formed. NOTE: this is not a full cryptographic verification — the audit record stores only the canonical-bytes hash, so re-verification requires the original action (the canonical_hash is returned for that purpose).",
     params(("id" = String, Path, description = "Action ID")),
     responses(
         (status = 200, description = "Verification result", body = VerifyResponse),

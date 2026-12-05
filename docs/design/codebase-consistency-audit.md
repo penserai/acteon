@@ -20,19 +20,19 @@
 | **C08** | High | Cargo / Deps | Unused `utoipa-axum` forces duplicate `utoipa` major versions (`5.5.0` and `6.0.0`) | Fixed |
 | **C09** | High | Cargo / Deps | Duplicate `reqwest` (`0.12` / `0.13`) and triplicated `rand` / `rand_core` in `Cargo.lock` | Open |
 | **C10** | High | Docs / SDK | Non-compiling Rust client signing example in `action-signing.md` | Fixed |
-| **C11** | Medium | Crypto / CLI | Inconsistent signing algorithm names across `SecurityPosture`, `SigningAlgorithm::as_str()`, and CLI | Open |
-| **C12** | Medium | CLI | `acteon keys` UX drift (`list` omits `ALGORITHM`, `rotate` defaults to `Ed25519`, help text stream split) | Open |
-| **C13** | Medium | Crypto / TLS | Partial mTLS cert/key handling differs between `build_client_config_with_pqc` and `LoadedTlsClientConfig` | Open |
-| **C14** | Medium | Crypto / API | Panic-prone fixed 32-byte key accessors (`to_bytes`, `public_key_bytes`) un-deprecated | Open |
-| **C15** | Medium | Transport | Bare `reqwest::Client::builder()` calls bypass `[tls.client]` policy across integration/provider crates | Open |
-| **C16** | Medium | Cargo / Crypto | `ring` still resolved alongside `aws_lc_rs`; stale `[profile.dev.package.ring]` | Open |
-| **C17** | Medium | Cargo / Features | Accidental implicit public features from optional dependencies without `dep:` syntax | Open |
-| **C18** | Medium | Cargo / Hygiene | 6 unused `[workspace.dependencies]`, 32 unused crate dependencies, and misplaced dev-only deps | Open |
-| **C19** | Medium | Cargo / Hygiene | Hardcoded dependency versions bypassing `[workspace.dependencies]` and duplicated shared deps | Open |
-| **C20** | Medium | Cargo / Features | Feature-flag inconsistencies across `acteon-azure`, `acteon-simulation`, and `acteon-crypto` | Open |
-| **C21** | Low | OpenAPI / Docs | Stale Ed25519-only OpenAPI descriptions, metrics, Rust/polyglot SDK comments, and `mtls.md` / `action-signing.md` | Open |
-| **C22** | Low | Config / Examples | Incomplete `examples/full.toml` | Open |
-| **C23** | Low | Cargo / Hygiene | Redundant `[dev-dependencies]` and inconsistent `repository.workspace = true` inheritance | Open |
+| **C11** | Medium | Crypto / CLI | Inconsistent signing algorithm names across `SecurityPosture`, `SigningAlgorithm::as_str()`, and CLI | Fixed |
+| **C12** | Medium | CLI | `acteon keys` UX drift (`list` omits `ALGORITHM`, `rotate` defaults to `Ed25519`, help text stream split) | Fixed |
+| **C13** | Medium | Crypto / TLS | Partial mTLS cert/key handling differs between `build_client_config_with_pqc` and `LoadedTlsClientConfig` | Fixed |
+| **C14** | Medium | Crypto / API | Panic-prone fixed 32-byte key accessors (`to_bytes`, `public_key_bytes`) un-deprecated | Fixed |
+| **C15** | Medium | Transport | Bare `reqwest::Client::builder()` calls bypass `[tls.client]` policy across integration/provider crates | Fixed |
+| **C16** | Medium | Cargo / Crypto | `ring` still resolved alongside `aws_lc_rs`; stale `[profile.dev.package.ring]` | Fixed |
+| **C17** | Medium | Cargo / Features | Accidental implicit public features from optional dependencies without `dep:` syntax | Fixed |
+| **C18** | Medium | Cargo / Hygiene | 6 unused `[workspace.dependencies]`, 32 unused crate dependencies, and misplaced dev-only deps | Fixed |
+| **C19** | Medium | Cargo / Hygiene | Hardcoded dependency versions bypassing `[workspace.dependencies]` and duplicated shared deps | Fixed |
+| **C20** | Medium | Cargo / Features | Feature-flag inconsistencies across `acteon-azure`, `acteon-simulation`, and `acteon-crypto` | Fixed |
+| **C21** | Low | OpenAPI / Docs | Stale Ed25519-only OpenAPI descriptions, metrics, Rust/polyglot SDK comments, and `mtls.md` / `action-signing.md` | Fixed |
+| **C22** | Low | Config / Examples | Incomplete `examples/full.toml` | Fixed |
+| **C23** | Low | Cargo / Hygiene | Redundant `[dev-dependencies]` and inconsistent `repository.workspace = true` inheritance | Fixed |
 
 ---
 

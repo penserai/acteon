@@ -141,6 +141,7 @@ impl TypedJsonModelClient {
             ));
         }
         let client = reqwest::Client::builder()
+            .use_rustls_tls()
             .timeout(timeout)
             .redirect(Policy::none())
             .no_proxy()

@@ -326,7 +326,7 @@ impl ActeonFederationHttpAdapter {
             binding_digest,
             revision,
             installation,
-            reqwest::Client::builder(),
+            reqwest::Client::builder().use_rustls_tls(),
         )
     }
 
@@ -998,7 +998,7 @@ mod tests {
                 timeout: Duration::from_secs(3),
                 policy: OutboundPolicy::default(),
             },
-            reqwest::Client::builder(),
+            reqwest::Client::builder().use_rustls_tls(),
         )
         .unwrap();
         *provider.cached.lock().await = Some(CachedFederationCredential {

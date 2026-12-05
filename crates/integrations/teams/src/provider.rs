@@ -34,6 +34,7 @@ impl TeamsProvider {
     /// Create a new Teams provider with the given configuration.
     pub fn new(config: TeamsConfig) -> Self {
         let client = Client::builder()
+            .use_rustls_tls()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("failed to build HTTP client");

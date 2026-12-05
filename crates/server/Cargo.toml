@@ -4,6 +4,7 @@ description = "Standalone HTTP server for the Acteon action gateway"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [lib]
@@ -42,8 +43,8 @@ gcp-storage = ["dep:acteon-gcp", "acteon-gcp/storage"]
 gcp-all = ["gcp-pubsub", "gcp-storage"]
 # Niche / regional messaging providers — opt-in to keep the default
 # binary from shipping support for integrations most deployments do
-# not need. Widely-used providers (email, slack, pagerduty, webhook,
-# twilio, teams) remain part of the default build.
+# not need. Widely-used providers (email, webhook, twilio, teams)
+# remain part of the default build.
 opsgenie = ["dep:acteon-opsgenie"]
 victorops = ["dep:acteon-victorops"]
 pushover = ["dep:acteon-pushover"]
@@ -144,13 +145,10 @@ uuid = { workspace = true }
 acteon-client.workspace = true
 redis.workspace = true
 sqlx = { workspace = true }
-acteon-audit = { workspace = true }
-acteon-audit-memory = { workspace = true }
-axum-test = { workspace = true }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 serde_yaml_ng = { workspace = true }
-rcgen = "0.13"
+rcgen.workspace = true
 
 [build-dependencies]
 serde_json.workspace = true

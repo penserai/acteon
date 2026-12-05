@@ -34,6 +34,7 @@ impl DiscordProvider {
     /// Create a new Discord provider with the given configuration.
     pub fn new(config: DiscordConfig) -> Self {
         let client = Client::builder()
+            .use_rustls_tls()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("failed to build HTTP client");
