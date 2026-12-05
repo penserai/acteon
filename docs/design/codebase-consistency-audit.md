@@ -18,7 +18,7 @@
 | **C06** | High | Server Signing | `signing.server_key` is loaded into keyring but never wired to sign server-originated actions | Fixed |
 | **C07** | High | Cargo / AWS | Default `acteon-server` build unconditionally pulls in `acteon-aws` + `aws-sdk-sesv2` | Fixed |
 | **C08** | High | Cargo / Deps | Unused `utoipa-axum` forces duplicate `utoipa` major versions (`5.5.0` and `6.0.0`) | Fixed |
-| **C09** | High | Cargo / Deps | Duplicate `reqwest` (`0.12` / `0.13`) and triplicated `rand` / `rand_core` in `Cargo.lock` | Open |
+| **C09** | High | Cargo / Deps | Duplicate `reqwest` (`0.12` / `0.13`) and triplicated `rand` / `rand_core` in `Cargo.lock` | Fixed |
 | **C10** | High | Docs / SDK | Non-compiling Rust client signing example in `action-signing.md` | Fixed |
 | **C11** | Medium | Crypto / CLI | Inconsistent signing algorithm names across `SecurityPosture`, `SigningAlgorithm::as_str()`, and CLI | Fixed |
 | **C12** | Medium | CLI | `acteon keys` UX drift (`list` omits `ALGORITHM`, `rotate` defaults to `Ed25519`, help text stream split) | Fixed |
@@ -122,6 +122,7 @@
   - Transitive dependencies (`opentelemetry-otlp 0.33.1`, `object_store 0.14.2`, `google-cloud-*`, `typespec_client_core`) pull in `reqwest 0.13.2`, duplicating `reqwest 0.12.28`.
   - `rand` (`0.8.8`, `0.9.5`, `0.10.4`) and `rand_core` (`0.6.4`, `0.9.5`, `0.10.0`) are triplicated in `Cargo.lock`.
 - **Recommended Fix:** Track upgrading workspace `reqwest` to `0.13` as a coordinated PR once downstream integrations are ready; unify `rand`/`rand_core` where not pinned by `ed25519-dalek` / `argon2`.
+- **Resolution:** Upgraded workspace `reqwest` to `0.13` (`0.13.2`), eliminating `reqwest 0.12` from `Cargo.lock`. Audited `rand`/`rand_core` trees: `0.8`/`0.6` is pinned by `sqlx`/`argon2`/`aes-gcm`/`ed25519-dalek`, `0.9` by `opentelemetry_sdk`, and `0.10` by `proptest`/`uuid`/`google-cloud-gax`/`typespec_client_core` (with `acteon-simulation` already on `rand 0.10`).
 
 ### C10 — Non-compiling Rust client signing example in `docs/book/features/action-signing.md`
 - **Locations:**
