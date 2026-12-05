@@ -437,12 +437,12 @@ acteon-client = { version = "0.1", features = ["signing"] }
 
 ```rust
 use acteon_client::ActeonClient;
-use acteon_core::Action;
+use acteon_core::ActionRequest;
 use acteon_crypto::signing::parse_signing_key;
 
 let client = ActeonClient::new("http://localhost:8080");
 let key = parse_signing_key("hex-or-base64-key", "ci-bot")?;
-let action = Action::new("prod", "acme", "email", "send", payload);
+let action = ActionRequest::new("email", "send", payload);
 
 let outcome = client.dispatch_signed(&action, &key).await?;
 ```

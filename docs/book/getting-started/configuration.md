@@ -252,15 +252,39 @@ recovery_timeout_seconds = 60        # Seconds before probing
 # ─── TLS / Mutual TLS (mTLS) ─────────────────────────────
 [tls]
 # enabled = false
+#
+# [tls.server]
 # cert_path = "certs/server.crt"
 # key_path = "certs/server.key"
-# client_ca_path = "certs/ca.crt"   # Enable mTLS client verification
-# require_client_cert = false
+# client_ca_path = "certs/ca.crt"     # Enable inbound mTLS client verification
+# min_version = "1.2"                 # "1.2" (default) or "1.3"
+# post_quantum = "hybrid_preferred"   # "hybrid_preferred", "hybrid_required", or "classical"
+#
+# [tls.client]
+# cert_path = "certs/client.crt"
+# key_path = "certs/client.key"
+# ca_bundle_path = "certs/ca-bundle.crt"
+# danger_accept_invalid_certs = false
+# min_version = "1.2"
+# post_quantum = "hybrid_preferred"
 
 # ─── Action Signing & Verification ───────────────────────
 [signing]
-# enabled = false                    # Validate Ed25519 action signatures
-# key_dir = "./keys"                 # Directory with public keys for verification
+# enabled = false                     # Verify action signatures (Ed25519, ML-DSA-65, Ed25519+ML-DSA-65)
+# reject_unsigned = false             # Reject dispatches without a valid signature
+# reject_replay = false               # Reject duplicate action IDs within replay_ttl_seconds
+# replay_ttl_seconds = 86400          # Replay-protection window (24h)
+# server_key = "ENC[AES256-GCM,...]"  # Optional secret key for server-originated actions
+# server_key_algorithm = "Ed25519+ML-DSA-65"
+# server_signer_id = "acteon-server"
+#
+# [[signing.keyring]]
+# signer_id = "ci-bot"
+# kid = "k0"
+# algorithm = "Ed25519+ML-DSA-65"     # Optional; inferred from public_key length when omitted
+# public_key = "base64-or-hex-public-key"
+# tenants = ["*"]
+# namespaces = ["*"]
 
 # ─── Attachments ─────────────────────────────────────────
 [attachments]
@@ -550,24 +574,47 @@ WASM plugin runtime for sandboxed custom rule evaluations and transformations.
 
 ### `[tls]`
 
-TLS termination for inbound HTTP and mutual TLS (mTLS) client certificate verification.
+TLS termination for inbound HTTPS (`[tls.server]`) and outbound mTLS / TLS policy (`[tls.client]`).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `false` | Enable TLS |
+| `enabled` | bool | `false` | Enable TLS. When `true`, `[tls.server].cert_path` and `[tls.server].key_path` must be set. |
+
+#### `[tls.server]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
 | `cert_path` | string | — | Path to server X.509 certificate PEM |
 | `key_path` | string | — | Path to server private key PEM |
-| `client_ca_path` | string | — | Path to client CA certificate PEM for mTLS |
-| `require_client_cert` | bool | `false` | Reject connections without valid client certificate |
+| `client_ca_path` | string | — | Path to client CA certificate PEM (enables inbound mTLS client verification) |
+| `min_version` | string | `"1.2"` | Minimum TLS version (`"1.2"` or `"1.3"`) |
+| `post_quantum` | string | `"hybrid_preferred"` | Post-quantum key exchange policy (`"hybrid_preferred"`, `"hybrid_required"`, or `"classical"`) |
+
+#### `[tls.client]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `cert_path` | string | — | Path to client certificate PEM for outbound mTLS |
+| `key_path` | string | — | Path to client private key PEM for outbound mTLS |
+| `ca_bundle_path` | string | — | Path to custom CA bundle PEM (replaces built-in Mozilla roots when set) |
+| `danger_accept_invalid_certs` | bool | `false` | Skip outbound certificate verification (dev/test only) |
+| `min_version` | string | `"1.2"` | Minimum outbound TLS version (`"1.2"` or `"1.3"`) |
+| `post_quantum` | string | `"hybrid_preferred"` | Outbound post-quantum key exchange policy (`"hybrid_preferred"`, `"hybrid_required"`, or `"classical"`) |
 
 ### `[signing]`
 
-Ed25519 cryptographic action signing and verification.
+Cryptographic action signing and verification (`Ed25519`, `ML-DSA-65`, and composite hybrid `Ed25519+ML-DSA-65`).
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `false` | Enforce signature verification on inbound actions |
-| `key_dir` | string | — | Directory containing authorized public key files |
+| `enabled` | bool | `false` | Enable signature verification on inbound actions and signing of server-originated actions |
+| `reject_unsigned` | bool | `false` | Reject dispatches that do not carry a valid `signature` and `signer_id` |
+| `reject_replay` | bool | `false` | Reject actions whose ID has already been seen within `replay_ttl_seconds` |
+| `replay_ttl_seconds` | u64 | `86400` | Replay-protection TTL in seconds |
+| `server_key` | string | — | Secret key (supports `ENC[...]`) used to sign server-originated actions (chains, recurring, group flushes, DLQ replays) |
+| `server_key_algorithm` | string | — | Optional algorithm for `server_key` (`"Ed25519"`, `"ML-DSA-65"`, or `"Ed25519+ML-DSA-65"`) |
+| `server_signer_id` | string | `"acteon-server"` | Signer identity stamped on server-originated signatures |
+| `keyring` | array | `[]` | `[[signing.keyring]]` entries (`signer_id`, optional `kid`, optional `algorithm`, `public_key`, `tenants`, `namespaces`) |
 
 ### `[attachments]`
 

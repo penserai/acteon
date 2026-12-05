@@ -555,8 +555,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         builder = builder.dlq_retention(Duration::from_secs(seconds));
     }
 
+    let server_signing_key = if config.signing.enabled {
+        if let Some(ref server_key_raw) = config.signing.server_key {
+            let decrypted = require_decrypt(server_key_raw, master_key.as_ref())?;
+            let server_signer_id = config
+                .signing
+                .server_signer_id
+                .as_deref()
+                .unwrap_or("acteon-server");
+            let sk = if let Some(ref alg_str) = config.signing.server_key_algorithm {
+                let alg = acteon_crypto::signing::SigningAlgorithm::parse(alg_str)?;
+                acteon_crypto::signing::parse_signing_key_with_algorithm(
+                    &decrypted,
+                    alg,
+                    server_signer_id,
+                )?
+            } else {
+                acteon_crypto::signing::parse_signing_key(&decrypted, server_signer_id)?
+            };
+            Some(Arc::new(sk))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if let Some(ref enc) = payload_encryptor {
         builder = builder.payload_encryptor(Arc::clone(enc));
+    }
+
+    if let Some(ref sk) = server_signing_key {
+        builder = builder.server_signing_key(Arc::clone(sk));
     }
 
     if let Some(ref tz) = config.rules.default_timezone {
@@ -1317,6 +1347,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .map_err(|e| format!("provider '{}': {e}", provider_cfg.name))?,
                         )
                     }
+                    #[cfg(feature = "aws-ses")]
                     "ses" => {
                         let region = provider_cfg.aws_region.as_deref().unwrap_or("us-east-1");
                         let mut email_config = acteon_email::EmailConfig::ses(region, from_address);
@@ -1336,6 +1367,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             email_config = email_config.with_aws_external_id(ext_id);
                         }
                         std::sync::Arc::new(acteon_email::EmailProvider::ses(&email_config).await)
+                    }
+                    #[cfg(not(feature = "aws-ses"))]
+                    "ses" => {
+                        return Err(format!(
+                            "provider '{}': email backend 'ses' requires building acteon-server with --features aws-ses",
+                            provider_cfg.name
+                        )
+                        .into());
                     }
                     other => {
                         return Err(format!(
@@ -2243,7 +2282,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     action_id: None,
                 });
 
-                let action = Action::new(
+                let mut action = Action::new(
                     namespace.as_str(),
                     tenant.as_str(),
                     provider.as_str(),
@@ -2253,6 +2292,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 // Dispatch the notification through the gateway.
                 let gw = flush_gateway.as_ref();
+                gw.sign_server_action(&mut action);
+
                 match gw.dispatch_precounted_action(action).await {
                     Ok(outcome) => {
                         info!(
@@ -2584,6 +2625,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
 
+                gw.sign_server_action(&mut action);
+
                 match gw.dispatch_precounted_action(action).await {
                     Ok(outcome) => {
                         info!(
@@ -2768,23 +2811,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // If a server signing key is configured, add its public key to the
         // keyring too so the server can verify its own server-originated
         // signatures.
-        if let Some(ref server_key_raw) = config.signing.server_key {
-            let decrypted = require_decrypt(server_key_raw, master_key.as_ref())?;
-            let server_signer_id = config
-                .signing
-                .server_signer_id
-                .as_deref()
-                .unwrap_or("acteon-server");
-            let sk = if let Some(ref alg_str) = config.signing.server_key_algorithm {
-                let alg = acteon_crypto::signing::SigningAlgorithm::parse(alg_str)?;
-                acteon_crypto::signing::parse_signing_key_with_algorithm(
-                    &decrypted,
-                    alg,
-                    server_signer_id,
-                )?
-            } else {
-                acteon_crypto::signing::parse_signing_key(&decrypted, server_signer_id)?
-            };
+        if let Some(ref sk) = server_signing_key {
             keyring.insert(sk.verifying_key());
         }
         let mut verifier =
@@ -3089,14 +3116,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .transpose()
             .map(Option::flatten)
     };
-    let tls_config = if config.tls.enabled
-        && config.tls.server.cert_path.is_some()
-        && config.tls.server.key_path.is_some()
-    {
-        let cert_path = config.tls.server.cert_path.as_deref().unwrap();
-        let key_path = config.tls.server.key_path.as_deref().unwrap();
+    let tls_config = if config.tls.enabled {
+        let (cert_path, key_path) = match (
+            config.tls.server.cert_path.as_deref(),
+            config.tls.server.key_path.as_deref(),
+        ) {
+            (Some(cert), Some(key)) => (cert, key),
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(
+                    "tls.server.cert_path and tls.server.key_path must both be set when tls.enabled = true"
+                        .into(),
+                );
+            }
+            (None, None) => {
+                return Err(
+                    "tls.enabled is true but tls.server.cert_path and tls.server.key_path are not configured"
+                        .into(),
+                );
+            }
+        };
         let min_version = acteon_crypto::tls::MinTlsVersion::parse(&config.tls.server.min_version)
-            .unwrap_or_default();
+            .ok_or_else(|| {
+                format!(
+                    "invalid tls.server.min_version: {:?}",
+                    config.tls.server.min_version
+                )
+            })?;
         let pq_mode =
             acteon_crypto::tls::PostQuantumTlsMode::parse(&config.tls.server.post_quantum)
                 .ok_or_else(|| {

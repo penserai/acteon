@@ -10,16 +10,16 @@
 
 | ID | Severity | Area | Title | Status |
 | --- | --- | --- | --- | --- |
-| **C01** | High | Server TLS | Silent TLS downgrade & silent plaintext startup on misconfiguration | Open |
-| **C02** | High | Docs / Config | Broken `[tls]` and `[tls.client]` TOML schema in `post-quantum.md` | Open |
-| **C03** | High | Docs / Config | Broken `[tls]` and `[signing]` TOML schema in `configuration.md` | Open |
-| **C04** | High | Server API | `GET /v1/actions/{id}/verify` hardcodes `"Ed25519"` in 3 early-return branches & rejection log | Open |
-| **C05** | High | Rust Client | `ActeonClientBuilder::ca_cert_path` contradicts CA-pinning doc & lacks PQC/TLS policy controls | Open |
-| **C06** | High | Server Signing | `signing.server_key` is loaded into keyring but never wired to sign server-originated actions | Open |
-| **C07** | High | Cargo / AWS | Default `acteon-server` build unconditionally pulls in `acteon-aws` + `aws-sdk-sesv2` | Open |
-| **C08** | High | Cargo / Deps | Unused `utoipa-axum` forces duplicate `utoipa` major versions (`5.5.0` and `6.0.0`) | Open |
+| **C01** | High | Server TLS | Silent TLS downgrade & silent plaintext startup on misconfiguration | Fixed |
+| **C02** | High | Docs / Config | Broken `[tls]` and `[tls.client]` TOML schema in `post-quantum.md` | Fixed |
+| **C03** | High | Docs / Config | Broken `[tls]` and `[signing]` TOML schema in `configuration.md` | Fixed |
+| **C04** | High | Server API | `GET /v1/actions/{id}/verify` hardcodes `"Ed25519"` in 3 early-return branches & rejection log | Fixed |
+| **C05** | High | Rust Client | `ActeonClientBuilder::ca_cert_path` contradicts CA-pinning doc & lacks PQC/TLS policy controls | Fixed |
+| **C06** | High | Server Signing | `signing.server_key` is loaded into keyring but never wired to sign server-originated actions | Fixed |
+| **C07** | High | Cargo / AWS | Default `acteon-server` build unconditionally pulls in `acteon-aws` + `aws-sdk-sesv2` | Fixed |
+| **C08** | High | Cargo / Deps | Unused `utoipa-axum` forces duplicate `utoipa` major versions (`5.5.0` and `6.0.0`) | Fixed |
 | **C09** | High | Cargo / Deps | Duplicate `reqwest` (`0.12` / `0.13`) and triplicated `rand` / `rand_core` in `Cargo.lock` | Open |
-| **C10** | High | Docs / SDK | Non-compiling Rust client signing example in `action-signing.md` | Open |
+| **C10** | High | Docs / SDK | Non-compiling Rust client signing example in `action-signing.md` | Fixed |
 | **C11** | Medium | Crypto / CLI | Inconsistent signing algorithm names across `SecurityPosture`, `SigningAlgorithm::as_str()`, and CLI | Open |
 | **C12** | Medium | CLI | `acteon keys` UX drift (`list` omits `ALGORITHM`, `rotate` defaults to `Ed25519`, help text stream split) | Open |
 | **C13** | Medium | Crypto / TLS | Partial mTLS cert/key handling differs between `build_client_config_with_pqc` and `LoadedTlsClientConfig` | Open |
