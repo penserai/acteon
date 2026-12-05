@@ -631,8 +631,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(max) = config.llm_guardrail.max_tokens {
             llm_config = llm_config.with_max_tokens(max);
         }
-        let evaluator = acteon_llm::HttpLlmEvaluator::new(llm_config)
-            .map_err(|e| format!("failed to create LLM evaluator: {e}"))?;
+        let llm_client = http_builder()?
+            .timeout(Duration::from_secs(llm_config.timeout_seconds))
+            .build()
+            .map_err(|e| format!("failed to create LLM HTTP client: {e}"))?;
+        let evaluator = acteon_llm::HttpLlmEvaluator::with_client(llm_config, llm_client);
         builder = builder
             .llm_evaluator(Arc::new(evaluator))
             .llm_policy(&config.llm_guardrail.policy)
@@ -656,8 +659,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 api_key,
                 timeout_seconds: config.embedding.timeout_seconds,
             };
-            let provider = acteon_embedding::HttpEmbeddingProvider::new(embedding_config)
-                .map_err(|e| format!("failed to create embedding provider: {e}"))?;
+            let embedding_client = http_builder()?
+                .timeout(Duration::from_secs(embedding_config.timeout_seconds))
+                .build()
+                .map_err(|e| format!("failed to create embedding HTTP client: {e}"))?;
+            let provider = acteon_embedding::HttpEmbeddingProvider::with_client(
+                embedding_config,
+                embedding_client,
+            );
             let bridge_config = acteon_embedding::EmbeddingBridgeConfig {
                 topic_cache_capacity: config.embedding.topic_cache_capacity,
                 topic_cache_ttl_seconds: config.embedding.topic_cache_ttl_seconds,

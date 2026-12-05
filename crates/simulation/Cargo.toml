@@ -8,7 +8,6 @@ rust-version.workspace = true
 description = "Simulation and testing framework for Acteon"
 
 [dependencies]
-acteon-timeline.workspace = true
 acteon-time.workspace = true
 acteon-http.workspace = true
 clap.workspace = true
@@ -17,7 +16,6 @@ hex.workspace = true
 base64.workspace = true
 acteon-core.workspace = true
 acteon-crypto = { workspace = true, features = ["tls"] }
-acteon-secrets.workspace = true
 acteon-gateway.workspace = true
 acteon-state.workspace = true
 acteon-state-memory.workspace = true
@@ -27,13 +25,12 @@ acteon-state-postgres = { workspace = true, optional = true }
 acteon-audit.workspace = true
 acteon-audit-memory.workspace = true
 acteon-audit-postgres = { workspace = true, optional = true }
+acteon-audit-dynamodb = { workspace = true, optional = true }
 acteon-audit-clickhouse = { workspace = true, optional = true }
 acteon-provider.workspace = true
 acteon-executor.workspace = true
 acteon-rules.workspace = true
 acteon-rules-yaml.workspace = true
-acteon-wasm-runtime.workspace = true
-acteon-llm.workspace = true
 acteon-client.workspace = true
 acteon-server.workspace = true
 acteon-swarm = { workspace = true, optional = true }
@@ -41,13 +38,6 @@ acteon-swarm-provider = { workspace = true, optional = true }
 acteon-bus = { workspace = true, optional = true }
 
 tokio.workspace = true
-tokio-util.workspace = true
-axum.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
-tokio-rustls.workspace = true
-rustls.workspace = true
-tower.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
@@ -56,22 +46,33 @@ chrono.workspace = true
 chrono-tz.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
-parking_lot = "0.12"
+parking_lot.workspace = true
 rand = "0.10"
 
 [dev-dependencies]
+acteon-timeline.workspace = true
+acteon-secrets.workspace = true
+acteon-wasm-runtime.workspace = true
+acteon-llm.workspace = true
+tokio-util.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+tower.workspace = true
+tracing-subscriber.workspace = true
 criterion.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-rcgen = "0.13"
+rcgen.workspace = true
 
 [features]
 default = []
 redis = ["dep:acteon-state-redis"]
-dynamodb = ["dep:acteon-state-dynamodb"]
+dynamodb = ["dep:acteon-state-dynamodb", "dep:acteon-audit-dynamodb"]
 postgres = ["dep:acteon-state-postgres", "dep:acteon-audit-postgres"]
 clickhouse = ["dep:acteon-audit-clickhouse"]
 swarm = ["dep:acteon-swarm", "dep:acteon-swarm-provider"]

@@ -3,8 +3,8 @@
 //! Publishes the active verifier set so clients can fetch the
 //! current keyring at runtime instead of pinning it in their
 //! configuration. Modeled loosely on JWKS (`/.well-known/jwks.json`)
-//! but uses a simpler, signing-specific shape since Acteon only
-//! supports Ed25519 today.
+//! with a simpler, signing-specific shape supporting `Ed25519`,
+//! `ML-DSA-65`, and composite hybrid `Ed25519+ML-DSA-65` keys.
 //!
 //! The endpoint is **public** (no authentication) — only public
 //! keys are returned, never private key material. Operators who
@@ -69,7 +69,7 @@ pub struct SigningKeysResponse {
     path = "/.well-known/acteon-signing-keys",
     tag = "Signing",
     summary = "Discover active signing keys",
-    description = "Public JWKS-style endpoint that lists every active Ed25519 verifying key in the server's keyring, including the per-key (signer_id, kid) pair and the tenant + namespace scopes the key is authorized for. Always returns 200 — when signing is disabled or no keys are configured, the `keys` array is empty.",
+    description = "Public JWKS-style endpoint that lists every active verifying key (Ed25519, ML-DSA-65, or Ed25519+ML-DSA-65) in the server's keyring, including the per-key (signer_id, kid) pair, algorithm, and the tenant + namespace scopes the key is authorized for. Always returns 200 — when signing is disabled or no keys are configured, the `keys` array is empty.",
     responses(
         (status = 200, description = "Active signing key set", body = SigningKeysResponse)
     )

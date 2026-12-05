@@ -4,11 +4,12 @@ description = "Core types and shared abstractions for the Acteon action gateway"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [features]
 default = []
-openapi = ["utoipa", "acteon-secrets/openapi"]
+openapi = ["dep:utoipa", "acteon-secrets/openapi"]
 
 [dependencies]
 serde = { workspace = true }
