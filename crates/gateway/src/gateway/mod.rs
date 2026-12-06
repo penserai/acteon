@@ -101,7 +101,7 @@ pub(crate) type PinnedConfigCache = HashMap<(String, String, String, u64), Arc<C
 /// 1. Acquire a distributed lock scoped to the action.
 /// 2. Evaluate all rules to produce a [`RuleVerdict`].
 /// 3. Execute the verdict (allow, deduplicate, suppress, reroute, throttle, etc.).
-/// 4. Release the lock and return the [`ActionOutcome`].
+/// 4. Release the lock and return the [`acteon_core::ActionOutcome`].
 pub struct Gateway {
     pub(crate) workflow_context_store: Option<Arc<acteon_governance::context::TrustedContextStore>>,
     pub(crate) clock: Arc<dyn acteon_time::Clock>,
