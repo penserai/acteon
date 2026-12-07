@@ -1,5 +1,7 @@
-import { createAction, type Action, type ActionError } from "./models_core.js";
-
+import {
+  createAction,
+  type Action,
+} from "./models_core.js";
 
 // =============================================================================
 // Event Types (State Machine Lifecycle)
