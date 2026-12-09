@@ -9,8 +9,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   SCCACHE_GHA_ENABLED: 'true'
   RUSTC_WRAPPER: sccache
 
@@ -98,6 +103,28 @@ jobs:
           python3 scripts/ci/route_permissions.py
           python3 scripts/sdk/wire_contracts.py
           python3 -m unittest discover -s scripts/sdk -p "test_*.py" -v
+      - name: Run doctests
+        run: cargo test --locked --workspace --doc
+
+  cloud-extras:
+    name: "Cloud & Extras (${{ matrix.rust }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: [stable, "1.91.1"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install librdkafka build deps
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # nextest
+        with:
+          tool: cargo-nextest
       - name: Verify neural observability platform adapters
         run: |
           cargo test --locked -p acteon-simulation --features bus,redis --example neural_observability_simulation
@@ -113,8 +140,6 @@ jobs:
         run: cargo nextest run --locked -p acteon-gcp --features full --lib --tests
       - name: Build server with opt-in messaging providers
         run: cargo check --locked -p acteon-server --features extras-alerting
-      - name: Run doctests
-        run: cargo test --locked --workspace --doc
 
   fmt:
     name: Format
@@ -437,78 +462,85 @@ jobs:
         run: cargo test --locked -p acteon-server --no-default-features --features postgres --test execution_http -- --include-ignored
       - name: PostgreSQL audit-store conformance
         run: cargo test --locked -p acteon-audit-postgres --features integration --lib
+
+  integration-dynamodb:
+    name: Integration — DynamoDB (stable)
+    runs-on: ubuntu-latest
+    env:
+      DYNAMODB_ENDPOINT: http://127.0.0.1:8000
+      AWS_ACCESS_KEY_ID: acteonlocaltest
+      AWS_SECRET_ACCESS_KEY: acteon-local-test
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: stable
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Start disposable DynamoDB
         run: docker run -d --name acteon-ci-dynamodb -p 127.0.0.1:8000:8000 amazon/dynamodb-local:3.3.0 -jar DynamoDBLocal.jar -inMemory -sharedDb
       - name: DynamoDB state and lock conformance
         run: cargo test --locked -p acteon-state-dynamodb --features integration --lib
-        env:
-          DYNAMODB_ENDPOINT: http://127.0.0.1:8000
-          AWS_ACCESS_KEY_ID: acteonlocaltest
-          AWS_SECRET_ACCESS_KEY: acteon-local-test
-          AWS_EC2_METADATA_DISABLED: 'true'
       - name: A2A callback cutover DynamoDB contract
         run: cargo test --locked -p acteon-server --features dynamodb --test a2a_push_cutover_backends dynamodb_a2a_push_cutover_contract -- --ignored
-        env:
-          DYNAMODB_ENDPOINT: http://127.0.0.1:8000
-          AWS_ACCESS_KEY_ID: acteonlocaltest
-          AWS_SECRET_ACCESS_KEY: acteon-local-test
-          AWS_EC2_METADATA_DISABLED: 'true'
       - name: Server authentication authority and startup DynamoDB contract
         run: cargo test --locked -p acteon-server --features dynamodb --test auth_authority independent_dynamodb_authentication_replicas_pass_the_contract -- --ignored
-        env:
-          DYNAMODB_ENDPOINT: http://127.0.0.1:8000
-          AWS_ACCESS_KEY_ID: acteonlocaltest
-          AWS_SECRET_ACCESS_KEY: acteon-local-test
-          AWS_EC2_METADATA_DISABLED: 'true'
       - name: Root admission multi-client DynamoDB contract
         run: cargo test --locked -p acteon-server --features dynamodb --test execution_preparation independent_dynamodb_root_admission_passes_the_contract -- --ignored
-        env:
-          DYNAMODB_ENDPOINT: http://127.0.0.1:8000
-          AWS_ACCESS_KEY_ID: acteonlocaltest
-          AWS_SECRET_ACCESS_KEY: acteon-local-test
-          AWS_EC2_METADATA_DISABLED: 'true'
       - name: Registry mutation multi-client DynamoDB contract
         run: cargo test --locked -p acteon-governance --test registry_mutations independent_dynamodb_registry_lifecycle_recovers_without_duplicate_writes -- --ignored
-        env:
-          DYNAMODB_ENDPOINT: http://127.0.0.1:8000
-          AWS_ACCESS_KEY_ID: acteonlocaltest
-          AWS_SECRET_ACCESS_KEY: acteon-local-test
-          AWS_EC2_METADATA_DISABLED: 'true'
       - name: Federation trust multi-client DynamoDB contract
         run: cargo test --locked -p acteon-governance --test federation independent_dynamodb_federation_contract -- --ignored
-        env:
-          DYNAMODB_ENDPOINT: http://127.0.0.1:8000
-          AWS_ACCESS_KEY_ID: acteonlocaltest
-          AWS_SECRET_ACCESS_KEY: acteon-local-test
-          AWS_EC2_METADATA_DISABLED: 'true'
       - name: Durable provider multi-client DynamoDB contract
         run: cargo test --locked -p acteon-executor --features dynamodb --test governed_provider independent_dynamodb_workers_observe_one_provider_attempt -- --ignored
-        env:
-          DYNAMODB_ENDPOINT: http://127.0.0.1:8000
-          AWS_ACCESS_KEY_ID: acteonlocaltest
-          AWS_SECRET_ACCESS_KEY: acteon-local-test
-          AWS_EC2_METADATA_DISABLED: 'true'
       - name: Federation delivery finality and paging multi-client DynamoDB contract
         run: cargo test --locked -p acteon-executor --features dynamodb --test federation_transport dynamodb_backend_restart_and_finality_contract -- --ignored
-        env:
-          DYNAMODB_ENDPOINT: http://127.0.0.1:8000
-          AWS_ACCESS_KEY_ID: acteonlocaltest
-          AWS_SECRET_ACCESS_KEY: acteon-local-test
-          AWS_EC2_METADATA_DISABLED: 'true'
       - name: Qualified plan multi-client DynamoDB handoff contract
         run: cargo test --locked -p acteon-executor --features dynamodb --test qualified_plans independent_dynamodb_qualified_handoff_contract -- --ignored
-        env:
-          DYNAMODB_ENDPOINT: http://127.0.0.1:8000
-          AWS_ACCESS_KEY_ID: acteonlocaltest
-          AWS_SECRET_ACCESS_KEY: acteon-local-test
-          AWS_EC2_METADATA_DISABLED: 'true'
       - name: DynamoDB audit-store conformance
         run: cargo test --locked -p acteon-audit-dynamodb --features integration --lib
+
+  integration-scenarios:
+    name: Integration — Scenarios (stable)
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      postgres:
+        image: postgres:16
         env:
-          DYNAMODB_ENDPOINT: http://127.0.0.1:8000
-          AWS_ACCESS_KEY_ID: acteonlocaltest
-          AWS_SECRET_ACCESS_KEY: acteon-local-test
-          AWS_EC2_METADATA_DISABLED: 'true'
+          POSTGRES_USER: acteon
+          POSTGRES_PASSWORD: ci-local-only
+          POSTGRES_DB: acteon_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U acteon -d acteon_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      REDIS_URL: redis://localhost:6379
+      DATABASE_URL: postgres://acteon:ci-local-only@localhost:5432/acteon_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable
+        with:
+          toolchain: stable
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --locked -p acteon-simulation --features swarm,redis,postgres --lib
       - name: Scenario CLI contracts
         run: cargo test --locked -p acteon-simulation --features swarm,redis,postgres --test scenario_cli
