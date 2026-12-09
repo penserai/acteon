@@ -953,7 +953,7 @@ impl GovernedProviderExecutor {
             .lock()
             .map_err(|_| GovernedProviderError::Unavailable)?
         {
-            return Err(GovernedProviderError::Admission(error.code()));
+            return Err(refused_gate_error(error));
         }
         Ok(result)
     }
@@ -1159,7 +1159,7 @@ impl GovernedProviderExecutor {
             .lock()
             .map_err(|_| GovernedProviderError::Unavailable)?
         {
-            return Err(GovernedProviderError::Admission(error.code()));
+            return Err(refused_gate_error(error));
         }
         Ok(result)
     }
@@ -1178,9 +1178,18 @@ struct Guard {
     id: String,
     token: String,
 }
+fn refused_gate_error(error: AttemptGateError) -> GovernedProviderError {
+    match error {
+        AttemptGateError::Unavailable => GovernedProviderError::Unavailable,
+        _ => GovernedProviderError::Admission(error.code()),
+    }
+}
+
 fn admission_error(error: &CoordinationError) -> AttemptGateError {
     match error {
-        CoordinationError::State(_) => AttemptGateError::Unavailable,
+        CoordinationError::State(_) | CoordinationError::Contention => {
+            AttemptGateError::Unavailable
+        }
         _ => AttemptGateError::Denied,
     }
 }

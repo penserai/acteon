@@ -1600,19 +1600,32 @@ async fn two_server_peer_continuation_contract(state: Value, store: Arc<dyn Stat
         challenge.approval_id
     );
     provider_release.add_permits(1);
+    let attempt_id = uuid::Uuid::new_v5(
+        &uuid::Uuid::parse_str(remote_id).unwrap(),
+        &0_u32.to_be_bytes(),
+    )
+    .to_string();
     let result_key = StateKey::new(
         "prod",
         "acme",
         KeyKind::Custom(acteon_executor::governed::RESULT_KIND.into()),
-        uuid::Uuid::new_v5(
-            &uuid::Uuid::parse_str(remote_id).unwrap(),
-            &0_u32.to_be_bytes(),
-        )
-        .to_string(),
+        attempt_id.clone(),
     );
+    let coordinator =
+        acteon_governance::AuthorityCoordinator::connect(store.clone(), "prod", "acme")
+            .await
+            .unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if store.get(&result_key).await.unwrap().is_some() {
+            let has_result = store.get(&result_key).await.unwrap().is_some();
+            let settled = coordinator
+                .snapshot()
+                .await
+                .unwrap()
+                .starts
+                .get(&attempt_id)
+                .is_some_and(|start| start.status == acteon_governance::AttemptStatus::Settled);
+            if has_result && settled {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
