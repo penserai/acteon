@@ -1,5 +1,8 @@
+mod main_auth;
 mod main_background;
+mod main_gateway;
 mod main_providers;
+mod main_serving;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -8,10 +11,6 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::{info, warn};
 
-use acteon_core::{
-    BranchCondition, BranchOperator, ChainConfig, ChainFailurePolicy, ChainNotificationTarget,
-    ChainStepConfig, DispatchStepConfig, StepFailurePolicy,
-};
 use acteon_executor::ExecutorConfig;
 use acteon_gateway::GatewayBuilder;
 use acteon_gateway::group_manager::GroupManager;
@@ -21,7 +20,6 @@ use acteon_server::auth::AuthProvider;
 use acteon_server::auth::crypto::{
     ExposeSecret, MasterKey, decrypt_auth_config, decrypt_value, encrypt_value, parse_master_key,
 };
-use acteon_server::auth::watcher::AuthWatcher;
 use acteon_server::config::{ActeonConfig, ConfigSnapshot};
 use acteon_server::ratelimit::{RateLimitFileConfig, RateLimiter};
 
@@ -556,31 +554,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         builder = builder.dlq_retention(Duration::from_secs(seconds));
     }
 
-    let server_signing_key = if config.signing.enabled {
-        if let Some(ref server_key_raw) = config.signing.server_key {
-            let decrypted = require_decrypt(server_key_raw, master_key.as_ref())?;
-            let server_signer_id = config
-                .signing
-                .server_signer_id
-                .as_deref()
-                .unwrap_or("acteon-server");
-            let sk = if let Some(ref alg_str) = config.signing.server_key_algorithm {
-                let alg = acteon_crypto::signing::SigningAlgorithm::parse(alg_str)?;
-                acteon_crypto::signing::parse_signing_key_with_algorithm(
-                    &decrypted,
-                    alg,
-                    server_signer_id,
-                )?
-            } else {
-                acteon_crypto::signing::parse_signing_key(&decrypted, server_signer_id)?
-            };
-            Some(Arc::new(sk))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let server_signing_key = main_gateway::parse_server_signing_key(&config, master_key.as_ref())?;
 
     if let Some(ref enc) = payload_encryptor {
         builder = builder.payload_encryptor(Arc::clone(enc));
@@ -594,333 +568,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         builder = builder.default_timezone(tz);
     }
 
-    if let Some(ref key_configs) = config.server.approval_keys {
-        let keys: Vec<acteon_gateway::ApprovalKey> = key_configs
-            .iter()
-            .map(|kc| {
-                let secret = hex::decode(&kc.secret)
-                    .map_err(|e| format!("invalid hex in approval_keys id={}: {e}", kc.id))?;
-                Ok(acteon_gateway::ApprovalKey {
-                    kid: kc.id.clone(),
-                    secret,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let keyset = acteon_gateway::ApprovalKeySet::new(keys);
-        builder = builder.approval_keys(keyset);
-    } else if let Some(ref secret_hex) = config.server.approval_secret {
-        let secret =
-            hex::decode(secret_hex).map_err(|e| format!("invalid approval_secret hex: {e}"))?;
-        builder = builder.approval_secret(secret);
-    }
-
-    // Wire LLM guardrail if enabled.
-    if config.llm_guardrail.enabled {
-        let api_key = require_decrypt(&config.llm_guardrail.api_key, master_key.as_ref())?;
-
-        let mut llm_config = acteon_llm::LlmGuardrailConfig::new(
-            &config.llm_guardrail.endpoint,
-            &config.llm_guardrail.model,
-            api_key,
-        );
-        if let Some(timeout) = config.llm_guardrail.timeout_seconds {
-            llm_config = llm_config.with_timeout(timeout);
-        }
-        if let Some(temp) = config.llm_guardrail.temperature {
-            llm_config = llm_config.with_temperature(temp);
-        }
-        if let Some(max) = config.llm_guardrail.max_tokens {
-            llm_config = llm_config.with_max_tokens(max);
-        }
-        let llm_client = http_builder()?
-            .timeout(Duration::from_secs(llm_config.timeout_seconds))
-            .build()
-            .map_err(|e| format!("failed to create LLM HTTP client: {e}"))?;
-        let evaluator = acteon_llm::HttpLlmEvaluator::with_client(llm_config, llm_client);
-        builder = builder
-            .llm_evaluator(Arc::new(evaluator))
-            .llm_policy(&config.llm_guardrail.policy)
-            .llm_policies(config.llm_guardrail.policies.clone())
-            .llm_fail_open(config.llm_guardrail.fail_open);
-        info!(
-            model = %config.llm_guardrail.model,
-            fail_open = config.llm_guardrail.fail_open,
-            "LLM guardrail enabled"
-        );
-    }
-
-    // Wire embedding provider for semantic routing if enabled.
-    let embedding_bridge: Option<Arc<acteon_embedding::EmbeddingBridge>> =
-        if config.embedding.enabled {
-            let api_key = require_decrypt(&config.embedding.api_key, master_key.as_ref())?;
-
-            let embedding_config = acteon_embedding::EmbeddingConfig {
-                endpoint: config.embedding.endpoint.clone(),
-                model: config.embedding.model.clone(),
-                api_key,
-                timeout_seconds: config.embedding.timeout_seconds,
-            };
-            let embedding_client = http_builder()?
-                .timeout(Duration::from_secs(embedding_config.timeout_seconds))
-                .build()
-                .map_err(|e| format!("failed to create embedding HTTP client: {e}"))?;
-            let provider = acteon_embedding::HttpEmbeddingProvider::with_client(
-                embedding_config,
-                embedding_client,
-            );
-            let bridge_config = acteon_embedding::EmbeddingBridgeConfig {
-                topic_cache_capacity: config.embedding.topic_cache_capacity,
-                topic_cache_ttl_seconds: config.embedding.topic_cache_ttl_seconds,
-                text_cache_capacity: config.embedding.text_cache_capacity,
-                text_cache_ttl_seconds: config.embedding.text_cache_ttl_seconds,
-                fail_open: config.embedding.fail_open,
-            };
-            let bridge = Arc::new(acteon_embedding::EmbeddingBridge::new(
-                Arc::new(provider),
-                bridge_config,
-            ));
-            builder = builder.embedding_support(
-                Arc::clone(&bridge) as Arc<dyn acteon_rules::EmbeddingEvalSupport>
-            );
-            info!(
-                model = %config.embedding.model,
-                fail_open = config.embedding.fail_open,
-                "embedding provider enabled for semantic routing"
-            );
-            Some(bridge)
-        } else {
-            None
-        };
-
-    // Wire WASM plugin runtime if enabled.
-    if config.wasm.enabled {
-        let wasm_runtime_config = acteon_wasm_runtime::config::WasmRuntimeConfig {
-            enabled: true,
-            plugin_dir: config.wasm.plugin_dir.clone(),
-            default_memory_limit_bytes: config.wasm.default_memory_limit_bytes,
-            default_timeout_ms: config.wasm.default_timeout_ms,
-        };
-        let registry = acteon_wasm_runtime::WasmPluginRegistry::new(wasm_runtime_config)
-            .map_err(|e| format!("failed to create WASM runtime: {e}"))?;
-
-        // Load plugins from the configured directory.
-        let loaded = registry
-            .load_plugin_dir()
-            .map_err(|e| format!("failed to load WASM plugins: {e}"))?;
-
-        let shared = acteon_wasm_runtime::SharedWasmRegistry::new(registry);
-        builder = builder.wasm_runtime(Arc::new(shared));
-        info!(
-            count = loaded,
-            dir = config.wasm.plugin_dir.as_deref().unwrap_or("(none)"),
-            "WASM plugin runtime enabled"
-        );
-    }
-
-    // Wire compliance configuration.
-    if config.compliance.is_active() {
-        let compliance = config.compliance.to_compliance_config();
-
-        // Validate backend compatibility: hash chaining requires a backend
-        // that supports atomic sequence number uniqueness for optimistic
-        // concurrency in multi-replica deployments. Postgres (UNIQUE
-        // constraint), DynamoDB (conditional writes), and memory (dev/test)
-        // are supported; ClickHouse and Elasticsearch lack synchronous
-        // unique constraints.
-        if compliance.hash_chain {
-            let backend = config.audit.backend.as_str();
-            match backend {
-                "postgres" | "memory" | "dynamodb" => {}
-                other => {
-                    return Err(format!(
-                        "compliance hash_chain requires the 'postgres' or 'dynamodb' \
-                         audit backend for multi-replica correctness, but the \
-                         configured backend is '{other}'. ClickHouse and Elasticsearch \
-                         do not support synchronous unique constraints needed for \
-                         hash chain integrity. Either switch to 'postgres'/'dynamodb' \
-                         or disable hash_chain in [compliance]."
-                    )
-                    .into());
-                }
-            }
-        }
-
-        info!(
-            mode = %compliance.mode,
-            sync_audit_writes = compliance.sync_audit_writes,
-            immutable_audit = compliance.immutable_audit,
-            hash_chain = compliance.hash_chain,
-            "compliance mode enabled"
-        );
-        builder = builder.compliance_config(compliance);
-    }
-
-    // Wire task chain definitions.
-    for chain_toml in &config.chains.definitions {
-        let on_failure = match chain_toml.on_failure.as_deref() {
-            Some("abort_no_dlq") => ChainFailurePolicy::AbortNoDlq,
-            _ => ChainFailurePolicy::Abort,
-        };
-        let mut chain_config = ChainConfig::new(&chain_toml.name).with_on_failure(on_failure);
-        if let Some(timeout) = chain_toml.timeout_seconds {
-            chain_config = chain_config.with_timeout(timeout);
-        }
-        if let Some(ref on_cancel) = chain_toml.on_cancel {
-            chain_config = chain_config.with_on_cancel(ChainNotificationTarget {
-                provider: on_cancel.provider.clone(),
-                action_type: on_cancel.action_type.clone(),
-            });
-        }
-        for step_toml in &chain_toml.steps {
-            if step_toml.dispatch.is_some() {
-                let mut conflicts = Vec::new();
-                if step_toml.provider.is_some() {
-                    conflicts.push("provider");
-                }
-                if step_toml.action_type.is_some() {
-                    conflicts.push("action_type");
-                }
-                if step_toml.sub_chain.is_some() {
-                    conflicts.push("sub_chain");
-                }
-                if step_toml.parallel.is_some() {
-                    conflicts.push("parallel");
-                }
-                if !conflicts.is_empty() {
-                    return Err(format!(
-                        "chain '{}' step '{}' sets dispatch with {}; step kinds are mutually exclusive",
-                        chain_toml.name,
-                        step_toml.name,
-                        conflicts.join(", ")
-                    )
-                    .into());
-                }
-            }
-            let mut step = if let Some(ref dispatch) = step_toml.dispatch {
-                ChainStepConfig::new_dispatch(
-                    &step_toml.name,
-                    DispatchStepConfig {
-                        provider: dispatch.provider.clone(),
-                        action_type: dispatch.action_type.clone(),
-                        dedup_key: dispatch.dedup_key.clone(),
-                        inherit_metadata: dispatch.inherit_metadata,
-                    },
-                    step_toml.payload_template.clone(),
-                )
-            } else if let Some(ref sub_chain_name) = step_toml.sub_chain {
-                ChainStepConfig::new_sub_chain(&step_toml.name, sub_chain_name)
-            } else {
-                ChainStepConfig::new(
-                    &step_toml.name,
-                    step_toml.provider.as_deref().unwrap_or(""),
-                    step_toml.action_type.as_deref().unwrap_or(""),
-                    step_toml.payload_template.clone(),
-                )
-            };
-            if let Some(ref policy) = step_toml.on_failure {
-                let step_policy = match policy.as_str() {
-                    "skip" => StepFailurePolicy::Skip,
-                    "dlq" => StepFailurePolicy::Dlq,
-                    _ => StepFailurePolicy::Abort,
-                };
-                step = step.with_on_failure(step_policy);
-            }
-            if let Some(delay) = step_toml.delay_seconds {
-                step = step.with_delay(delay);
-            }
-            if let Some(ref retry_toml) = step_toml.retry {
-                use acteon_core::chain::{RetryBackoffStrategy, RetryPolicy};
-                let strategy = match retry_toml.strategy.as_deref() {
-                    Some("linear") => RetryBackoffStrategy::Linear,
-                    Some("exponential") => RetryBackoffStrategy::Exponential,
-                    _ => RetryBackoffStrategy::Fixed,
-                };
-                step = step.with_retry(RetryPolicy {
-                    max_retries: retry_toml.max_retries,
-                    backoff_ms: retry_toml.backoff_ms.unwrap_or(1000),
-                    strategy,
-                    jitter_ms: retry_toml.jitter_ms,
-                });
-            }
-            for branch_toml in &step_toml.branches {
-                let operator = match branch_toml.operator.as_str() {
-                    "neq" => BranchOperator::Neq,
-                    "contains" => BranchOperator::Contains,
-                    "exists" => BranchOperator::Exists,
-                    "gt" => BranchOperator::Gt,
-                    "lt" => BranchOperator::Lt,
-                    "gte" => BranchOperator::Gte,
-                    "lte" => BranchOperator::Lte,
-                    _ => BranchOperator::Eq,
-                };
-                step = step.with_branch(BranchCondition::new(
-                    &branch_toml.field,
-                    operator,
-                    branch_toml.value.clone(),
-                    &branch_toml.target,
-                ));
-            }
-            if let Some(ref default_next) = step_toml.default_next {
-                step = step.with_default_next(default_next);
-            }
-            chain_config = chain_config.with_step(step);
-        }
-        builder = builder.chain(chain_config);
-    }
-    if !config.chains.definitions.is_empty() {
-        builder = builder.completed_chain_ttl(Duration::from_secs(
-            config.chains.completed_chain_ttl_seconds,
-        ));
-        info!(
-            count = config.chains.definitions.len(),
-            "task chains registered"
-        );
-    }
-
-    if let Some(ref audit) = audit_store {
-        builder = builder
-            .audit(Arc::clone(audit))
-            .audit_store_payload(config.audit.store_payload);
-        if let Some(ttl) = config.audit.ttl_seconds {
-            builder = builder.audit_ttl_seconds(ttl);
-        }
-    }
-
-    // Wire circuit breakers if enabled.
-    if config.circuit_breaker.enabled {
-        let default_cb = acteon_gateway::CircuitBreakerConfig {
-            failure_threshold: config.circuit_breaker.failure_threshold,
-            success_threshold: config.circuit_breaker.success_threshold,
-            recovery_timeout: Duration::from_secs(config.circuit_breaker.recovery_timeout_seconds),
-            fallback_provider: None,
-        };
-        builder = builder.circuit_breaker(default_cb);
-
-        for (provider, override_cfg) in &config.circuit_breaker.providers {
-            let provider_cb = acteon_gateway::CircuitBreakerConfig {
-                failure_threshold: override_cfg
-                    .failure_threshold
-                    .unwrap_or(config.circuit_breaker.failure_threshold),
-                success_threshold: override_cfg
-                    .success_threshold
-                    .unwrap_or(config.circuit_breaker.success_threshold),
-                recovery_timeout: Duration::from_secs(
-                    override_cfg
-                        .recovery_timeout_seconds
-                        .unwrap_or(config.circuit_breaker.recovery_timeout_seconds),
-                ),
-                fallback_provider: override_cfg.fallback_provider.clone(),
-            };
-            builder = builder.circuit_breaker_provider(provider, provider_cb);
-        }
-
-        info!(
-            failure_threshold = config.circuit_breaker.failure_threshold,
-            recovery_timeout_seconds = config.circuit_breaker.recovery_timeout_seconds,
-            overrides = config.circuit_breaker.providers.len(),
-            "circuit breakers enabled"
-        );
-    }
+    let main_gateway::WiredGatewayExtensions {
+        mut builder,
+        embedding_bridge,
+    } = main_gateway::wire_gateway_extensions(
+        builder,
+        &config,
+        master_key.as_ref(),
+        audit_store.as_ref(),
+        &http_builder,
+    )?;
 
     // Shared handle to the swarm provider's in-memory registry. All
     // `swarm`-type providers share a single registry so the API layer
@@ -959,29 +616,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     });
 
-    // Wire enrichment configs.
-    for enrichment_toml in &config.enrichments {
-        let enrichment_config = acteon_core::EnrichmentConfig {
-            name: enrichment_toml.name.clone(),
-            namespace: enrichment_toml.namespace.clone(),
-            tenant: enrichment_toml.tenant.clone(),
-            action_type: enrichment_toml.action_type.clone(),
-            provider: enrichment_toml.provider.clone(),
-            lookup_provider: enrichment_toml.lookup_provider.clone(),
-            resource_type: enrichment_toml.resource_type.clone(),
-            params: enrichment_toml.params.clone(),
-            merge_key: enrichment_toml.merge_key.clone(),
-            timeout_seconds: enrichment_toml.timeout_seconds,
-            failure_policy: enrichment_toml.failure_policy,
-        };
-        builder = builder.enrichment(enrichment_config);
-    }
-    if !config.enrichments.is_empty() {
-        info!(
-            count = config.enrichments.len(),
-            "pre-dispatch enrichments configured"
-        );
-    }
+    builder = main_gateway::wire_enrichments(builder, &config);
 
     builder = builder
         .max_inline_bytes(config.attachments.max_inline_bytes)
@@ -1034,76 +669,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Publish authentication only after actual provider construction and gateway
     // validation. A failed runtime definition must not expose new auth tables.
-    let (auth_provider, _auth_watcher_handle) = if config.auth.enabled {
-        let auth_master_key = master_key
-            .as_ref()
-            .ok_or("ACTEON_AUTH_KEY environment variable is required when auth is enabled")?
-            .clone();
-
-        let (auth_path, auth_config) =
-            prepared_auth.ok_or("authentication configuration was not prepared")?;
-
-        let provider = if let Some(authority_config) = &config.auth.authority {
-            let fingerprint_key = acteon_server::auth::crypto::SecretString::new(
-                std::env::var("ACTEON_AUTH_AUTHORITY_KEY")
-                    .map_err(|_| "ACTEON_AUTH_AUTHORITY_KEY is required for shared auth authority")?
-                    .into(),
-            );
-            let coordinator = if authority_config.bootstrap {
-                acteon_governance::AuthorityCoordinator::initialize(
-                    Arc::clone(&store),
-                    &authority_config.namespace,
-                    &authority_config.tenant,
-                    acteon_governance::CoordinatorLimits::default(),
-                )
-                .await?
-            } else {
-                acteon_governance::AuthorityCoordinator::connect(
-                    Arc::clone(&store),
-                    &authority_config.namespace,
-                    &authority_config.tenant,
-                )
-                .await?
-            };
-            let authority = Arc::new(acteon_server::auth::authority::AuthAuthority::new(
-                coordinator,
-                authority_config,
-                fingerprint_key,
-            )?);
-            if let Some(runtime) = &execution_runtime {
-                Arc::new(
-                    AuthProvider::new_with_scope_projection(
-                        &auth_config,
-                        store.clone(),
-                        authority,
-                        runtime.projectors(),
-                    )
-                    .await?,
-                )
-            } else {
-                Arc::new(
-                    AuthProvider::new_with_authority(&auth_config, Arc::clone(&store), authority)
-                        .await?,
-                )
-            }
-        } else {
-            Arc::new(AuthProvider::new(&auth_config, Arc::clone(&store))?)
-        };
-        info!("auth provider initialized");
-
-        // Spawn the auth watcher for hot-reload.
-        let watcher_handle = if config.auth.watch.unwrap_or(true) {
-            let watcher =
-                AuthWatcher::new(Arc::clone(&provider), auth_path.clone(), auth_master_key);
-            Some(watcher.spawn())
-        } else {
-            None
-        };
-
-        (Some(provider), watcher_handle)
-    } else {
-        (None, None)
-    };
+    let (auth_provider, _auth_watcher_handle) = main_auth::init_auth_provider(
+        &config,
+        master_key.as_ref(),
+        prepared_auth,
+        &store,
+        execution_runtime.as_ref(),
+    )
+    .await?;
 
     if config.executor.dlq_enabled {
         info!("dead-letter queue enabled");
@@ -1321,57 +894,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.server.max_concurrent_dispatch,
     ));
 
-    // Build the signature verifier from the [signing] config.
-    let signature_verifier = if config.signing.enabled {
-        let mut keyring = acteon_crypto::signing::Keyring::new();
-        for entry in &config.signing.keyring {
-            let raw_key = require_decrypt(&entry.public_key, master_key.as_ref())?;
-            let vk = if let Some(ref alg_str) = entry.algorithm {
-                let alg = acteon_crypto::signing::SigningAlgorithm::parse(alg_str)?;
-                acteon_crypto::signing::parse_verifying_key_with_algorithm(
-                    &raw_key,
-                    alg,
-                    &entry.signer_id,
-                    &entry.kid,
-                )?
-            } else {
-                acteon_crypto::signing::parse_verifying_key_with_kid(
-                    &raw_key,
-                    &entry.signer_id,
-                    &entry.kid,
-                )?
-            };
-            keyring.insert(vk);
-        }
-        // If a server signing key is configured, add its public key to the
-        // keyring too so the server can verify its own server-originated
-        // signatures.
-        if let Some(ref sk) = server_signing_key {
-            keyring.insert(sk.verifying_key());
-        }
-        let mut verifier =
-            acteon_server::api::SignatureVerifier::new(keyring, config.signing.reject_unsigned);
-        // Wire per-key (signer_id, kid) scope restrictions from config.
-        for entry in &config.signing.keyring {
-            verifier.add_scope(
-                &entry.signer_id,
-                &entry.kid,
-                acteon_server::api::verify::SignerScope {
-                    tenants: entry.tenants.clone(),
-                    namespaces: entry.namespaces.clone(),
-                },
-            );
-        }
-        info!(
-            keyring_size = verifier.keyring_len(),
-            reject_unsigned = config.signing.reject_unsigned,
-            reject_replay = config.signing.reject_replay,
-            "action signing enabled"
-        );
-        Some(Arc::new(verifier))
-    } else {
-        None
-    };
+    let signature_verifier = main_auth::build_signature_verifier(
+        &config,
+        master_key.as_ref(),
+        server_signing_key.as_ref(),
+    )?;
 
     #[cfg(feature = "swarm")]
     let swarm_registry = swarm_registry_state.clone();
@@ -1435,118 +962,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // Bootstrap static quotas if a policies_file is configured.
-    // Runs once before the router sees its first request so the
-    // gateway is warm by then. Failures are logged but don't abort
-    // startup — operators can still manage quotas via the API.
-    // Warn once if the deprecated template directory fields are set.
-    if config.templates.directory.is_some() || config.templates.profiles_directory.is_some() {
-        warn!(
-            "[server.templates].directory / .profiles_directory are deprecated and ignored — use `manifest_file` instead"
-        );
-    }
-
-    // Bootstrap static templates if a manifest_file is configured.
-    let static_templates = if let Some(ref manifest) = config.templates.manifest_file {
-        let path = std::path::PathBuf::from(manifest);
-        let nudge = Arc::new(tokio::sync::Notify::new());
-        let gw_for_load = gateway.as_ref();
-        let state_store_for_load = gw_for_load.state_store().clone();
-
-        match acteon_server::templates_loader::reload_from_file(
-            &path,
-            &gateway,
-            &state_store_for_load,
-        )
-        .await
-        {
-            Ok(report) => info!(
-                path = %path.display(),
-                templates_upserted = report.templates_upserted,
-                templates_deleted = report.templates_deleted,
-                profiles_upserted = report.profiles_upserted,
-                profiles_deleted = report.profiles_deleted,
-                skipped = report.skipped,
-                "static templates loaded at startup"
-            ),
-            Err(e) => warn!(
-                path = %path.display(),
-                error = %e,
-                "failed to load static templates at startup (continuing without)"
-            ),
-        }
-        if config.templates.watch {
-            let gw = Arc::clone(&gateway);
-            let store_for_watch = state_store_for_load.clone();
-            let path_for_watch = path.clone();
-            acteon_server::file_watcher::spawn_watcher(
-                path.clone(),
-                acteon_server::file_watcher::WatchMode::SingleFile,
-                acteon_server::file_watcher::DEFAULT_DEBOUNCE,
-                Some(Arc::clone(&nudge)),
-                move || {
-                    let gw = Arc::clone(&gw);
-                    let store = store_for_watch.clone();
-                    let path = path_for_watch.clone();
-                    async move {
-                        info!(path = %path.display(), "reloading static templates");
-                        match acteon_server::templates_loader::reload_from_file(&path, &gw, &store)
-                            .await
-                        {
-                            Ok(report) => info!(
-                                templates_upserted = report.templates_upserted,
-                                templates_deleted = report.templates_deleted,
-                                profiles_upserted = report.profiles_upserted,
-                                profiles_deleted = report.profiles_deleted,
-                                skipped = report.skipped,
-                                "static templates reloaded"
-                            ),
-                            Err(e) => warn!(error = %e, "static template reload failed"),
-                        }
-                    }
-                },
-            );
-        }
-        Some(acteon_server::templates_loader::StaticTemplatesHandle { path, nudge })
-    } else {
-        None
-    };
-
-    let static_quotas = if let Some(ref policies_file) = config.quotas.policies_file {
-        let path = std::path::PathBuf::from(policies_file);
-        let nudge = Arc::new(tokio::sync::Notify::new());
-        let gw_for_load = gateway.as_ref();
-        let state_store_for_load = gw_for_load.state_store().clone();
-
-        match acteon_server::quotas_loader::reload_from_file(&path, &gateway, &state_store_for_load)
-            .await
-        {
-            Ok(report) => info!(
-                path = %path.display(),
-                upserted = report.upserted,
-                deleted = report.deleted,
-                skipped = report.skipped,
-                "static quotas loaded at startup"
-            ),
-            Err(e) => warn!(
-                path = %path.display(),
-                error = %e,
-                "failed to load static quotas at startup (continuing without)"
-            ),
-        }
-        if config.quotas.watch {
-            let watcher = acteon_server::quotas_loader::QuotaWatcher::new(
-                path.clone(),
-                Arc::clone(&gateway),
-                state_store_for_load,
-                Arc::clone(&nudge),
-            );
-            watcher.spawn();
-        }
-        Some(acteon_server::quotas_loader::StaticQuotasHandle { path, nudge })
-    } else {
-        None
-    };
+    let (static_templates, static_quotas) =
+        main_serving::bootstrap_static_catalogs(&config, &gateway).await;
 
     #[cfg(feature = "bus")]
     let bus_sessions = Arc::new(acteon_server::bus_sessions::BusSessionRegistry::new(
@@ -1637,7 +1054,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = acteon_server::api::router(state);
 
     // Resolve the bind address (CLI overrides take precedence).
-    let host = cli.host.unwrap_or(config.server.host);
+    let host = cli.host.as_deref().unwrap_or(&config.server.host);
     let port = cli.port.unwrap_or(config.server.port);
     let addr = format!("{host}:{port}");
 
@@ -1651,131 +1068,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .transpose()
             .map(Option::flatten)
     };
-    let tls_config = if config.tls.enabled {
-        let (cert_path, key_path) = match (
-            config.tls.server.cert_path.as_deref(),
-            config.tls.server.key_path.as_deref(),
-        ) {
-            (Some(cert), Some(key)) => (cert, key),
-            (Some(_), None) | (None, Some(_)) => {
-                return Err(
-                    "tls.server.cert_path and tls.server.key_path must both be set when tls.enabled = true"
-                        .into(),
-                );
-            }
-            (None, None) => {
-                return Err(
-                    "tls.enabled is true but tls.server.cert_path and tls.server.key_path are not configured"
-                        .into(),
-                );
-            }
-        };
-        let min_version = acteon_crypto::tls::MinTlsVersion::parse(&config.tls.server.min_version)
-            .ok_or_else(|| {
-                format!(
-                    "invalid tls.server.min_version: {:?}",
-                    config.tls.server.min_version
-                )
-            })?;
-        let pq_mode =
-            acteon_crypto::tls::PostQuantumTlsMode::parse(&config.tls.server.post_quantum)
-                .ok_or_else(|| {
-                    format!(
-                        "invalid tls.server.post_quantum: {:?}",
-                        config.tls.server.post_quantum
-                    )
-                })?;
-        let tls = acteon_crypto::tls::build_server_config_with_pqc(
-            cert_path,
-            key_path,
-            config.tls.server.client_ca_path.as_deref(),
-            min_version,
-            pq_mode,
-        )
-        .map_err(|e| format!("TLS server config: {e}"))?;
-        info!(
-            address = %addr,
-            cert = cert_path,
-            mtls = config.tls.server.client_ca_path.is_some(),
-            post_quantum = pq_mode.as_str(),
-            "acteon-server listening (HTTPS)"
-        );
-        Some(tls)
-    } else {
-        info!(address = %addr, "acteon-server listening");
-        None
-    };
+    let tls_config = main_serving::build_server_tls_config(&config, &addr)?;
     let agent_service_driver = start_agent_driver()?;
-    let shutdown = acteon_server::serving::Shutdown::new(Duration::from_secs(
+    main_serving::serve_and_shutdown(
+        listener,
+        app,
+        tls_config,
         config.server.shutdown_timeout_seconds,
-    ));
-    let server = acteon_server::serving::serve(listener, app, tls_config, shutdown.clone());
-    tokio::pin!(server);
-    let finished = tokio::select! {
-        () = shutdown_signal() => None,
-        result = &mut server => Some(result),
-    };
-    shutdown.begin();
-
-    // Signal every producer before awaiting any drain. HTTP/SSE connections and
-    // workers all consume the same deadline, including after a listener error.
-    if let Some((shutdown_tx, _)) = &background_processor {
-        let _ = shutdown_tx.try_send(());
-    }
-    if let Some(driver) = &agent_service_driver {
-        driver.begin_shutdown();
-    }
-    #[cfg(feature = "bus")]
-    {
-        bus_reconciler_stop.cancel();
-        bus_sessions.begin_shutdown();
-    }
-    let drain_server = async {
-        match finished {
-            Some(result) => result,
-            None => server.await,
-        }
-    };
-    let drain_background = async {
-        if let Some((_, handle)) = background_processor {
-            shutdown.join(handle).await;
-        }
-        shutdown.drain(&mut background_consumers).await;
-    };
-    let drain_bus = async {
-        #[cfg(feature = "bus")]
-        {
-            if let Some(handle) = bus_reconciler_handle {
-                shutdown.join(handle).await;
-            }
-            if tokio::time::timeout_at(shutdown.deadline(), bus_sessions.shutdown())
-                .await
-                .is_err()
-            {
-                warn!("bus sessions exceeded shared shutdown deadline");
-            }
-        }
-    };
-    let drain_driver = async {
-        if let Some(driver) = agent_service_driver {
-            driver.shutdown(shutdown.remaining()).await;
-        }
-    };
-    let (server_result, (), (), ()) =
-        tokio::join!(drain_server, drain_background, drain_bus, drain_driver,);
-
-    // No new HTTP work can create audit tasks after the transport has drained.
-    if tokio::time::timeout_at(shutdown.deadline(), gateway.shutdown())
-        .await
-        .is_err()
-    {
-        warn!("audit tasks exceeded shared shutdown deadline");
-    }
-    telemetry_guard.shutdown_with_timeout(shutdown.remaining());
-    server_result?;
-
-    info!("acteon-server shut down");
-    Ok(())
+        main_serving::ShutdownHandles {
+            background_processor,
+            background_consumers,
+            agent_service_driver,
+            #[cfg(feature = "bus")]
+            bus_reconciler_stop,
+            #[cfg(feature = "bus")]
+            bus_reconciler_handle,
+            #[cfg(feature = "bus")]
+            bus_sessions,
+            gateway,
+            telemetry_guard,
+        },
+    )
+    .await
 }
 
 /// Decrypt a config value, requiring `ACTEON_AUTH_KEY` if the value is encrypted.
@@ -1828,29 +1142,4 @@ fn run_encrypt() -> Result<(), Box<dyn std::error::Error>> {
     let encrypted = encrypt_value(plaintext, &master_key)?;
     println!("{encrypted}");
     Ok(())
-}
-
-/// Wait for SIGINT (Ctrl+C) or SIGTERM to start the shared shutdown budget.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl+C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => { info!("received SIGINT"); }
-        () = terminate => { info!("received SIGTERM"); }
-    }
 }
