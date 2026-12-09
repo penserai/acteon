@@ -62,7 +62,7 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 paths = [
     '''crates/server/src/execution_authority/runtime/federation_export\.rs$''',
-    '''crates/server/tests/execution_management\.rs$''',
+    '''crates/server/tests/execution_management/.*\.rs$''',
 ]
 regexTarget = "match"
 regexes = ['''(signer_key_env|credential_env)\s*[:=]\s*"ACTEON_[A-Z0-9_]+"''']
