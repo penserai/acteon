@@ -1,18 +1,17 @@
 """HTTP client for the Acteon action gateway."""
 
-import json
-from typing import Any, NoReturn
-from urllib.parse import quote
+from typing import Any
 
 import httpx
 
+from ._client_helpers import _permit_headers, _raise_dispatch_error
 from .a2a import _A2AClientMixin
 from .agent_services import _AgentServicesMixin
 from .bus import _BusClientMixin
 from .client_async import AsyncActeonClient as AsyncActeonClient
 from .client_sync_observability import _SyncObservabilityMixin
 from .client_sync_policies import _SyncPoliciesMixin
-from .errors import ApiError, ConnectionError, HttpError
+from .errors import ConnectionError, HttpError
 from .governance import _GovernanceMixin
 from .models import (
     Action,
@@ -37,34 +36,6 @@ from .platform_catalog import PlatformOperation
 from .queues import _QueuesClientMixin
 from .workflows import _WorkflowsClientMixin
 from .workforce import _WorkforceMixin
-
-
-def _raise_dispatch_error(response: httpx.Response) -> NoReturn:
-    try:
-        data = response.json()
-    except ValueError:
-        data = None
-    if (
-        isinstance(data, dict)
-        and isinstance(data.get("code"), str)
-        and isinstance(data.get("message"), str)
-    ):
-        raise ApiError(
-            code=data["code"], message=data["message"], retryable=data.get("retryable", False)
-        )
-    raise HttpError(response.status_code, response.text)
-
-
-def _permit_headers(permits: list[PermitReference] | None) -> dict[str, str] | None:
-    if permits is None:
-        return None
-    return {"x-acteon-execution-permits": json.dumps([p.to_dict() for p in permits])}
-
-
-def _dlq_path(entry_id: str) -> str:
-    if entry_id in ("", ".", ".."):
-        raise ValueError("invalid dead-letter ID")
-    return "/v1/dlq/entries/" + quote(entry_id, safe="")
 
 
 class ActeonClient(

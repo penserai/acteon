@@ -126,6 +126,8 @@ jobs:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - name: Check production source file sizes
+        run: scripts/ci/check_file_sizes.sh
 
   documentation:
     name: Documentation
