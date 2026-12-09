@@ -44,7 +44,7 @@ pub(crate) const QUEUE_LEASED_KIND: &str = "queue_leased";
 /// CAS retry budget for task transitions.
 const MAX_CAS_ATTEMPTS: usize = 5;
 /// TTL for terminal task records.
-const COMPLETED_TASK_TTL: Duration = Duration::from_secs(24 * 3600);
+const COMPLETED_TASK_TTL: Duration = Duration::from_hours(24);
 
 fn task_key(namespace: &str, tenant: &str, task_id: &str) -> StateKey {
     StateKey::new(

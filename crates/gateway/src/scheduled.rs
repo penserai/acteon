@@ -13,7 +13,7 @@ use crate::{Gateway, GatewayError};
 
 pub(crate) const DELIVERY_LEASE: Duration = Duration::from_secs(DELIVERY_LEASE_SECONDS as u64);
 pub(crate) const DELIVERY_LEASE_SECONDS: u32 = 60;
-const COMPLETED_TTL: Duration = Duration::from_secs(86_400);
+const COMPLETED_TTL: Duration = Duration::from_hours(24);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ScheduledRecord {
