@@ -447,7 +447,7 @@ impl Gateway {
             format!("chain-step:{chain_id}:{}:a{next_attempt}", step_config.name),
         );
         let dedup_ttl = chain_state.expires_at.map_or(
-            Duration::from_secs(86400), // 24h default
+            Duration::from_hours(24), // 24h default
             |ea| {
                 let remaining = ea - self.clock.now();
                 Duration::from_secs(remaining.num_seconds().max(1).cast_unsigned())

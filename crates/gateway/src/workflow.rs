@@ -37,7 +37,7 @@ const WORKFLOW_TIMER_KIND: &str = "workflow_timer";
 /// Maximum delivery attempts for workflow continuation tasks.
 const WORKFLOW_TASK_MAX_ATTEMPTS: u32 = 3;
 /// TTL for terminal workflow execution records.
-const COMPLETED_WORKFLOW_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+const COMPLETED_WORKFLOW_TTL: Duration = Duration::from_hours(168);
 
 /// Filters for listing workflow executions.
 #[derive(Debug, Default, Clone)]

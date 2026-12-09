@@ -98,7 +98,7 @@ pub const MAX_CAS_RETRY_ATTEMPTS: u32 = 8;
 /// would re-apply the message rather than dedup. This is the safe
 /// failure mode — an erroneous append is recoverable (operator
 /// inspects and corrects); a memory leak is not.
-pub const MESSAGE_DEDUP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const MESSAGE_DEDUP_TTL: Duration = Duration::from_hours(24);
 
 /// Max distinct tasks the reference-graph walker visits before
 /// declaring the graph too large. [`MAX_REFERENCE_DEPTH`] bounds how
@@ -139,7 +139,7 @@ pub const MAX_DURABLE_TASK_DEAD_LETTERS: usize = 64;
 
 /// Upper bound for one callback delivery lease. Workers renew by claiming
 /// again only after expiry; keeping leases short bounds takeover latency.
-pub const MAX_TASK_PUSH_LEASE: Duration = Duration::from_secs(5 * 60);
+pub const MAX_TASK_PUSH_LEASE: Duration = Duration::from_mins(5);
 
 mod challenges;
 mod lifecycle;

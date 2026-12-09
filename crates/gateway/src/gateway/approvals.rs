@@ -433,7 +433,7 @@ impl Gateway {
         let claim_key = StateKey::new(namespace, tenant, KeyKind::Approval, format!("{id}:claim"));
         let is_claimed = self
             .state
-            .check_and_set(&claim_key, "approved", Some(Duration::from_secs(86400)))
+            .check_and_set(&claim_key, "approved", Some(Duration::from_hours(24)))
             .await?;
         if !is_claimed {
             return Err(GatewayError::ApprovalAlreadyDecided(
@@ -655,7 +655,7 @@ impl Gateway {
         let claim_key = StateKey::new(namespace, tenant, KeyKind::Approval, format!("{id}:claim"));
         let is_claimed = self
             .state
-            .check_and_set(&claim_key, "rejected", Some(Duration::from_secs(86400)))
+            .check_and_set(&claim_key, "rejected", Some(Duration::from_hours(24)))
             .await?;
         if !is_claimed {
             return Err(GatewayError::ApprovalAlreadyDecided(

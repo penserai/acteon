@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime};
 
 pub const MAX_PAGE_SIZE: usize = 100;
-pub const RECEIPT_RETENTION: Duration = Duration::from_secs(86_400);
+pub const RECEIPT_RETENTION: Duration = Duration::from_hours(24);
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeadLetterRecoveryError {

@@ -57,7 +57,7 @@ pub(crate) const CHAIN_CHILD_ADMISSION_KIND: &str = "chain_child_admission";
 const PINNED_CONFIG_CACHE_CAP: usize = 256;
 
 /// How long a buffered (not-yet-consumed) signal is retained.
-const SIGNAL_BUFFER_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+const SIGNAL_BUFFER_TTL: Duration = Duration::from_hours(168);
 const CANCELLATION_HANDOFF_LEASE_SECONDS: i64 = 60;
 const MAX_CANCELLATION_HANDOFF_CAS_ATTEMPTS: usize = 5;
 
