@@ -32,7 +32,6 @@ acteon-executor.workspace = true
 acteon-rules.workspace = true
 acteon-rules-yaml.workspace = true
 acteon-client.workspace = true
-acteon-server.workspace = true
 acteon-swarm = { workspace = true, optional = true }
 acteon-swarm-provider = { workspace = true, optional = true }
 acteon-bus = { workspace = true, optional = true }
@@ -53,6 +52,7 @@ parking_lot.workspace = true
 rand = "0.10"
 
 [dev-dependencies]
+acteon-server.workspace = true
 acteon-timeline.workspace = true
 acteon-secrets.workspace = true
 acteon-wasm-runtime.workspace = true
