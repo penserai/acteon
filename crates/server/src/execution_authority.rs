@@ -120,8 +120,6 @@ impl ExecutionProviderRegistry {
 
     /// Resolve and validate all scopes before any coordinator is initialized or
     /// any source epoch is published. Unsupported adapters remain unqualified.
-    // Keep the ordered qualification and authority checks visible together.
-    #[allow(clippy::too_many_lines)]
     pub fn prepare(
         &self,
         configuration: &ExecutionAuthorityConfig,
@@ -137,300 +135,379 @@ impl ExecutionProviderRegistry {
         configuration
             .scopes
             .iter()
-            .map(|scope| {
-                let mut declaration = scope.clone();
-                canonicalize_declaration(&mut declaration);
-                let mut bindings = Vec::new();
-                for route in &declaration.routes {
-                    let registration = self
-                        .entries
-                        .get(&route.provider)
-                        .ok_or("execution route has no actual registered provider")?;
-                    let factory = registration
-                        .webhook
-                        .as_ref()
-                        .ok_or("execution route uses an unqualified adapter")?;
-                    if !Arc::ptr_eq(&registration.actual, &factory.provider()) {
-                        return Err("execution provider registration lost qualification".into());
-                    }
-                    bindings.push(factory.binding(
-                        &declaration.namespace,
-                        &declaration.tenant,
-                        &route.action_type,
-                        key,
-                    )?);
-                }
-                let catalog = if declaration.retained_only() {
-                    QualifiedProviderCatalog::for_history()
-                } else {
-                    QualifiedProviderCatalog::new_trusted(bindings)
-                        .map_err(|_| "invalid execution scope catalog")?
-                };
-                let mut agent_operations = BTreeMap::new();
-                for service in &declaration.agent_services {
-                    let actual = &self
-                        .entries
-                        .get(&service.route.provider)
-                        .ok_or("agent provider unavailable")?
-                        .actual;
-                    let action = Action::new(
-                        declaration.namespace.as_str(),
-                        declaration.tenant.as_str(),
-                        service.route.provider.as_str(),
-                        &service.route.action_type,
-                        serde_json::Value::Null,
-                    );
-                    let bound = catalog
-                        .resolve(&action, actual)
-                        .map_err(|_| "agent operation is not qualified")?
-                        .clone();
-                    agent_operations
-                        .insert(service.card.agent_id.clone(), (service.clone(), bound));
-                }
-                let mut reachability = BTreeMap::new();
-                for agent_id in agent_operations.keys() {
-                    let mut reachable = std::collections::BTreeSet::new();
-                    let mut pending = vec![agent_id.as_str()];
-                    while let Some(candidate) = pending.pop() {
-                        if !reachable.insert(candidate.to_owned()) {
-                            continue;
-                        }
-                        let (declaration, _) = agent_operations
-                            .get(candidate)
-                            .ok_or("agent onward service lost qualification")?;
-                        pending.extend(declaration.onward_agents.iter().map(String::as_str));
-                    }
-                    reachability.insert(agent_id.clone(), reachable);
-                }
-                let mut ingresses = BTreeMap::new();
-                for (agent_id, reachable) in &reachability {
-                    let mut resources = Vec::new();
-                    for target_id in reachable {
-                        let (target, operation) = agent_operations
-                            .get(target_id)
-                            .ok_or("agent onward service is not qualified")?;
-                        resources.extend(operation.effect().resources.iter().cloned());
-                        resources.extend(target.ingress_effect(Vec::new())?.resources);
-                    }
-                    if let Some(federation) = &declaration.federation {
-                        for export in federation
-                            .exports
-                            .iter()
-                            .filter(|export| export.source_agent_id == *agent_id)
-                        {
-                            resources.extend(
-                                export
-                                    .local_effect(&declaration.namespace, &declaration.tenant)?
-                                    .resources,
-                            );
-                        }
-                    }
-                    let (service, _) = &agent_operations[agent_id];
-                    ingresses.insert(agent_id.clone(), service.ingress_effect(resources)?);
-                }
-                let mut agents = BTreeMap::new();
-                for (agent_id, (service, bound)) in &agent_operations {
-                    let reachable = &reachability[agent_id];
-                    let mut intent: Vec<_> = reachable
-                        .iter()
-                        .map(|id| {
-                            agent_operations
-                                .get(id)
-                                .map(|(_, operation)| operation.effect().clone())
-                                .ok_or("agent onward service is not qualified")
-                        })
-                        .collect::<Result<_, _>>()?;
-                    intent.extend(
-                        reachable
-                            .iter()
-                            .filter(|target_id| *target_id != agent_id)
-                            .map(|target_id| ingresses[target_id].clone()),
-                    );
-                    let mut direct = vec![bound.effect().clone()];
-                    direct.extend(
-                        service
-                            .onward_agents
-                            .iter()
-                            .map(|target_id| ingresses[target_id].clone()),
-                    );
-                    if let Some(federation) = &declaration.federation {
-                        for export in federation
-                            .exports
-                            .iter()
-                            .filter(|export| export.source_agent_id == *agent_id)
-                        {
-                            let effect =
-                                export.local_effect(&declaration.namespace, &declaration.tenant)?;
-                            intent.push(effect.clone());
-                            direct.push(effect);
-                        }
-                    }
-                    intent.sort_by(|left, right| {
-                        left.operation
-                            .cmp(&right.operation)
-                            .then(left.resources.cmp(&right.resources))
-                    });
-                    intent.dedup();
-                    direct.sort_by(|left, right| {
-                        left.operation
-                            .cmp(&right.operation)
-                            .then(left.resources.cmp(&right.resources))
-                    });
-                    direct.dedup();
-                    let binding = service.qualify_with_plan(bound, intent, direct)?;
-                    if binding.ingress_effect() != &ingresses[agent_id] {
-                        return Err("agent service graph footprint is not canonical".into());
-                    }
-                    agents.insert(
-                        agent_id.clone(),
-                        agent_services::PreparedAgentService {
-                            declaration: service.clone(),
-                            binding,
-                            bound: bound.clone(),
-                        },
-                    );
-                }
-                let mut retained_agents = BTreeMap::new();
-                for service in &declaration.retained_agent_services {
-                    let actual = &self
-                        .entries
-                        .get(&service.route.provider)
-                        .ok_or("retained agent provider unavailable")?
-                        .actual;
-                    let action = Action::new(
-                        declaration.namespace.as_str(),
-                        declaration.tenant.as_str(),
-                        service.route.provider.as_str(),
-                        &service.route.action_type,
-                        serde_json::Value::Null,
-                    );
-                    let bound = catalog
-                        .resolve(&action, actual)
-                        .map_err(|_| "retained agent operation is not qualified")?
-                        .clone();
-                    let binding = service.qualify(&bound)?;
-                    let key = (service.card.agent_id.clone(), binding.digest().to_owned());
-                    if agents.values().any(|current| {
-                        current.declaration.card.agent_id == service.card.agent_id
-                            && current.binding.digest() == binding.digest()
-                    }) || retained_agents
-                        .insert(
-                            key,
-                            agent_services::PreparedRetainedAgentService {
-                                agent_id: service.card.agent_id.clone(),
-                                authorization: service.authorization.clone(),
-                                binding,
-                                bound,
-                            },
-                        )
-                        .is_some()
-                    {
-                        return Err("duplicate retained agent binding".into());
-                    }
-                }
-                let mut effects: Vec<_> = catalog
-                    .definitions(&declaration.namespace, &declaration.tenant)
-                    .into_iter()
-                    .map(|d| d.effect)
-                    .collect();
-                for chain in &declaration.chains {
-                    effects.push(chain.effect(&declaration.namespace, &declaration.tenant)?);
-                }
-                effects.extend(declaration.historical_effects.clone());
-                effects.extend(
-                    agents
-                        .values()
-                        .map(|agent| agent.binding.ingress_effect().clone()),
-                );
-                if let Some(federation) = &declaration.federation {
-                    effects.extend(
-                        federation
-                            .exports
-                            .iter()
-                            .map(|export| {
-                                export.local_effect(&declaration.namespace, &declaration.tenant)
-                            })
-                            .collect::<Result<Vec<_>, _>>()?,
-                    );
-                }
-                // Retain the previous footprint in the publisher ceiling so a
-                // new authentication revision can withdraw its old credential
-                // effects. Retained bindings are excluded from agent admission
-                // bounds, permits, registry publication, and delegation grants.
-                effects.extend(
-                    retained_agents
-                        .values()
-                        .map(|agent| agent.binding.ingress_effect().clone()),
-                );
-                effects.sort_by(|a, b| {
-                    a.operation
-                        .cmp(&b.operation)
-                        .then(a.resources.cmp(&b.resources))
-                });
-                effects.dedup();
-                let issuance = PermitIssuanceCeiling {
-                    issuer: declaration.publisher.clone(),
-                    subjects: declaration.subjects.clone(),
-                    effects,
-                    valid_from_ms: declaration.valid_from_ms,
-                    limits: declaration.credential_limits.clone(),
-                };
-                issuance
-                    .validate()
-                    .map_err(|_| "invalid independently declared execution ceiling")?;
-                validate_management_footprints(&declaration, &catalog)?;
-                // Bootstrap is an operational initialization choice, not policy.
-                let mut policy = serde_json::json!({
-                    "format": "acteon.execution_scope.policy.v1",
-                    "namespace": declaration.namespace, "tenant": declaration.tenant,
-                    "issuance": {"issuer": issuance.issuer, "subjects": issuance.subjects,
-                        "effects": issuance.effects, "valid_from_ms": issuance.valid_from_ms,
-                        "limits": issuance.limits},
-                    "root_max_units": declaration.root_max_units,
-                    "root_max_concurrent": declaration.root_max_concurrent,
-                    "root_lifetime_ms": declaration.root_lifetime_ms,
-                });
-                if declaration.history_only {
-                    policy["history_only"] = serde_json::json!(true);
-                }
-                if declaration.reconciliation_only {
-                    policy["reconciliation_only"] = serde_json::json!(true);
-                }
-                if !declaration.agent_services.is_empty() {
-                    policy["agent_services"] = serde_json::json!(declaration.agent_services);
-                }
-                if !declaration.retained_agent_services.is_empty() {
-                    policy["retained_agent_services"] =
-                        serde_json::json!(declaration.retained_agent_services);
-                }
-                if !declaration.chains.is_empty() {
-                    policy["chains"] = serde_json::json!(declaration.chains);
-                }
-                if !declaration.managers.is_empty() {
-                    policy["managers"] = serde_json::json!(declaration.managers);
-                }
-                if let Some(federation) = &declaration.federation {
-                    policy["federation"] = serde_json::json!(federation);
-                }
-                policy["peer_transport"] = serde_json::json!(configuration.peer_transport);
-                if !configuration.authorization_verifiers.is_empty() {
-                    policy["authorization_verifiers"] =
-                        serde_json::json!(configuration.authorization_verifiers);
-                }
-                let bytes = serde_json::to_vec(&policy)
-                    .map_err(|_| "invalid execution deployment policy")?;
-                Ok(PreparedExecutionScope {
-                    declaration,
-                    peer_transport: configuration.peer_transport.clone(),
-                    authorization_verifiers: configuration.authorization_verifiers.clone(),
-                    catalog,
-                    issuance,
-                    agents,
-                    retained_agents,
-                    policy_fingerprint: format!("{:x}", Sha256::digest(bytes)),
-                })
-            })
+            .map(|scope| self.prepare_scope(scope, configuration, key))
             .collect()
+    }
+
+    fn prepare_scope(
+        &self,
+        scope: &ExecutionScopeConfig,
+        configuration: &ExecutionAuthorityConfig,
+        key: &[u8],
+    ) -> Result<PreparedExecutionScope, String> {
+        let mut declaration = scope.clone();
+        canonicalize_declaration(&mut declaration);
+        let catalog = self.build_scope_catalog(&declaration, key)?;
+        let agents = self.qualify_agent_services(&declaration, &catalog)?;
+        let retained_agents =
+            self.qualify_retained_agent_services(&declaration, &catalog, &agents)?;
+        let issuance =
+            Self::build_issuance_ceiling(&declaration, &catalog, &agents, &retained_agents)?;
+        validate_management_footprints(&declaration, &catalog)?;
+        let policy_fingerprint =
+            Self::compute_scope_policy_fingerprint(&declaration, &issuance, configuration)?;
+        Ok(PreparedExecutionScope {
+            declaration,
+            peer_transport: configuration.peer_transport.clone(),
+            authorization_verifiers: configuration.authorization_verifiers.clone(),
+            catalog,
+            issuance,
+            agents,
+            retained_agents,
+            policy_fingerprint,
+        })
+    }
+
+    fn build_scope_catalog(
+        &self,
+        declaration: &ExecutionScopeConfig,
+        key: &[u8],
+    ) -> Result<QualifiedProviderCatalog, String> {
+        let mut bindings = Vec::new();
+        for route in &declaration.routes {
+            let registration = self
+                .entries
+                .get(&route.provider)
+                .ok_or("execution route has no actual registered provider")?;
+            let factory = registration
+                .webhook
+                .as_ref()
+                .ok_or("execution route uses an unqualified adapter")?;
+            if !Arc::ptr_eq(&registration.actual, &factory.provider()) {
+                return Err("execution provider registration lost qualification".into());
+            }
+            bindings.push(factory.binding(
+                &declaration.namespace,
+                &declaration.tenant,
+                &route.action_type,
+                key,
+            )?);
+        }
+        if declaration.retained_only() {
+            Ok(QualifiedProviderCatalog::for_history())
+        } else {
+            QualifiedProviderCatalog::new_trusted(bindings)
+                .map_err(|_| "invalid execution scope catalog".into())
+        }
+    }
+
+    fn qualify_agent_services(
+        &self,
+        declaration: &ExecutionScopeConfig,
+        catalog: &QualifiedProviderCatalog,
+    ) -> Result<BTreeMap<String, agent_services::PreparedAgentService>, String> {
+        let mut agent_operations = BTreeMap::new();
+        for service in &declaration.agent_services {
+            let actual = &self
+                .entries
+                .get(&service.route.provider)
+                .ok_or("agent provider unavailable")?
+                .actual;
+            let action = Action::new(
+                declaration.namespace.as_str(),
+                declaration.tenant.as_str(),
+                service.route.provider.as_str(),
+                &service.route.action_type,
+                serde_json::Value::Null,
+            );
+            let bound = catalog
+                .resolve(&action, actual)
+                .map_err(|_| "agent operation is not qualified")?
+                .clone();
+            agent_operations.insert(service.card.agent_id.clone(), (service.clone(), bound));
+        }
+
+        let reachability = Self::compute_agent_reachability(&agent_operations)?;
+        let ingresses =
+            Self::compute_agent_ingresses(declaration, &agent_operations, &reachability)?;
+
+        let mut agents = BTreeMap::new();
+        for (agent_id, (service, bound)) in &agent_operations {
+            let reachable = &reachability[agent_id];
+            let mut intent: Vec<_> = reachable
+                .iter()
+                .map(|id| {
+                    agent_operations
+                        .get(id)
+                        .map(|(_, operation)| operation.effect().clone())
+                        .ok_or("agent onward service is not qualified")
+                })
+                .collect::<Result<_, _>>()?;
+            intent.extend(
+                reachable
+                    .iter()
+                    .filter(|target_id| *target_id != agent_id)
+                    .map(|target_id| ingresses[target_id].clone()),
+            );
+            let mut direct = vec![bound.effect().clone()];
+            direct.extend(
+                service
+                    .onward_agents
+                    .iter()
+                    .map(|target_id| ingresses[target_id].clone()),
+            );
+            if let Some(federation) = &declaration.federation {
+                for export in federation
+                    .exports
+                    .iter()
+                    .filter(|export| export.source_agent_id == *agent_id)
+                {
+                    let effect =
+                        export.local_effect(&declaration.namespace, &declaration.tenant)?;
+                    intent.push(effect.clone());
+                    direct.push(effect);
+                }
+            }
+            Self::sort_and_dedup_effects(&mut intent);
+            Self::sort_and_dedup_effects(&mut direct);
+            let binding = service.qualify_with_plan(bound, intent, direct)?;
+            if binding.ingress_effect() != &ingresses[agent_id] {
+                return Err("agent service graph footprint is not canonical".into());
+            }
+            agents.insert(
+                agent_id.clone(),
+                agent_services::PreparedAgentService {
+                    declaration: service.clone(),
+                    binding,
+                    bound: bound.clone(),
+                },
+            );
+        }
+        Ok(agents)
+    }
+
+    fn compute_agent_reachability(
+        agent_operations: &BTreeMap<
+            String,
+            (
+                agent_services::AgentServiceDeclaration,
+                acteon_executor::governed::BoundProvider,
+            ),
+        >,
+    ) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>, String> {
+        let mut reachability = BTreeMap::new();
+        for agent_id in agent_operations.keys() {
+            let mut reachable = std::collections::BTreeSet::new();
+            let mut pending = vec![agent_id.as_str()];
+            while let Some(candidate) = pending.pop() {
+                if !reachable.insert(candidate.to_owned()) {
+                    continue;
+                }
+                let (declaration, _) = agent_operations
+                    .get(candidate)
+                    .ok_or("agent onward service lost qualification")?;
+                pending.extend(declaration.onward_agents.iter().map(String::as_str));
+            }
+            reachability.insert(agent_id.clone(), reachable);
+        }
+        Ok(reachability)
+    }
+
+    fn compute_agent_ingresses(
+        declaration: &ExecutionScopeConfig,
+        agent_operations: &BTreeMap<
+            String,
+            (
+                agent_services::AgentServiceDeclaration,
+                acteon_executor::governed::BoundProvider,
+            ),
+        >,
+        reachability: &BTreeMap<String, std::collections::BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, acteon_governance::context::AcceptedEffect>, String> {
+        let mut ingresses = BTreeMap::new();
+        for (agent_id, reachable) in reachability {
+            let mut resources = Vec::new();
+            for target_id in reachable {
+                let (target, operation) = agent_operations
+                    .get(target_id)
+                    .ok_or("agent onward service is not qualified")?;
+                resources.extend(operation.effect().resources.iter().cloned());
+                resources.extend(target.ingress_effect(Vec::new())?.resources);
+            }
+            if let Some(federation) = &declaration.federation {
+                for export in federation
+                    .exports
+                    .iter()
+                    .filter(|export| export.source_agent_id == *agent_id)
+                {
+                    resources.extend(
+                        export
+                            .local_effect(&declaration.namespace, &declaration.tenant)?
+                            .resources,
+                    );
+                }
+            }
+            let (service, _) = &agent_operations[agent_id];
+            ingresses.insert(agent_id.clone(), service.ingress_effect(resources)?);
+        }
+        Ok(ingresses)
+    }
+
+    fn qualify_retained_agent_services(
+        &self,
+        declaration: &ExecutionScopeConfig,
+        catalog: &QualifiedProviderCatalog,
+        agents: &BTreeMap<String, agent_services::PreparedAgentService>,
+    ) -> Result<BTreeMap<(String, String), agent_services::PreparedRetainedAgentService>, String>
+    {
+        let mut retained_agents = BTreeMap::new();
+        for service in &declaration.retained_agent_services {
+            let actual = &self
+                .entries
+                .get(&service.route.provider)
+                .ok_or("retained agent provider unavailable")?
+                .actual;
+            let action = Action::new(
+                declaration.namespace.as_str(),
+                declaration.tenant.as_str(),
+                service.route.provider.as_str(),
+                &service.route.action_type,
+                serde_json::Value::Null,
+            );
+            let bound = catalog
+                .resolve(&action, actual)
+                .map_err(|_| "retained agent operation is not qualified")?
+                .clone();
+            let binding = service.qualify(&bound)?;
+            let key = (service.card.agent_id.clone(), binding.digest().to_owned());
+            if agents.values().any(|current| {
+                current.declaration.card.agent_id == service.card.agent_id
+                    && current.binding.digest() == binding.digest()
+            }) || retained_agents
+                .insert(
+                    key,
+                    agent_services::PreparedRetainedAgentService {
+                        agent_id: service.card.agent_id.clone(),
+                        authorization: service.authorization.clone(),
+                        binding,
+                        bound,
+                    },
+                )
+                .is_some()
+            {
+                return Err("duplicate retained agent binding".into());
+            }
+        }
+        Ok(retained_agents)
+    }
+
+    fn build_issuance_ceiling(
+        declaration: &ExecutionScopeConfig,
+        catalog: &QualifiedProviderCatalog,
+        agents: &BTreeMap<String, agent_services::PreparedAgentService>,
+        retained_agents: &BTreeMap<(String, String), agent_services::PreparedRetainedAgentService>,
+    ) -> Result<PermitIssuanceCeiling, String> {
+        let mut effects: Vec<_> = catalog
+            .definitions(&declaration.namespace, &declaration.tenant)
+            .into_iter()
+            .map(|d| d.effect)
+            .collect();
+        for chain in &declaration.chains {
+            effects.push(chain.effect(&declaration.namespace, &declaration.tenant)?);
+        }
+        effects.extend(declaration.historical_effects.clone());
+        effects.extend(
+            agents
+                .values()
+                .map(|agent| agent.binding.ingress_effect().clone()),
+        );
+        if let Some(federation) = &declaration.federation {
+            effects.extend(
+                federation
+                    .exports
+                    .iter()
+                    .map(|export| export.local_effect(&declaration.namespace, &declaration.tenant))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
+        // Retain the previous footprint in the publisher ceiling so a
+        // new authentication revision can withdraw its old credential
+        // effects. Retained bindings are excluded from agent admission
+        // bounds, permits, registry publication, and delegation grants.
+        effects.extend(
+            retained_agents
+                .values()
+                .map(|agent| agent.binding.ingress_effect().clone()),
+        );
+        Self::sort_and_dedup_effects(&mut effects);
+        let issuance = PermitIssuanceCeiling {
+            issuer: declaration.publisher.clone(),
+            subjects: declaration.subjects.clone(),
+            effects,
+            valid_from_ms: declaration.valid_from_ms,
+            limits: declaration.credential_limits.clone(),
+        };
+        issuance
+            .validate()
+            .map_err(|_| "invalid independently declared execution ceiling")?;
+        Ok(issuance)
+    }
+
+    fn compute_scope_policy_fingerprint(
+        declaration: &ExecutionScopeConfig,
+        issuance: &PermitIssuanceCeiling,
+        configuration: &ExecutionAuthorityConfig,
+    ) -> Result<String, String> {
+        // Bootstrap is an operational initialization choice, not policy.
+        let mut policy = serde_json::json!({
+            "format": "acteon.execution_scope.policy.v1",
+            "namespace": declaration.namespace, "tenant": declaration.tenant,
+            "issuance": {"issuer": issuance.issuer, "subjects": issuance.subjects,
+                "effects": issuance.effects, "valid_from_ms": issuance.valid_from_ms,
+                "limits": issuance.limits},
+            "root_max_units": declaration.root_max_units,
+            "root_max_concurrent": declaration.root_max_concurrent,
+            "root_lifetime_ms": declaration.root_lifetime_ms,
+        });
+        if declaration.history_only {
+            policy["history_only"] = serde_json::json!(true);
+        }
+        if declaration.reconciliation_only {
+            policy["reconciliation_only"] = serde_json::json!(true);
+        }
+        if !declaration.agent_services.is_empty() {
+            policy["agent_services"] = serde_json::json!(declaration.agent_services);
+        }
+        if !declaration.retained_agent_services.is_empty() {
+            policy["retained_agent_services"] =
+                serde_json::json!(declaration.retained_agent_services);
+        }
+        if !declaration.chains.is_empty() {
+            policy["chains"] = serde_json::json!(declaration.chains);
+        }
+        if !declaration.managers.is_empty() {
+            policy["managers"] = serde_json::json!(declaration.managers);
+        }
+        if let Some(federation) = &declaration.federation {
+            policy["federation"] = serde_json::json!(federation);
+        }
+        policy["peer_transport"] = serde_json::json!(configuration.peer_transport);
+        if !configuration.authorization_verifiers.is_empty() {
+            policy["authorization_verifiers"] =
+                serde_json::json!(configuration.authorization_verifiers);
+        }
+        let bytes =
+            serde_json::to_vec(&policy).map_err(|_| "invalid execution deployment policy")?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    fn sort_and_dedup_effects(effects: &mut Vec<acteon_governance::context::AcceptedEffect>) {
+        effects.sort_by(|left, right| {
+            left.operation
+                .cmp(&right.operation)
+                .then(left.resources.cmp(&right.resources))
+        });
+        effects.dedup();
     }
 }
 

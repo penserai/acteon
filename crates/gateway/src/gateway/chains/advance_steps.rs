@@ -309,7 +309,7 @@ impl Gateway {
     }
 
     /// Handle a worker-queue step: dispatch to a queue, resume on completion, or handle timeout.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn advance_chain_worker(
         &self,
         namespace: &str,
@@ -332,289 +332,394 @@ impl Gateway {
             .action_type
             .clone()
             .unwrap_or_else(|| step_config.name.clone());
-        let wait = chain_state.wait_state.clone();
-        match wait {
+        match chain_state.wait_state.clone() {
             Some(WaitState::Worker {
                 step_index,
                 task_id,
                 timeout_at,
                 ..
             }) if step_index == step_idx => {
-                // If the task already settled but the resume hook was
-                // lost (crash between settle and resume), self-heal here.
-                let task = self.get_worker_task(namespace, tenant, &task_id).await?;
-                match task {
-                    Some(task) if task.status == acteon_core::WorkerTaskStatus::Completed => {
-                        // Mirror the resume hook's history event so the
-                        // timeline is identical whichever path resumed.
-                        self.append_execution_history(
-                            namespace,
-                            tenant,
-                            chain_id,
-                            ExecutionEventType::TaskCompleted {
-                                step_name: step_config.name.clone(),
-                                task_id: task.task_id.clone(),
-                                attempt: task.attempt,
-                            },
-                            None,
-                        )
-                        .await;
-                        chain_state.wait_state = None;
-                        chain_state.status = ChainStatus::Running;
-                        let step_result = StepResult::new(
-                            step_config.name.clone(),
-                            true,
-                            Some(task.result.clone().unwrap_or_default()),
-                            None,
-                            now,
-                        );
-                        self.complete_wait_step(
-                            namespace,
-                            tenant,
-                            chain_id,
-                            chain_key,
-                            pending_key,
-                            chain_config,
-                            chain_state,
-                            step_idx,
-                            step_config,
-                            step_result,
-                            step_index_map,
-                            "chain_step_completed",
-                        )
-                        .await?;
-                    }
-                    Some(task)
-                        if task.status == acteon_core::WorkerTaskStatus::Failed
-                            || task.status == acteon_core::WorkerTaskStatus::Cancelled =>
-                    {
-                        self.append_execution_history(
-                            namespace,
-                            tenant,
-                            chain_id,
-                            ExecutionEventType::TaskFailed {
-                                step_name: step_config.name.clone(),
-                                task_id: task.task_id.clone(),
-                                attempt: task.attempt,
-                                error: task.error.clone().unwrap_or_default(),
-                            },
-                            None,
-                        )
-                        .await;
-                        chain_state.wait_state = None;
-                        chain_state.status = ChainStatus::Running;
-                        let step_result = StepResult::new(
-                            step_config.name.clone(),
-                            false,
-                            None,
-                            Some(
-                                task.error
-                                    .clone()
-                                    .unwrap_or_else(|| format!("worker task {:?}", task.status)),
-                            ),
-                            now,
-                        );
-                        self.fail_wait_step(
-                            namespace,
-                            tenant,
-                            chain_id,
-                            chain_key,
-                            pending_key,
-                            chain_config,
-                            chain_state,
-                            step_idx,
-                            step_config,
-                            step_result,
-                            step_index_map,
-                        )
-                        .await?;
-                    }
-                    _ if timeout_at.is_some_and(|t| now >= t) => {
-                        // Worker-step timeout: cancel the task and fail
-                        // the step per its failure policy.
-                        let _ = self.cancel_worker_task(namespace, tenant, &task_id).await;
-                        chain_state.wait_state = None;
-                        chain_state.status = ChainStatus::Running;
-                        self.append_execution_history(
-                            namespace,
-                            tenant,
-                            chain_id,
-                            ExecutionEventType::TaskFailed {
-                                step_name: step_config.name.clone(),
-                                task_id: task_id.clone(),
-                                attempt: 0,
-                                error: "worker step timed out".into(),
-                            },
-                            None,
-                        )
-                        .await;
-                        let step_result = StepResult::new(
-                            step_config.name.clone(),
-                            false,
-                            None,
-                            Some("worker step timed out".into()),
-                            now,
-                        );
-                        self.fail_wait_step(
-                            namespace,
-                            tenant,
-                            chain_id,
-                            chain_key,
-                            pending_key,
-                            chain_config,
-                            chain_state,
-                            step_idx,
-                            step_config,
-                            step_result,
-                            step_index_map,
-                        )
-                        .await?;
-                    }
-                    _ => {
-                        // Still pending/leased — re-arm the timeout /
-                        // chain deadline, if any; completion wakes the
-                        // chain.
-                        if let Some(wake) =
-                            Self::park_wake_at_ms(timeout_at, chain_state.expires_at)
-                        {
-                            self.state.index_chain_ready(pending_key, wake).await?;
-                        }
-                    }
-                }
+                self.resume_waiting_worker_step(
+                    namespace,
+                    tenant,
+                    chain_id,
+                    chain_key,
+                    pending_key,
+                    step_idx,
+                    step_config,
+                    chain_config,
+                    chain_state,
+                    step_index_map,
+                    &task_id,
+                    timeout_at,
+                    now,
+                )
+                .await?;
             }
             _ => {
-                // A task is persisted before the parent can record its
-                // wait. If that parent write was interrupted, adopt the
-                // authoritative task instead of enqueuing a second
-                // external delivery for the same chain step.
-                if let Some(task) = self
-                    .find_worker_task_for_chain_step(&crate::task_queue::ChainWorkerTaskIdentity {
+                if !self
+                    .adopt_interrupted_worker_task(
                         namespace,
                         tenant,
                         chain_id,
-                        step_index: step_idx,
-                        step_name: &step_config.name,
-                        queue: &worker_cfg.queue,
-                        action_type: &action_type,
-                        admitted_after: chain_state.updated_at,
-                    })
+                        chain_key,
+                        pending_key,
+                        step_idx,
+                        step_config,
+                        worker_cfg,
+                        &action_type,
+                        chain_state,
+                        now,
+                    )
                     .await?
                 {
-                    let task_id = task.task_id.clone();
-                    #[allow(clippy::cast_possible_wrap)]
-                    let timeout_at = worker_cfg
-                        .timeout_seconds
-                        .map(|seconds| task.created_at + chrono::Duration::seconds(seconds as i64));
-                    chain_state.wait_state = Some(WaitState::Worker {
-                        step_index: step_idx,
-                        task_id: task.task_id.clone(),
-                        queue: worker_cfg.queue.clone(),
-                        timeout_at,
-                    });
-                    chain_state.status = ChainStatus::WaitingWorker;
-                    chain_state.updated_at = now;
-                    self.persist_chain_state(chain_key, chain_state, None)
-                        .await?;
-                    self.append_execution_history(
+                    self.enqueue_new_worker_step(
                         namespace,
                         tenant,
                         chain_id,
-                        ExecutionEventType::TaskEnqueued {
-                            step_name: step_config.name.clone(),
-                            task_id: task_id.clone(),
-                            queue: worker_cfg.queue.clone(),
-                        },
-                        None,
+                        chain_key,
+                        pending_key,
+                        step_idx,
+                        step_config,
+                        chain_config,
+                        worker_cfg,
+                        action_type,
+                        chain_state,
+                        now,
                     )
-                    .await;
-                    let wake = (!task.status.is_active())
-                        .then_some(now.timestamp_millis())
-                        .or_else(|| Self::park_wake_at_ms(timeout_at, chain_state.expires_at));
-                    if let Some(wake) = wake {
-                        self.state.index_chain_ready(pending_key, wake).await?;
-                    }
-                    debug!(
-                        chain_id = %chain_id,
-                        %task_id,
-                        step = %step_config.name,
-                        "adopted interrupted worker-task admission"
-                    );
-                    guard
-                        .release()
-                        .await
-                        .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-                    return Ok(());
-                }
-
-                // First arrival: enqueue the task and pause the chain.
-                let payload = crate::chain::resolve_template(
-                    &step_config.payload_template,
-                    &chain_state.origin_action,
-                    &chain_state.step_results,
-                    &chain_config.steps,
-                    chain_id,
-                    step_idx,
-                    &chain_state.execution_path,
-                    &chain_state.parallel_sub_results,
-                );
-                let task = acteon_core::WorkerTask::new_at(
-                    namespace,
-                    tenant,
-                    &worker_cfg.queue,
-                    action_type,
-                    payload,
-                    self.clock.now(),
-                )
-                .with_max_attempts(
-                    worker_cfg
-                        .max_attempts
-                        .unwrap_or(acteon_core::DEFAULT_TASK_MAX_ATTEMPTS),
-                )
-                .for_chain_step(chain_id, step_idx, &step_config.name);
-                let task_id = task.task_id.clone();
-                self.enqueue_worker_task(task).await?;
-
-                #[allow(clippy::cast_possible_wrap)]
-                let timeout_at = worker_cfg
-                    .timeout_seconds
-                    .map(|s| now + chrono::Duration::seconds(s as i64));
-                chain_state.wait_state = Some(WaitState::Worker {
-                    step_index: step_idx,
-                    task_id: task_id.clone(),
-                    queue: worker_cfg.queue.clone(),
-                    timeout_at,
-                });
-                chain_state.status = ChainStatus::WaitingWorker;
-                chain_state.updated_at = now;
-                self.persist_chain_state(chain_key, chain_state, None)
                     .await?;
-                self.append_execution_history(
-                    namespace,
-                    tenant,
-                    chain_id,
-                    ExecutionEventType::TaskEnqueued {
-                        step_name: step_config.name.clone(),
-                        task_id,
-                        queue: worker_cfg.queue.clone(),
-                    },
-                    None,
-                )
-                .await;
-                if let Some(wake) = Self::park_wake_at_ms(timeout_at, chain_state.expires_at) {
-                    self.state.index_chain_ready(pending_key, wake).await?;
                 }
-                debug!(
-                    chain_id = %chain_id,
-                    step = %step_config.name,
-                    queue = %worker_cfg.queue,
-                    "worker task enqueued; chain waiting"
-                );
             }
         }
         guard
             .release()
             .await
             .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Reconcile a chain already parked in `WaitState::Worker`: self-heal
+    /// settled tasks, enforce step timeout, or re-arm the wake deadline.
+    #[allow(clippy::too_many_arguments)]
+    async fn resume_waiting_worker_step(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_key: &StateKey,
+        pending_key: &StateKey,
+        step_idx: usize,
+        step_config: &ChainStepConfig,
+        chain_config: &ChainConfig,
+        chain_state: &mut ChainState,
+        step_index_map: &HashMap<String, usize>,
+        task_id: &str,
+        timeout_at: Option<chrono::DateTime<chrono::Utc>>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), GatewayError> {
+        let task = self.get_worker_task(namespace, tenant, task_id).await?;
+        match task {
+            Some(task) if task.status == acteon_core::WorkerTaskStatus::Completed => {
+                self.append_execution_history(
+                    namespace,
+                    tenant,
+                    chain_id,
+                    ExecutionEventType::TaskCompleted {
+                        step_name: step_config.name.clone(),
+                        task_id: task.task_id.clone(),
+                        attempt: task.attempt,
+                    },
+                    None,
+                )
+                .await;
+                chain_state.wait_state = None;
+                chain_state.status = ChainStatus::Running;
+                let step_result = StepResult::new(
+                    step_config.name.clone(),
+                    true,
+                    Some(task.result.clone().unwrap_or_default()),
+                    None,
+                    now,
+                );
+                self.complete_wait_step(
+                    namespace,
+                    tenant,
+                    chain_id,
+                    chain_key,
+                    pending_key,
+                    chain_config,
+                    chain_state,
+                    step_idx,
+                    step_config,
+                    step_result,
+                    step_index_map,
+                    "chain_step_completed",
+                )
+                .await?;
+            }
+            Some(task)
+                if task.status == acteon_core::WorkerTaskStatus::Failed
+                    || task.status == acteon_core::WorkerTaskStatus::Cancelled =>
+            {
+                let history_err = task.error.clone().unwrap_or_default();
+                let step_err = task
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| format!("worker task {:?}", task.status));
+                self.fail_waiting_worker_step(
+                    namespace,
+                    tenant,
+                    chain_id,
+                    chain_key,
+                    pending_key,
+                    chain_config,
+                    chain_state,
+                    step_idx,
+                    step_config,
+                    step_index_map,
+                    task.task_id,
+                    task.attempt,
+                    history_err,
+                    step_err,
+                    now,
+                )
+                .await?;
+            }
+            _ if timeout_at.is_some_and(|t| now >= t) => {
+                let _ = self.cancel_worker_task(namespace, tenant, task_id).await;
+                self.fail_waiting_worker_step(
+                    namespace,
+                    tenant,
+                    chain_id,
+                    chain_key,
+                    pending_key,
+                    chain_config,
+                    chain_state,
+                    step_idx,
+                    step_config,
+                    step_index_map,
+                    task_id.to_owned(),
+                    0,
+                    "worker step timed out".into(),
+                    "worker step timed out".into(),
+                    now,
+                )
+                .await?;
+            }
+            _ => {
+                if let Some(wake) = Self::park_wake_at_ms(timeout_at, chain_state.expires_at) {
+                    self.state.index_chain_ready(pending_key, wake).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_waiting_worker_step(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_key: &StateKey,
+        pending_key: &StateKey,
+        chain_config: &ChainConfig,
+        chain_state: &mut ChainState,
+        step_idx: usize,
+        step_config: &ChainStepConfig,
+        step_index_map: &HashMap<String, usize>,
+        task_id: String,
+        attempt: u32,
+        history_error: String,
+        step_error: String,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), GatewayError> {
+        chain_state.wait_state = None;
+        chain_state.status = ChainStatus::Running;
+        self.append_execution_history(
+            namespace,
+            tenant,
+            chain_id,
+            ExecutionEventType::TaskFailed {
+                step_name: step_config.name.clone(),
+                task_id,
+                attempt,
+                error: history_error,
+            },
+            None,
+        )
+        .await;
+        let step_result =
+            StepResult::new(step_config.name.clone(), false, None, Some(step_error), now);
+        self.fail_wait_step(
+            namespace,
+            tenant,
+            chain_id,
+            chain_key,
+            pending_key,
+            chain_config,
+            chain_state,
+            step_idx,
+            step_config,
+            step_result,
+            step_index_map,
+        )
+        .await
+    }
+
+    /// Adopt an already-persisted worker task if a prior admission crashed
+    /// before the parent chain state could record `WaitState::Worker`.
+    #[allow(clippy::too_many_arguments)]
+    async fn adopt_interrupted_worker_task(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_key: &StateKey,
+        pending_key: &StateKey,
+        step_idx: usize,
+        step_config: &ChainStepConfig,
+        worker_cfg: &acteon_core::WorkerStepConfig,
+        action_type: &str,
+        chain_state: &mut ChainState,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, GatewayError> {
+        let Some(task) = self
+            .find_worker_task_for_chain_step(&crate::task_queue::ChainWorkerTaskIdentity {
+                namespace,
+                tenant,
+                chain_id,
+                step_index: step_idx,
+                step_name: &step_config.name,
+                queue: &worker_cfg.queue,
+                action_type,
+                admitted_after: chain_state.updated_at,
+            })
+            .await?
+        else {
+            return Ok(false);
+        };
+        let task_id = task.task_id.clone();
+        #[allow(clippy::cast_possible_wrap)]
+        let timeout_at = worker_cfg
+            .timeout_seconds
+            .map(|seconds| task.created_at + chrono::Duration::seconds(seconds as i64));
+        chain_state.wait_state = Some(WaitState::Worker {
+            step_index: step_idx,
+            task_id: task.task_id.clone(),
+            queue: worker_cfg.queue.clone(),
+            timeout_at,
+        });
+        chain_state.status = ChainStatus::WaitingWorker;
+        chain_state.updated_at = now;
+        self.persist_chain_state(chain_key, chain_state, None)
+            .await?;
+        self.append_execution_history(
+            namespace,
+            tenant,
+            chain_id,
+            ExecutionEventType::TaskEnqueued {
+                step_name: step_config.name.clone(),
+                task_id: task_id.clone(),
+                queue: worker_cfg.queue.clone(),
+            },
+            None,
+        )
+        .await;
+        let wake = (!task.status.is_active())
+            .then_some(now.timestamp_millis())
+            .or_else(|| Self::park_wake_at_ms(timeout_at, chain_state.expires_at));
+        if let Some(wake) = wake {
+            self.state.index_chain_ready(pending_key, wake).await?;
+        }
+        debug!(
+            chain_id = %chain_id,
+            %task_id,
+            step = %step_config.name,
+            "adopted interrupted worker-task admission"
+        );
+        Ok(true)
+    }
+
+    /// Enqueue a new worker task for the step and park the chain in `WaitingWorker`.
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_new_worker_step(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_key: &StateKey,
+        pending_key: &StateKey,
+        step_idx: usize,
+        step_config: &ChainStepConfig,
+        chain_config: &ChainConfig,
+        worker_cfg: &acteon_core::WorkerStepConfig,
+        action_type: String,
+        chain_state: &mut ChainState,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), GatewayError> {
+        let payload = crate::chain::resolve_template(
+            &step_config.payload_template,
+            &chain_state.origin_action,
+            &chain_state.step_results,
+            &chain_config.steps,
+            chain_id,
+            step_idx,
+            &chain_state.execution_path,
+            &chain_state.parallel_sub_results,
+        );
+        let task = acteon_core::WorkerTask::new_at(
+            namespace,
+            tenant,
+            &worker_cfg.queue,
+            action_type,
+            payload,
+            self.clock.now(),
+        )
+        .with_max_attempts(
+            worker_cfg
+                .max_attempts
+                .unwrap_or(acteon_core::DEFAULT_TASK_MAX_ATTEMPTS),
+        )
+        .for_chain_step(chain_id, step_idx, &step_config.name);
+        let task_id = task.task_id.clone();
+        self.enqueue_worker_task(task).await?;
+
+        #[allow(clippy::cast_possible_wrap)]
+        let timeout_at = worker_cfg
+            .timeout_seconds
+            .map(|s| now + chrono::Duration::seconds(s as i64));
+        chain_state.wait_state = Some(WaitState::Worker {
+            step_index: step_idx,
+            task_id: task_id.clone(),
+            queue: worker_cfg.queue.clone(),
+            timeout_at,
+        });
+        chain_state.status = ChainStatus::WaitingWorker;
+        chain_state.updated_at = now;
+        self.persist_chain_state(chain_key, chain_state, None)
+            .await?;
+        self.append_execution_history(
+            namespace,
+            tenant,
+            chain_id,
+            ExecutionEventType::TaskEnqueued {
+                step_name: step_config.name.clone(),
+                task_id,
+                queue: worker_cfg.queue.clone(),
+            },
+            None,
+        )
+        .await;
+        if let Some(wake) = Self::park_wake_at_ms(timeout_at, chain_state.expires_at) {
+            self.state.index_chain_ready(pending_key, wake).await?;
+        }
+        debug!(
+            chain_id = %chain_id,
+            step = %step_config.name,
+            queue = %worker_cfg.queue,
+            "worker task enqueued; chain waiting"
+        );
         Ok(())
     }
 
