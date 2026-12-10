@@ -136,7 +136,6 @@ pub struct DurableDispatchResponse {
         (status = 500, description = "Internal server error", body = ErrorResponse)
     )
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn dispatch(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -163,7 +162,6 @@ pub async fn dispatch(
     .await
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) async fn dispatch_observed(
     input: DispatchInput,
     observer: Option<&dyn DispatchObserver>,
@@ -182,189 +180,30 @@ pub(super) async fn dispatch_observed(
             "recovery requires ordinary effectful dispatch".into(),
         ));
     }
-    let action = request.into_action(&context);
+    let mut action = request.into_action(&context);
     let permits = match execution_permits(
         &headers,
         state.execution_authority.is_some(),
         !query.dry_run,
     ) {
         Ok(permits) => permits,
-        Err(error) => {
-            return Ok((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!(ErrorResponse { error })),
-            ));
-        }
+        Err(error) => return Ok(error_json(StatusCode::BAD_REQUEST, error)),
     };
-    if let Some(runtime) = &state.execution_authority {
-        if query.durable {
-            return Ok((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!(ErrorResponse {
-                    error: "governed durable receipt integration is not yet installed".into(),
-                })),
-            ));
-        }
-        let Some(axum::Extension(proof)) = &authentication else {
-            return Err(ServerError::Unauthorized(
-                "private execution authentication is required".into(),
-            ));
-        };
-        runtime.verify_request(&action, proof).await.map_err(|_| {
-            ServerError::Forbidden("execution scope is not currently authorized".into())
-        })?;
-    }
-    // Check role permission.
-    if !identity.role.has_permission(Permission::Dispatch) {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!(ErrorResponse {
-                error:
-                    "insufficient permissions: dispatch requires admin, operator, or executor role"
-                        .into(),
-            })),
-        ));
-    }
 
-    // Check grant-level authorization.
-    if !identity.is_authorized(
-        &action.tenant,
-        &action.namespace,
-        &action.provider,
-        &action.action_type,
-    ) {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!(ErrorResponse {
-                error: format!(
-                    "forbidden: no grant covers tenant={}, namespace={}, provider={}, action={}",
-                    action.tenant, action.namespace, action.provider, action.action_type
-                ),
-            })),
-        ));
-    }
-
-    if query.durable
-        && (query.dry_run
-            || action
-                .dedup_key
-                .as_deref()
-                .is_none_or(|key| key.trim().is_empty()))
+    if let Some(rejection) =
+        authorize_dispatch(&state, &identity, &action, &query, authentication.as_ref()).await?
     {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!(ErrorResponse {
-                error: "durable dispatch requires a dedup_key and cannot combine with dry_run"
-                    .into(),
-            })),
-        ));
+        return Ok(rejection);
     }
 
-    // Verify action signature if signing is enabled. Every branch
-    // (pass, reject, allow-unsigned) bumps a gateway metric so
-    // operators can alert on a spike in invalid/unknown/scope-denied
-    // signatures post-rotation. Metric bumps hit `state.metrics`
-    // directly through shared atomic counters.
-    if let Some(ref verifier) = state.signature_verifier {
-        let outcome = verifier.verify_action(&action);
-        outcome.record_metric(&state.metrics);
-        // Rejection paths (and InternalError) emit a structured
-        // tracing::warn with the full variant + signer + kid + scope
-        // context. The HTTP body, by contrast, deliberately returns a
-        // uniform "signature verification failed for signer X"
-        // message so a probing caller can't tell UnknownSigner apart
-        // from InvalidSignature.
-        outcome.log_rejection();
-        if let Some(msg) = outcome.internal_error_message() {
-            return Ok((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!(ErrorResponse { error: msg })),
-            ));
-        }
-        if let Some(err) = outcome.error_message() {
-            return Ok((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!(ErrorResponse { error: err })),
-            ));
-        }
+    if let Some(rejection) = verify_dispatch_signature(&state, &action) {
+        return Ok(rejection);
     }
 
-    // Replay protection: reject if this action ID has already been dispatched.
-    // Uses check_and_set (atomic set-if-not-exists) to close the race window
-    // between checking and marking. Returns false if the key already existed.
-    // Replay protection is independent of signing — this path increments
-    // `replay_rejected`, not any `signing_*` counter.
-    if let Some((true, ttl)) = state.replay_protection {
-        let gw = state.gateway.as_ref();
-        let replay_key = acteon_state::StateKey::new(
-            action.namespace.clone(),
-            action.tenant.clone(),
-            acteon_state::KeyKind::Custom("action_replay".into()),
-            action.id.to_string(),
-        );
-        let marker = if let Some(runtime) = &state.execution_authority {
-            runtime
-                .request_marker(&action, &authentication.as_ref().unwrap().0, &permits)
-                .map_err(|_| {
-                    ServerError::Forbidden("execution request binding unavailable".into())
-                })?
-        } else if query.durable {
-            use sha2::{Digest, Sha256};
-            format!(
-                "durable:{}",
-                hex::encode(Sha256::digest(
-                    action.dedup_key.as_deref().unwrap().as_bytes()
-                ))
-            )
-        } else {
-            "1".into()
-        };
-        // Governed dispatch reserves ownership at final-work admission, after
-        // permit validation. Here only reject an already established conflict.
-        let claimed = if state.execution_authority.is_some() {
-            gw.state_store()
-                .get(&replay_key)
-                .await
-                .map(|value| value.is_none())
-        } else {
-            gw.state_store()
-                .check_and_set(
-                    &replay_key,
-                    &marker,
-                    Some(std::time::Duration::from_secs(ttl)),
-                )
-                .await
-        };
-        if state.execution_authority.is_some() && claimed.is_err() {
-            return Err(ServerError::Config(
-                "governed replay protection unavailable".into(),
-            ));
-        }
-        if matches!(claimed, Ok(false))
-            && !((query.durable || state.execution_authority.is_some())
-                && gw
-                    .state_store()
-                    .get(&replay_key)
-                    .await
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(marker.as_str()))
-        {
-            // Already existed — replay detected.
-
-            state.metrics.increment_replay_rejected();
-            return Ok((
-                StatusCode::CONFLICT,
-                Json(serde_json::json!(ErrorResponse {
-                    error: format!(
-                        "replay rejected: action ID '{}' has already been dispatched",
-                        action.id
-                    ),
-                })),
-            ));
-        }
-        // Ok(true) = fresh ID claimed; Err(_) = state store unavailable, fail open.
+    if let Some(rejection) =
+        check_dispatch_replay(&state, &action, &query, authentication.as_ref(), &permits).await?
+    {
+        return Ok(rejection);
     }
 
     // Check per-tenant rate limit if enabled (skip for dry-run).
@@ -386,7 +225,6 @@ pub(super) async fn dispatch_observed(
     })?;
 
     let caller = identity.to_caller();
-    let mut action = action;
     action.trace_context = super::trace_context::capture_trace_context();
 
     if let Some(observer) = observer
@@ -397,52 +235,9 @@ pub(super) async fn dispatch_observed(
 
     let gw = state.gateway.as_ref();
     if query.durable {
-        use acteon_gateway::{
-            DispatchAdmissionConfig, DispatchAdmissionError, DispatchReceiptStatus,
-        };
-        return match Box::pin(gw.dispatch_durable(
-            action,
-            Some(&caller),
-            DispatchAdmissionConfig::default(),
-        ))
-        .await
-        {
-            Ok(result) => {
-                let status = match &result.receipt.status {
-                    DispatchReceiptStatus::Completed { .. } => StatusCode::OK,
-                    DispatchReceiptStatus::ReconciliationRequired => StatusCode::CONFLICT,
-                    _ => StatusCode::ACCEPTED,
-                };
-                Ok((status, Json(serde_json::json!(result))))
-            }
-            Err(error) => {
-                let (status, message) = match error {
-                    DispatchAdmissionError::RequestConflict => (
-                        StatusCode::CONFLICT,
-                        "idempotency key conflicts with original request",
-                    ),
-                    DispatchAdmissionError::Conflict | DispatchAdmissionError::LeaseLost => (
-                        StatusCode::CONFLICT,
-                        "dispatch receipt changed; retry to inspect its current state",
-                    ),
-                    DispatchAdmissionError::Invalid(_) => (
-                        StatusCode::BAD_REQUEST,
-                        "invalid durable dispatch request or receipt",
-                    ),
-                    _ => (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "durable dispatch failed; retry with the same key to inspect its receipt",
-                    ),
-                };
-                Ok((
-                    status,
-                    Json(serde_json::json!(ErrorResponse {
-                        error: message.into()
-                    })),
-                ))
-            }
-        };
+        return Ok(dispatch_durable_http(gw, action, &caller).await);
     }
+
     let result = if query.dry_run {
         gw.dispatch_dry_run(action, Some(&caller)).await
     } else if let Some(runtime) = &state.execution_authority {
@@ -465,16 +260,208 @@ pub(super) async fn dispatch_observed(
 
     let response = match result {
         Ok(outcome) => (StatusCode::OK, Json(serde_json::json!(outcome))),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!(ErrorResponse {
-                error: e.to_string()
-            })),
-        ),
+        Err(e) => error_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     match observer {
         Some(observer) => observer.after_dispatch(response).await,
         None => Ok(response),
+    }
+}
+
+fn error_json(status: StatusCode, error: String) -> DispatchHttpResponse {
+    (status, Json(serde_json::json!(ErrorResponse { error })))
+}
+
+async fn authorize_dispatch(
+    state: &AppState,
+    identity: &CallerIdentity,
+    action: &Action,
+    query: &DispatchQuery,
+    authentication: Option<
+        &axum::Extension<crate::auth::projection::AuthenticatedExecutionConfiguration>,
+    >,
+) -> Result<Option<DispatchHttpResponse>, ServerError> {
+    if let Some(runtime) = &state.execution_authority {
+        if query.durable {
+            return Ok(Some(error_json(
+                StatusCode::BAD_REQUEST,
+                "governed durable receipt integration is not yet installed".into(),
+            )));
+        }
+        let Some(axum::Extension(proof)) = authentication else {
+            return Err(ServerError::Unauthorized(
+                "private execution authentication is required".into(),
+            ));
+        };
+        runtime.verify_request(action, proof).await.map_err(|_| {
+            ServerError::Forbidden("execution scope is not currently authorized".into())
+        })?;
+    }
+    if !identity.role.has_permission(Permission::Dispatch) {
+        return Ok(Some(error_json(
+            StatusCode::FORBIDDEN,
+            "insufficient permissions: dispatch requires admin, operator, or executor role".into(),
+        )));
+    }
+    if !identity.is_authorized(
+        &action.tenant,
+        &action.namespace,
+        &action.provider,
+        &action.action_type,
+    ) {
+        return Ok(Some(error_json(
+            StatusCode::FORBIDDEN,
+            format!(
+                "forbidden: no grant covers tenant={}, namespace={}, provider={}, action={}",
+                action.tenant, action.namespace, action.provider, action.action_type
+            ),
+        )));
+    }
+    if query.durable
+        && (query.dry_run
+            || action
+                .dedup_key
+                .as_deref()
+                .is_none_or(|key| key.trim().is_empty()))
+    {
+        return Ok(Some(error_json(
+            StatusCode::BAD_REQUEST,
+            "durable dispatch requires a dedup_key and cannot combine with dry_run".into(),
+        )));
+    }
+    Ok(None)
+}
+
+fn verify_dispatch_signature(state: &AppState, action: &Action) -> Option<DispatchHttpResponse> {
+    let verifier = state.signature_verifier.as_ref()?;
+    let outcome = verifier.verify_action(action);
+    outcome.record_metric(&state.metrics);
+    outcome.log_rejection();
+    if let Some(msg) = outcome.internal_error_message() {
+        return Some(error_json(StatusCode::INTERNAL_SERVER_ERROR, msg));
+    }
+    if let Some(err) = outcome.error_message() {
+        return Some(error_json(StatusCode::BAD_REQUEST, err));
+    }
+    None
+}
+
+async fn check_dispatch_replay(
+    state: &AppState,
+    action: &Action,
+    query: &DispatchQuery,
+    authentication: Option<
+        &axum::Extension<crate::auth::projection::AuthenticatedExecutionConfiguration>,
+    >,
+    permits: &[acteon_governance::permit::PermitReference],
+) -> Result<Option<DispatchHttpResponse>, ServerError> {
+    let Some((true, ttl)) = state.replay_protection else {
+        return Ok(None);
+    };
+    let gw = state.gateway.as_ref();
+    let replay_key = acteon_state::StateKey::new(
+        action.namespace.clone(),
+        action.tenant.clone(),
+        acteon_state::KeyKind::Custom("action_replay".into()),
+        action.id.to_string(),
+    );
+    let marker = if let Some(runtime) = &state.execution_authority {
+        runtime
+            .request_marker(action, &authentication.unwrap().0, permits)
+            .map_err(|_| ServerError::Forbidden("execution request binding unavailable".into()))?
+    } else if query.durable {
+        use sha2::{Digest, Sha256};
+        format!(
+            "durable:{}",
+            hex::encode(Sha256::digest(
+                action.dedup_key.as_deref().unwrap().as_bytes()
+            ))
+        )
+    } else {
+        "1".into()
+    };
+    // Governed dispatch reserves ownership at final-work admission, after
+    // permit validation. Here only reject an already established conflict.
+    let claimed = if state.execution_authority.is_some() {
+        gw.state_store()
+            .get(&replay_key)
+            .await
+            .map(|value| value.is_none())
+    } else {
+        gw.state_store()
+            .check_and_set(
+                &replay_key,
+                &marker,
+                Some(std::time::Duration::from_secs(ttl)),
+            )
+            .await
+    };
+    if state.execution_authority.is_some() && claimed.is_err() {
+        return Err(ServerError::Config(
+            "governed replay protection unavailable".into(),
+        ));
+    }
+    if matches!(claimed, Ok(false))
+        && !((query.durable || state.execution_authority.is_some())
+            && gw
+                .state_store()
+                .get(&replay_key)
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(marker.as_str()))
+    {
+        state.metrics.increment_replay_rejected();
+        return Ok(Some(error_json(
+            StatusCode::CONFLICT,
+            format!(
+                "replay rejected: action ID '{}' has already been dispatched",
+                action.id
+            ),
+        )));
+    }
+    Ok(None)
+}
+
+async fn dispatch_durable_http(
+    gw: &acteon_gateway::Gateway,
+    action: Action,
+    caller: &acteon_core::Caller,
+) -> DispatchHttpResponse {
+    use acteon_gateway::{DispatchAdmissionConfig, DispatchAdmissionError, DispatchReceiptStatus};
+    match Box::pin(gw.dispatch_durable(action, Some(caller), DispatchAdmissionConfig::default()))
+        .await
+    {
+        Ok(result) => {
+            let status = match &result.receipt.status {
+                DispatchReceiptStatus::Completed { .. } => StatusCode::OK,
+                DispatchReceiptStatus::ReconciliationRequired => StatusCode::CONFLICT,
+                _ => StatusCode::ACCEPTED,
+            };
+            (status, Json(serde_json::json!(result)))
+        }
+        Err(error) => {
+            let (status, message) = match error {
+                DispatchAdmissionError::RequestConflict => (
+                    StatusCode::CONFLICT,
+                    "idempotency key conflicts with original request",
+                ),
+                DispatchAdmissionError::Conflict | DispatchAdmissionError::LeaseLost => (
+                    StatusCode::CONFLICT,
+                    "dispatch receipt changed; retry to inspect its current state",
+                ),
+                DispatchAdmissionError::Invalid(_) => (
+                    StatusCode::BAD_REQUEST,
+                    "invalid durable dispatch request or receipt",
+                ),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "durable dispatch failed; retry with the same key to inspect its receipt",
+                ),
+            };
+            error_json(status, message.into())
+        }
     }
 }
 
