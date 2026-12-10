@@ -432,6 +432,150 @@ pub async fn delete_topic(
     }
 }
 
+/// Resolve the topic name, validate publish headers, cross-check explicit
+/// namespace/tenant fields, and authorize the caller for `BusOp::Publish`.
+#[cfg(feature = "bus")]
+fn validate_and_authorize_publish(
+    req: &PublishRequest,
+    identity: &CallerIdentity,
+) -> Result<(String, String, String), axum::response::Response> {
+    let topic_name = resolve_topic_name(req).map_err(|msg| {
+        (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg })).into_response()
+    })?;
+
+    // Reject oversized header sets before doing anything else; a
+    // misbehaving caller could otherwise saturate the producer's
+    // memory or trip Kafka's `message.max.bytes` ceiling.
+    validate_user_headers(&req.headers)?;
+
+    // Reject reserved `acteon.*` headers explicitly so callers see a
+    // 400 instead of having the header silently dropped by
+    // `BusMessage::with_header`.
+    if let Some(reserved) = req.headers.keys().find(|k| k.starts_with("acteon.")) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!(
+                    "header '{reserved}' uses the reserved 'acteon.' prefix; those are set by the server"
+                ),
+            }),
+        )
+            .into_response());
+    }
+
+    // Parse the Kafka name once — we need the tenant + namespace for
+    // authorization and for the state-store governance lookup.
+    let (ns, tenant, _leaf) = parse_kafka_name(&topic_name).map_err(|msg| {
+        (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg })).into_response()
+    })?;
+
+    // If the caller supplied an explicit (namespace, tenant, name)
+    // triple, cross-check against the resolved topic so a caller
+    // can't set one in `topic` and another in the triple to sneak
+    // past tenant scoping.
+    if let (Some(rn), Some(rt)) = (&req.namespace, &req.tenant)
+        && (rn != ns || rt != tenant)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "namespace/tenant mismatch between 'topic' and explicit fields".to_string(),
+            }),
+        )
+            .into_response());
+    }
+
+    // Tenant scoping: require the caller's grant to cover this
+    // topic's (tenant, namespace).
+    authorize_bus_op(identity, tenant, ns, BusOp::Publish)?;
+
+    Ok((topic_name.clone(), ns.to_owned(), tenant.to_owned()))
+}
+
+/// Governance: require that the topic is registered in state before handing
+/// messages to the bus backend.
+#[cfg(feature = "bus")]
+async fn load_registered_topic(
+    state: &AppState,
+    ns: &str,
+    tenant: &str,
+    topic_name: &str,
+) -> Result<Topic, axum::response::Response> {
+    let topic_key = StateKey::new(ns, tenant, KeyKind::BusTopic, topic_name);
+    match state.gateway.state_store().get(&topic_key).await {
+        Ok(Some(raw)) => serde_json::from_str::<Topic>(&raw).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("corrupt topic record for {topic_name}: {e}"),
+                }),
+            )
+                .into_response()
+        }),
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!(
+                    "topic {topic_name} is not registered in Acteon; create it with POST /v1/bus/topics first"
+                ),
+            }),
+        )
+            .into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()),
+    }
+}
+
+/// Validate `payload` against the topic's bound schema, if one is configured.
+#[cfg(feature = "bus")]
+async fn validate_publish_schema(
+    state: &AppState,
+    topic: &Topic,
+    payload: &serde_json::Value,
+) -> Result<(), axum::response::Response> {
+    let (Some(subject), Some(version)) = (&topic.schema_subject, topic.schema_version) else {
+        return Ok(());
+    };
+    ensure_schema_in_validator(state, &topic.namespace, &topic.tenant, subject, version).await?;
+    match state.bus_schema_validator.validate(
+        &topic.namespace,
+        &topic.tenant,
+        subject,
+        version,
+        payload,
+    ) {
+        Ok(()) => Ok(()),
+        Err(acteon_bus::SchemaValidatorError::InvalidPayload(issues)) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(SchemaValidationErrorResponse {
+                error: format!("payload does not match schema '{subject}' v{version}"),
+                subject: subject.clone(),
+                version,
+                issues: issues
+                    .into_iter()
+                    .map(|i| SchemaValidationIssueDto {
+                        path: i.path,
+                        message: i.message,
+                    })
+                    .collect(),
+            }),
+        )
+            .into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()),
+    }
+}
+
 #[utoipa::path(
     post,
     path = "/v1/bus/publish",
@@ -444,7 +588,6 @@ pub async fn delete_topic(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn publish(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -455,163 +598,18 @@ pub async fn publish(
         let Some(backend) = state.bus_backend.as_ref() else {
             return service_unavailable("bus feature not enabled");
         };
-        let topic_name = match resolve_topic_name(&req) {
-            Ok(n) => n,
-            Err(msg) => {
-                return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg }))
-                    .into_response();
-            }
+        let (topic_name, ns, tenant) = match validate_and_authorize_publish(&req, &identity) {
+            Ok(v) => v,
+            Err(resp) => return resp,
         };
-        // Reject oversized header sets before doing anything else; a
-        // misbehaving caller could otherwise saturate the producer's
-        // memory or trip Kafka's `message.max.bytes` ceiling.
-        if let Err(resp) = validate_user_headers(&req.headers) {
+        let topic = match load_registered_topic(&state, &ns, &tenant, &topic_name).await {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        };
+        if let Err(resp) = validate_publish_schema(&state, &topic, &req.payload).await {
             return resp;
         }
-        // Reject reserved `acteon.*` headers explicitly so callers see a
-        // 400 instead of having the header silently dropped by
-        // `BusMessage::with_header`. Silent stripping caused a
-        // frustrating debugging experience in the review.
-        if let Some(reserved) = req.headers.keys().find(|k| k.starts_with("acteon.")) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!(
-                        "header '{reserved}' uses the reserved 'acteon.' prefix; those are set by the server"
-                    ),
-                }),
-            )
-                .into_response();
-        }
-        // Parse the Kafka name once — we need the tenant + namespace for
-        // authorization and for the state-store governance lookup.
-        let (ns, tenant, _leaf) = match parse_kafka_name(&topic_name) {
-            Ok(p) => p,
-            Err(msg) => {
-                return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg }))
-                    .into_response();
-            }
-        };
-        // If the caller supplied an explicit (namespace, tenant, name)
-        // triple, cross-check against the resolved topic so a caller
-        // can't set one in `topic` and another in the triple to sneak
-        // past tenant scoping.
-        if let (Some(rn), Some(rt)) = (&req.namespace, &req.tenant)
-            && (rn != ns || rt != tenant)
-        {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: "namespace/tenant mismatch between 'topic' and explicit fields"
-                        .to_string(),
-                }),
-            )
-                .into_response();
-        }
-        // Tenant scoping: require the caller's grant to cover this
-        // topic's (tenant, namespace). Without this, a valid caller
-        // could publish to any tenant's topic by naming it explicitly.
-        if let Err(resp) = authorize_bus_op(&identity, tenant, ns, BusOp::Publish) {
-            return resp;
-        }
-        // Governance: the publish edge is Acteon's control plane. Require
-        // that the topic is registered in state *before* we hand the
-        // message to Kafka. Without this check a client could bypass
-        // Acteon entirely when the broker has `auto.create.topics.enable`
-        // — Phase 3 schema validation would have no hook either.
-        let topic_key = StateKey::new(ns, tenant, KeyKind::BusTopic, &topic_name);
-        let topic: Topic = {
-            let gw = state.gateway.as_ref();
-            match gw.state_store().get(&topic_key).await {
-                Ok(Some(raw)) => match serde_json::from_str::<Topic>(&raw) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(ErrorResponse {
-                                error: format!("corrupt topic record for {topic_name}: {e}"),
-                            }),
-                        )
-                            .into_response();
-                    }
-                },
-                Ok(None) => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "topic {topic_name} is not registered in Acteon; create it with POST /v1/bus/topics first"
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            error: e.to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
-        };
-        // Phase 3: if the topic is bound to a schema, validate the
-        // payload before we hand it to Kafka. A bound topic with a
-        // missing compiled validator is a server bug — log it and fall
-        // through rather than blocking publish on a cold cache, since
-        // the state row is the source of truth and we re-hydrate on
-        // startup via `ensure_schema_in_validator` below.
-        if let (Some(subject), Some(version)) = (&topic.schema_subject, topic.schema_version) {
-            if let Err(resp) = ensure_schema_in_validator(
-                &state,
-                &topic.namespace,
-                &topic.tenant,
-                subject,
-                version,
-            )
-            .await
-            {
-                return resp;
-            }
-            match state.bus_schema_validator.validate(
-                &topic.namespace,
-                &topic.tenant,
-                subject,
-                version,
-                &req.payload,
-            ) {
-                Ok(()) => {}
-                Err(acteon_bus::SchemaValidatorError::InvalidPayload(issues)) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(SchemaValidationErrorResponse {
-                            error: format!("payload does not match schema '{subject}' v{version}"),
-                            subject: subject.clone(),
-                            version,
-                            issues: issues
-                                .into_iter()
-                                .map(|i| SchemaValidationIssueDto {
-                                    path: i.path,
-                                    message: i.message,
-                                })
-                                .collect(),
-                        }),
-                    )
-                        .into_response();
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            error: e.to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
-        }
+
         let mut msg = acteon_bus::BusMessage::new(topic_name.clone(), req.payload.clone());
         if let Some(k) = req.key.clone() {
             msg = msg.with_key(k);
