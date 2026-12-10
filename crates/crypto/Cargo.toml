@@ -10,7 +10,7 @@ rust-version.workspace = true
 [features]
 default = ["pqc"]
 pqc = ["dep:aws-lc-rs"]
-tls = ["dep:rustls", "dep:rustls-pemfile", "dep:webpki-roots", "dep:reqwest", "dep:hmac", "dep:sha2"]
+tls = ["dep:rustls", "dep:webpki-roots", "dep:reqwest", "dep:hmac", "dep:sha2"]
 signing = ["dep:ed25519-dalek", "dep:rand_core", "dep:aws-lc-rs"]
 
 [dependencies]
@@ -25,7 +25,6 @@ rand_core = { workspace = true, optional = true }
 regex = { workspace = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
-rustls-pemfile = { workspace = true, optional = true }
 secrecy = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

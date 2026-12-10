@@ -8,6 +8,7 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use thiserror::Error;
 
@@ -49,11 +50,11 @@ pub fn load_certs(path: impl AsRef<Path>) -> Result<Vec<CertificateDer<'static>>
     })?;
     let mut reader = BufReader::new(file);
 
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| TlsError::FileRead {
             path: path.display().to_string(),
-            source: e,
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
         })?;
 
     if certs.is_empty() {
@@ -74,22 +75,17 @@ pub fn load_private_key(path: impl AsRef<Path>) -> Result<PrivateKeyDer<'static>
     })?;
     let mut reader = BufReader::new(file);
 
-    for item in rustls_pemfile::read_all(&mut reader) {
-        match item {
-            Ok(rustls_pemfile::Item::Pkcs1Key(key)) => return Ok(PrivateKeyDer::Pkcs1(key)),
-            Ok(rustls_pemfile::Item::Pkcs8Key(key)) => return Ok(PrivateKeyDer::Pkcs8(key)),
-            Ok(rustls_pemfile::Item::Sec1Key(key)) => return Ok(PrivateKeyDer::Sec1(key)),
-            Ok(_) => {}
-            Err(e) => {
-                return Err(TlsError::FileRead {
-                    path: path.display().to_string(),
-                    source: e,
-                });
-            }
-        }
-    }
-
-    Err(TlsError::NoPrivateKey(path.display().to_string()))
+    PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| match e {
+        pem::Error::NoItemsFound => TlsError::NoPrivateKey(path.display().to_string()),
+        pem::Error::Io(source) => TlsError::FileRead {
+            path: path.display().to_string(),
+            source,
+        },
+        other => TlsError::FileRead {
+            path: path.display().to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, other),
+        },
+    })
 }
 
 /// Minimum TLS protocol version.
@@ -472,8 +468,7 @@ impl LoadedTlsClientConfig {
     fn build_rustls_config(&self) -> Result<rustls::ClientConfig, TlsError> {
         let mut root_store = rustls::RootCertStore::empty();
         if let Some(pem) = &self.ca_pem {
-            let mut reader = std::io::BufReader::new(pem.as_slice());
-            let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+            let certs: Vec<_> = CertificateDer::pem_slice_iter(pem)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| TlsError::ReqwestBuild(format!("invalid CA bundle: {e}")))?;
             if certs.is_empty() {
@@ -498,16 +493,15 @@ impl LoadedTlsClientConfig {
             .with_root_certificates(root_store);
 
         let mut config = if let Some(pem) = &self.identity_pem {
-            let mut cert_reader = std::io::BufReader::new(pem.as_slice());
-            let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+            let certs: Vec<_> = CertificateDer::pem_slice_iter(pem)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| TlsError::ReqwestBuild(format!("invalid client cert: {e}")))?;
-            let mut key_reader = std::io::BufReader::new(pem.as_slice());
-            let key = rustls_pemfile::private_key(&mut key_reader)
-                .map_err(|e| TlsError::ReqwestBuild(format!("invalid client key: {e}")))?
-                .ok_or_else(|| {
+            let key = PrivateKeyDer::from_pem_slice(pem).map_err(|e| match e {
+                pem::Error::NoItemsFound => {
                     TlsError::ReqwestBuild("client identity missing private key".into())
-                })?;
+                }
+                other => TlsError::ReqwestBuild(format!("invalid client key: {other}")),
+            })?;
             builder
                 .with_client_auth_cert(certs, key)
                 .map_err(|e| TlsError::ReqwestBuild(format!("invalid client identity: {e}")))?
