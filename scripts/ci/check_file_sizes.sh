@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Guardrail: fail if any non-generated production source file exceeds MAX_LINES.
 # Prevents monoliths from re-emerging after the workspace refactoring campaign.
-MAX_LINES="${MAX_LINES:-2000}"
+MAX_LINES="${MAX_LINES:-1500}"
 
 violations=0
 checked=0
