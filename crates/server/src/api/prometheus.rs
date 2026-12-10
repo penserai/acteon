@@ -163,295 +163,274 @@ pub async fn prometheus_alert_rules(State(state): State<AppState>) -> impl IntoR
 ///
 /// Extracted from the handler so it can be unit tested without `AppState`
 /// or an async runtime.
-#[allow(clippy::too_many_lines)]
 fn render_snapshot(snap: &MetricsSnapshot) -> String {
     let mut buf = String::with_capacity(4096);
+    render_dispatch_and_workflow_counters(&mut buf, snap);
+    render_resilience_and_recurring_metrics(&mut buf, snap);
+    render_governance_and_security_counters(&mut buf, snap);
+    buf
+}
 
-    // -- Gateway dispatch counters --
-    write_counter(
-        &mut buf,
-        "acteon_actions_dispatched_total",
-        "Total number of actions dispatched to the gateway.",
-        snap.dispatched,
+fn render_dispatch_and_workflow_counters(buf: &mut String, snap: &MetricsSnapshot) {
+    write_counters(
+        buf,
+        &[
+            // -- Gateway dispatch counters --
+            (
+                "acteon_actions_dispatched_total",
+                "Total number of actions dispatched to the gateway.",
+                snap.dispatched,
+            ),
+            (
+                "acteon_actions_executed_total",
+                "Actions successfully executed by a provider.",
+                snap.executed,
+            ),
+            (
+                "acteon_actions_deduplicated_total",
+                "Actions skipped as already processed (deduplication).",
+                snap.deduplicated,
+            ),
+            (
+                "acteon_actions_suppressed_total",
+                "Actions suppressed by a matching rule.",
+                snap.suppressed,
+            ),
+            (
+                "acteon_actions_silenced_total",
+                "Actions silenced by a matching silence (label-pattern mute).",
+                snap.silenced,
+            ),
+            (
+                "acteon_actions_muted_total",
+                "Actions muted by a referenced time interval (mute or inactive active window).",
+                snap.muted,
+            ),
+            (
+                "acteon_actions_rerouted_total",
+                "Actions rerouted to a different provider.",
+                snap.rerouted,
+            ),
+            (
+                "acteon_actions_throttled_total",
+                "Actions rejected due to rate limiting.",
+                snap.throttled,
+            ),
+            (
+                "acteon_actions_failed_total",
+                "Actions that failed after all retries.",
+                snap.failed,
+            ),
+            (
+                "acteon_actions_pending_approval_total",
+                "Actions sent to human approval workflow.",
+                snap.pending_approval,
+            ),
+            (
+                "acteon_actions_scheduled_total",
+                "Actions scheduled for delayed execution.",
+                snap.scheduled,
+            ),
+            // -- LLM guardrail counters --
+            (
+                "acteon_llm_guardrail_allowed_total",
+                "Actions approved by the LLM guardrail.",
+                snap.llm_guardrail_allowed,
+            ),
+            (
+                "acteon_llm_guardrail_denied_total",
+                "Actions blocked by the LLM guardrail.",
+                snap.llm_guardrail_denied,
+            ),
+            (
+                "acteon_llm_guardrail_errors_total",
+                "LLM guardrail evaluation errors.",
+                snap.llm_guardrail_errors,
+            ),
+            // -- Chain (workflow) counters --
+            (
+                "acteon_chains_started_total",
+                "Task chains initiated.",
+                snap.chains_started,
+            ),
+            (
+                "acteon_chains_completed_total",
+                "Task chains completed successfully.",
+                snap.chains_completed,
+            ),
+            (
+                "acteon_chains_failed_total",
+                "Task chains that failed.",
+                snap.chains_failed,
+            ),
+            (
+                "acteon_chains_cancelled_total",
+                "Task chains cancelled.",
+                snap.chains_cancelled,
+            ),
+        ],
     );
-    write_counter(
-        &mut buf,
-        "acteon_actions_executed_total",
-        "Actions successfully executed by a provider.",
-        snap.executed,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_actions_deduplicated_total",
-        "Actions skipped as already processed (deduplication).",
-        snap.deduplicated,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_actions_suppressed_total",
-        "Actions suppressed by a matching rule.",
-        snap.suppressed,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_actions_silenced_total",
-        "Actions silenced by a matching silence (label-pattern mute).",
-        snap.silenced,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_actions_muted_total",
-        "Actions muted by a referenced time interval (mute or inactive active window).",
-        snap.muted,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_actions_rerouted_total",
-        "Actions rerouted to a different provider.",
-        snap.rerouted,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_actions_throttled_total",
-        "Actions rejected due to rate limiting.",
-        snap.throttled,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_actions_failed_total",
-        "Actions that failed after all retries.",
-        snap.failed,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_actions_pending_approval_total",
-        "Actions sent to human approval workflow.",
-        snap.pending_approval,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_actions_scheduled_total",
-        "Actions scheduled for delayed execution.",
-        snap.scheduled,
+}
+
+fn render_resilience_and_recurring_metrics(buf: &mut String, snap: &MetricsSnapshot) {
+    write_counters(
+        buf,
+        &[
+            // -- Circuit breaker counters --
+            (
+                "acteon_circuit_open_total",
+                "Actions rejected because the provider circuit breaker was open.",
+                snap.circuit_open,
+            ),
+            (
+                "acteon_circuit_transitions_total",
+                "Circuit breaker state transitions (any direction).",
+                snap.circuit_transitions,
+            ),
+            (
+                "acteon_circuit_fallbacks_total",
+                "Actions rerouted to a fallback provider due to an open circuit.",
+                snap.circuit_fallbacks,
+            ),
+            // -- Recurring action counters --
+            (
+                "acteon_recurring_dispatched_total",
+                "Recurring actions successfully dispatched.",
+                snap.recurring_dispatched,
+            ),
+            (
+                "acteon_recurring_events_emitted_total",
+                "Recurring occurrences the worker handed off to the dispatch consumer.",
+                snap.recurring_events_emitted,
+            ),
+            (
+                "acteon_recurring_errors_total",
+                "Recurring action dispatch errors.",
+                snap.recurring_errors,
+            ),
+            (
+                "acteon_recurring_skipped_total",
+                "Recurring actions skipped (disabled, expired, etc.).",
+                snap.recurring_skipped,
+            ),
+        ],
     );
 
-    // -- LLM guardrail counters --
-    write_counter(
-        &mut buf,
-        "acteon_llm_guardrail_allowed_total",
-        "Actions approved by the LLM guardrail.",
-        snap.llm_guardrail_allowed,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_llm_guardrail_denied_total",
-        "Actions blocked by the LLM guardrail.",
-        snap.llm_guardrail_denied,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_llm_guardrail_errors_total",
-        "LLM guardrail evaluation errors.",
-        snap.llm_guardrail_errors,
-    );
-
-    // -- Chain (workflow) counters --
-    write_counter(
-        &mut buf,
-        "acteon_chains_started_total",
-        "Task chains initiated.",
-        snap.chains_started,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_chains_completed_total",
-        "Task chains completed successfully.",
-        snap.chains_completed,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_chains_failed_total",
-        "Task chains that failed.",
-        snap.chains_failed,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_chains_cancelled_total",
-        "Task chains cancelled.",
-        snap.chains_cancelled,
-    );
-
-    // -- Circuit breaker counters --
-    write_counter(
-        &mut buf,
-        "acteon_circuit_open_total",
-        "Actions rejected because the provider circuit breaker was open.",
-        snap.circuit_open,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_circuit_transitions_total",
-        "Circuit breaker state transitions (any direction).",
-        snap.circuit_transitions,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_circuit_fallbacks_total",
-        "Actions rerouted to a fallback provider due to an open circuit.",
-        snap.circuit_fallbacks,
-    );
-
-    // -- Recurring action counters --
-    write_counter(
-        &mut buf,
-        "acteon_recurring_dispatched_total",
-        "Recurring actions successfully dispatched.",
-        snap.recurring_dispatched,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_recurring_events_emitted_total",
-        "Recurring occurrences the worker handed off to the dispatch consumer.",
-        snap.recurring_events_emitted,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_recurring_errors_total",
-        "Recurring action dispatch errors.",
-        snap.recurring_errors,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_recurring_skipped_total",
-        "Recurring actions skipped (disabled, expired, etc.).",
-        snap.recurring_skipped,
-    );
     write_gauge(
-        &mut buf,
+        buf,
         "acteon_recurring_active",
         "Recurring actions currently scheduled and eligible for dispatch.",
         snap.recurring_active,
     );
+}
 
-    // -- Quota counters --
-    write_counter(
-        &mut buf,
-        "acteon_quota_exceeded_total",
-        "Actions blocked by tenant quota (HTTP 429).",
-        snap.quota_exceeded,
+fn render_governance_and_security_counters(buf: &mut String, snap: &MetricsSnapshot) {
+    write_counters(
+        buf,
+        &[
+            // -- Quota counters --
+            (
+                "acteon_quota_exceeded_total",
+                "Actions blocked by tenant quota (HTTP 429).",
+                snap.quota_exceeded,
+            ),
+            (
+                "acteon_quota_warned_total",
+                "Actions that passed with a quota warning.",
+                snap.quota_warned,
+            ),
+            (
+                "acteon_quota_degraded_total",
+                "Actions degraded to a fallback provider due to quota.",
+                snap.quota_degraded,
+            ),
+            (
+                "acteon_quota_notified_total",
+                "Quota threshold notifications sent to tenant admin.",
+                snap.quota_notified,
+            ),
+            // -- Retention reaper counters --
+            (
+                "acteon_retention_deleted_state_total",
+                "State entries deleted by the retention reaper.",
+                snap.retention_deleted_state,
+            ),
+            (
+                "acteon_retention_skipped_compliance_total",
+                "Entries skipped by retention reaper due to compliance hold.",
+                snap.retention_skipped_compliance,
+            ),
+            (
+                "acteon_retention_errors_total",
+                "Retention reaper processing errors.",
+                snap.retention_errors,
+            ),
+            // -- Stale-task reaper & WASM counters --
+            (
+                "acteon_stale_tasks_reaped_total",
+                "A2A tasks transitioned to Failed by the stale-task reaper.",
+                snap.stale_tasks_reaped,
+            ),
+            (
+                "acteon_stale_task_reaper_errors_total",
+                "Stale-task reaper processing errors.",
+                snap.stale_task_reaper_errors,
+            ),
+            (
+                "acteon_wasm_invocations_total",
+                "WASM plugin invocations.",
+                snap.wasm_invocations,
+            ),
+            (
+                "acteon_wasm_errors_total",
+                "WASM plugin invocation errors.",
+                snap.wasm_errors,
+            ),
+            // -- Action signing counters --
+            (
+                "acteon_signing_verified_total",
+                "Action signatures successfully verified and scope-authorized.",
+                snap.signing_verified,
+            ),
+            (
+                "acteon_signing_invalid_total",
+                "Signed actions rejected because the cryptographic signature did not validate.",
+                snap.signing_invalid,
+            ),
+            (
+                "acteon_signing_unknown_signer_total",
+                "Signed actions rejected because the signer_id (or signer_id/kid pair) is not in the keyring.",
+                snap.signing_unknown_signer,
+            ),
+            (
+                "acteon_signing_scope_denied_total",
+                "Signed actions rejected because the signer is not authorized for the (tenant, namespace) pair.",
+                snap.signing_scope_denied,
+            ),
+            (
+                "acteon_signing_unsigned_rejected_total",
+                "Unsigned actions rejected because signing.reject_unsigned is enabled.",
+                snap.signing_unsigned_rejected,
+            ),
+            (
+                "acteon_signing_unsigned_allowed_total",
+                "Unsigned actions passed through because signing.reject_unsigned is off.",
+                snap.signing_unsigned_allowed,
+            ),
+            // -- Replay protection counter (independent of signing) --
+            (
+                "acteon_replay_rejected_total",
+                "Actions rejected because their action ID was already seen within the replay protection window.",
+                snap.replay_rejected,
+            ),
+        ],
     );
-    write_counter(
-        &mut buf,
-        "acteon_quota_warned_total",
-        "Actions that passed with a quota warning.",
-        snap.quota_warned,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_quota_degraded_total",
-        "Actions degraded to a fallback provider due to quota.",
-        snap.quota_degraded,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_quota_notified_total",
-        "Quota threshold notifications sent to tenant admin.",
-        snap.quota_notified,
-    );
+}
 
-    // -- Retention reaper counters --
-    write_counter(
-        &mut buf,
-        "acteon_retention_deleted_state_total",
-        "State entries deleted by the retention reaper.",
-        snap.retention_deleted_state,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_retention_skipped_compliance_total",
-        "Entries skipped by retention reaper due to compliance hold.",
-        snap.retention_skipped_compliance,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_retention_errors_total",
-        "Retention reaper processing errors.",
-        snap.retention_errors,
-    );
-
-    // -- Stale-task reaper counters --
-    write_counter(
-        &mut buf,
-        "acteon_stale_tasks_reaped_total",
-        "A2A tasks transitioned to Failed by the stale-task reaper.",
-        snap.stale_tasks_reaped,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_stale_task_reaper_errors_total",
-        "Stale-task reaper processing errors.",
-        snap.stale_task_reaper_errors,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_wasm_invocations_total",
-        "WASM plugin invocations.",
-        snap.wasm_invocations,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_wasm_errors_total",
-        "WASM plugin invocation errors.",
-        snap.wasm_errors,
-    );
-
-    // -- Action signing counters --
-    write_counter(
-        &mut buf,
-        "acteon_signing_verified_total",
-        "Action signatures successfully verified and scope-authorized.",
-        snap.signing_verified,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_signing_invalid_total",
-        "Signed actions rejected because the cryptographic signature did not validate.",
-        snap.signing_invalid,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_signing_unknown_signer_total",
-        "Signed actions rejected because the signer_id (or signer_id/kid pair) is not in the keyring.",
-        snap.signing_unknown_signer,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_signing_scope_denied_total",
-        "Signed actions rejected because the signer is not authorized for the (tenant, namespace) pair.",
-        snap.signing_scope_denied,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_signing_unsigned_rejected_total",
-        "Unsigned actions rejected because signing.reject_unsigned is enabled.",
-        snap.signing_unsigned_rejected,
-    );
-    write_counter(
-        &mut buf,
-        "acteon_signing_unsigned_allowed_total",
-        "Unsigned actions passed through because signing.reject_unsigned is off.",
-        snap.signing_unsigned_allowed,
-    );
-
-    // -- Replay protection counter (independent of signing) --
-    write_counter(
-        &mut buf,
-        "acteon_replay_rejected_total",
-        "Actions rejected because their action ID was already seen within the replay protection window.",
-        snap.replay_rejected,
-    );
-
-    buf
+fn write_counters(buf: &mut String, counters: &[(&str, &str, u64)]) {
+    for &(name, help, value) in counters {
+        write_counter(buf, name, help, value);
+    }
 }
 
 /// Render per-provider execution metrics into Prometheus text exposition format.
