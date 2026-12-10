@@ -439,7 +439,6 @@ impl ChainConfig {
     ///
     /// Returns a list of validation error messages. An empty list means valid.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Vec<String> {
         let mut errors = Vec::new();
         let step_names: HashSet<&str> = self.steps.iter().map(|s| s.name.as_str()).collect();
@@ -464,223 +463,243 @@ impl ChainConfig {
             }
         }
 
-        // Check mutual exclusivity and validity of parallel steps.
         for step in &self.steps {
-            if let Some(ref group) = step.parallel {
-                if !step.provider.is_empty() {
-                    errors.push(format!(
-                        "step `{}` has both `parallel` and `provider` set; they are mutually exclusive",
-                        step.name
-                    ));
-                }
-                if step.sub_chain.is_some() {
-                    errors.push(format!(
-                        "step `{}` has both `parallel` and `sub_chain` set; they are mutually exclusive",
-                        step.name
-                    ));
-                }
-                if group.steps.is_empty() {
-                    errors.push(format!(
-                        "parallel step `{}` must have at least one sub-step",
-                        step.name
-                    ));
-                }
-                let mut sub_step_names = HashSet::new();
-                for sub_step in &group.steps {
-                    // Reject nested parallel.
-                    if sub_step.parallel.is_some() {
-                        errors.push(format!(
-                            "nested parallel not allowed: sub-step `{}` in parallel step `{}`",
-                            sub_step.name, step.name
-                        ));
-                    }
-                    // Reject sub-chains inside parallel groups.
-                    if sub_step.sub_chain.is_some() {
-                        errors.push(format!(
-                            "sub-chains not allowed inside parallel groups: sub-step `{}` in parallel step `{}`",
-                            sub_step.name, step.name
-                        ));
-                    }
-                    if sub_step.dispatch.is_some() {
-                        errors.push(format!(
-                            "dispatch steps not allowed inside parallel groups: sub-step `{}` in parallel step `{}`",
-                            sub_step.name, step.name
-                        ));
-                    }
-                    // Reject branches on individual sub-steps.
-                    if sub_step.has_branches() {
-                        errors.push(format!(
-                            "branches not allowed on parallel sub-steps: sub-step `{}` in parallel step `{}`",
-                            sub_step.name, step.name
-                        ));
-                    }
-                    // Check for duplicate sub-step names within the group.
-                    if !sub_step_names.insert(&sub_step.name) {
-                        errors.push(format!(
-                            "duplicate sub-step name `{}` in parallel step `{}`",
-                            sub_step.name, step.name
-                        ));
-                    }
-                    // Check that sub-step names don't conflict with top-level step names.
-                    if step_names.contains(sub_step.name.as_str()) {
-                        errors.push(format!(
-                            "parallel sub-step `{}` conflicts with top-level step name in chain",
-                            sub_step.name
-                        ));
-                    }
-                }
-                // Validate max_concurrency.
-                if let Some(max) = group.max_concurrency
-                    && max == 0
-                {
-                    errors.push(format!(
-                        "parallel step `{}`: `max_concurrency` must be >= 1",
-                        step.name
-                    ));
-                }
-            }
+            Self::validate_parallel_step(step, &step_names, &mut errors);
         }
-
-        // Validate special steps: mutual exclusivity with
-        // every other step kind, and internal consistency.
         for step in &self.steps {
-            let kinds = [
-                (!step.provider.is_empty(), "provider"),
-                (step.is_sub_chain(), "sub_chain"),
-                (step.is_parallel(), "parallel"),
-                (step.is_timer(), "timer"),
-                (step.is_wait_for_signal(), "wait_for_signal"),
-                (step.is_worker(), "worker"),
-                (step.is_dispatch(), "dispatch"),
-            ];
-            let set: Vec<&str> = kinds
-                .iter()
-                .filter_map(|(on, name)| on.then_some(*name))
-                .collect();
-            // Pairs among provider/sub_chain/parallel are reported by the
-            // dedicated checks above; flag combinations involving newer
-            // special step kinds here.
-            if set.len() > 1
-                && set
-                    .iter()
-                    .any(|k| matches!(*k, "timer" | "wait_for_signal" | "worker" | "dispatch"))
-            {
+            Self::validate_special_step(step, &step_names, &mut errors);
+        }
+        for step in &self.steps {
+            Self::validate_step_retry(step, &mut errors);
+        }
+        self.validate_branch_targets(&step_names, &mut errors);
+        self.validate_branch_cycles(&mut errors);
+
+        errors
+    }
+
+    fn validate_parallel_step(
+        step: &ChainStepConfig,
+        step_names: &HashSet<&str>,
+        errors: &mut Vec<String>,
+    ) {
+        let Some(ref group) = step.parallel else {
+            return;
+        };
+        if !step.provider.is_empty() {
+            errors.push(format!(
+                "step `{}` has both `parallel` and `provider` set; they are mutually exclusive",
+                step.name
+            ));
+        }
+        if step.sub_chain.is_some() {
+            errors.push(format!(
+                "step `{}` has both `parallel` and `sub_chain` set; they are mutually exclusive",
+                step.name
+            ));
+        }
+        if group.steps.is_empty() {
+            errors.push(format!(
+                "parallel step `{}` must have at least one sub-step",
+                step.name
+            ));
+        }
+        let mut sub_step_names = HashSet::new();
+        for sub_step in &group.steps {
+            if sub_step.parallel.is_some() {
                 errors.push(format!(
-                    "step `{}` sets multiple step kinds ({}); they are mutually exclusive",
-                    step.name,
-                    set.join(", ")
+                    "nested parallel not allowed: sub-step `{}` in parallel step `{}`",
+                    sub_step.name, step.name
                 ));
             }
-            if let Some(ref timer) = step.timer {
-                match (timer.duration_seconds, timer.until) {
-                    (Some(_), Some(_)) | (None, None) => errors.push(format!(
-                        "timer step `{}` must set exactly one of `duration_seconds` or `until`",
-                        step.name
-                    )),
-                    (Some(0), None) => errors.push(format!(
-                        "timer step `{}`: `duration_seconds` must be >= 1",
-                        step.name
-                    )),
-                    _ => {}
-                }
+            if sub_step.sub_chain.is_some() {
+                errors.push(format!(
+                    "sub-chains not allowed inside parallel groups: sub-step `{}` in parallel step `{}`",
+                    sub_step.name, step.name
+                ));
             }
-            if let Some(ref signal) = step.wait_for_signal {
-                if signal.signal_name.is_empty() {
-                    errors.push(format!(
-                        "wait_for_signal step `{}` must set a non-empty `signal_name`",
-                        step.name
-                    ));
-                }
-                if signal.on_timeout.is_some() && signal.timeout_seconds.is_none() {
-                    errors.push(format!(
-                        "wait_for_signal step `{}` sets `on_timeout` without `timeout_seconds`",
-                        step.name
-                    ));
-                }
-                if let Some(ref target) = signal.on_timeout
-                    && !step_names.contains(target.as_str())
-                {
-                    errors.push(format!(
-                        "wait_for_signal step `{}` has on_timeout targeting non-existent step `{target}`",
-                        step.name
-                    ));
-                }
+            if sub_step.dispatch.is_some() {
+                errors.push(format!(
+                    "dispatch steps not allowed inside parallel groups: sub-step `{}` in parallel step `{}`",
+                    sub_step.name, step.name
+                ));
             }
-            if let Some(ref worker) = step.worker {
-                if worker.queue.is_empty() {
-                    errors.push(format!(
-                        "worker step `{}` must set a non-empty `queue`",
-                        step.name
-                    ));
-                } else if !worker
-                    .queue
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                {
-                    // ':' is the state-store key delimiter; allowing it
-                    // would cross-contaminate per-queue prefix scans.
-                    errors.push(format!(
-                        "worker step `{}`: queue name `{}` may only contain [A-Za-z0-9._-]",
-                        step.name, worker.queue
-                    ));
-                }
-                if worker.max_attempts == Some(0) {
-                    errors.push(format!(
-                        "worker step `{}`: `max_attempts` must be >= 1",
-                        step.name
-                    ));
-                }
+            if sub_step.has_branches() {
+                errors.push(format!(
+                    "branches not allowed on parallel sub-steps: sub-step `{}` in parallel step `{}`",
+                    sub_step.name, step.name
+                ));
             }
-            if let Some(ref dispatch) = step.dispatch {
-                if dispatch.provider.trim().is_empty() {
-                    errors.push(format!(
-                        "dispatch step `{}` must set a non-empty `provider`",
-                        step.name
-                    ));
-                }
-                if dispatch.action_type.trim().is_empty() {
-                    errors.push(format!(
-                        "dispatch step `{}` must set a non-empty `action_type`",
-                        step.name
-                    ));
-                }
-                if dispatch
-                    .dedup_key
-                    .as_ref()
-                    .is_some_and(|key| key.trim().is_empty())
-                {
-                    errors.push(format!(
-                        "dispatch step `{}` must not set an empty `dedup_key`",
-                        step.name
-                    ));
-                }
+            if !sub_step_names.insert(&sub_step.name) {
+                errors.push(format!(
+                    "duplicate sub-step name `{}` in parallel step `{}`",
+                    sub_step.name, step.name
+                ));
+            }
+            if step_names.contains(sub_step.name.as_str()) {
+                errors.push(format!(
+                    "parallel sub-step `{}` conflicts with top-level step name in chain",
+                    sub_step.name
+                ));
             }
         }
+        if let Some(max) = group.max_concurrency
+            && max == 0
+        {
+            errors.push(format!(
+                "parallel step `{}`: `max_concurrency` must be >= 1",
+                step.name
+            ));
+        }
+    }
 
-        // Retry is only meaningful where the engine re-executes the work
-        // itself: provider, worker, and full-pipeline dispatch steps.
-        for step in &self.steps {
-            if step.retry.is_none() {
-                continue;
-            }
-            match step.kind() {
-                StepKind::Timer(_) | StepKind::Signal(_) => errors.push(format!(
-                    "step `{}` has a retry policy on a timer/wait_for_signal step; retry is only supported on provider and worker steps",
+    fn validate_special_step(
+        step: &ChainStepConfig,
+        step_names: &HashSet<&str>,
+        errors: &mut Vec<String>,
+    ) {
+        let kinds = [
+            (!step.provider.is_empty(), "provider"),
+            (step.is_sub_chain(), "sub_chain"),
+            (step.is_parallel(), "parallel"),
+            (step.is_timer(), "timer"),
+            (step.is_wait_for_signal(), "wait_for_signal"),
+            (step.is_worker(), "worker"),
+            (step.is_dispatch(), "dispatch"),
+        ];
+        let set: Vec<&str> = kinds
+            .iter()
+            .filter_map(|(on, name)| on.then_some(*name))
+            .collect();
+        // Pairs among provider/sub_chain/parallel are reported by the
+        // dedicated checks above; flag combinations involving newer
+        // special step kinds here.
+        if set.len() > 1
+            && set
+                .iter()
+                .any(|k| matches!(*k, "timer" | "wait_for_signal" | "worker" | "dispatch"))
+        {
+            errors.push(format!(
+                "step `{}` sets multiple step kinds ({}); they are mutually exclusive",
+                step.name,
+                set.join(", ")
+            ));
+        }
+        if let Some(ref timer) = step.timer {
+            match (timer.duration_seconds, timer.until) {
+                (Some(_), Some(_)) | (None, None) => errors.push(format!(
+                    "timer step `{}` must set exactly one of `duration_seconds` or `until`",
                     step.name
                 )),
-                StepKind::SubChain(_) => errors.push(format!(
-                    "step `{}` has a retry policy on a sub-chain step; retry is only supported on provider steps",
+                (Some(0), None) => errors.push(format!(
+                    "timer step `{}`: `duration_seconds` must be >= 1",
                     step.name
                 )),
-                StepKind::Parallel(_) => errors.push(format!(
-                    "step `{}` has a retry policy on a parallel step; retry is only supported on provider steps",
-                    step.name
-                )),
-                StepKind::Provider | StepKind::Worker(_) | StepKind::Dispatch(_) => {}
+                _ => {}
             }
         }
+        if let Some(ref signal) = step.wait_for_signal {
+            if signal.signal_name.is_empty() {
+                errors.push(format!(
+                    "wait_for_signal step `{}` must set a non-empty `signal_name`",
+                    step.name
+                ));
+            }
+            if signal.on_timeout.is_some() && signal.timeout_seconds.is_none() {
+                errors.push(format!(
+                    "wait_for_signal step `{}` sets `on_timeout` without `timeout_seconds`",
+                    step.name
+                ));
+            }
+            if let Some(ref target) = signal.on_timeout
+                && !step_names.contains(target.as_str())
+            {
+                errors.push(format!(
+                    "wait_for_signal step `{}` has on_timeout targeting non-existent step `{target}`",
+                    step.name
+                ));
+            }
+        }
+        if let Some(ref worker) = step.worker {
+            Self::validate_worker_step(&step.name, worker, errors);
+        }
+        if let Some(ref dispatch) = step.dispatch {
+            Self::validate_dispatch_step(&step.name, dispatch, errors);
+        }
+    }
 
-        // Check that all branch targets reference existing steps.
+    fn validate_worker_step(step_name: &str, worker: &WorkerStepConfig, errors: &mut Vec<String>) {
+        if worker.queue.is_empty() {
+            errors.push(format!(
+                "worker step `{step_name}` must set a non-empty `queue`"
+            ));
+        } else if !worker
+            .queue
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            // ':' is the state-store key delimiter; allowing it
+            // would cross-contaminate per-queue prefix scans.
+            errors.push(format!(
+                "worker step `{step_name}`: queue name `{}` may only contain [A-Za-z0-9._-]",
+                worker.queue
+            ));
+        }
+        if worker.max_attempts == Some(0) {
+            errors.push(format!(
+                "worker step `{step_name}`: `max_attempts` must be >= 1"
+            ));
+        }
+    }
+
+    fn validate_dispatch_step(
+        step_name: &str,
+        dispatch: &DispatchStepConfig,
+        errors: &mut Vec<String>,
+    ) {
+        if dispatch.provider.trim().is_empty() {
+            errors.push(format!(
+                "dispatch step `{step_name}` must set a non-empty `provider`"
+            ));
+        }
+        if dispatch.action_type.trim().is_empty() {
+            errors.push(format!(
+                "dispatch step `{step_name}` must set a non-empty `action_type`"
+            ));
+        }
+        if dispatch
+            .dedup_key
+            .as_ref()
+            .is_some_and(|key| key.trim().is_empty())
+        {
+            errors.push(format!(
+                "dispatch step `{step_name}` must not set an empty `dedup_key`"
+            ));
+        }
+    }
+
+    fn validate_step_retry(step: &ChainStepConfig, errors: &mut Vec<String>) {
+        if step.retry.is_none() {
+            return;
+        }
+        match step.kind() {
+            StepKind::Timer(_) | StepKind::Signal(_) => errors.push(format!(
+                "step `{}` has a retry policy on a timer/wait_for_signal step; retry is only supported on provider and worker steps",
+                step.name
+            )),
+            StepKind::SubChain(_) => errors.push(format!(
+                "step `{}` has a retry policy on a sub-chain step; retry is only supported on provider steps",
+                step.name
+            )),
+            StepKind::Parallel(_) => errors.push(format!(
+                "step `{}` has a retry policy on a parallel step; retry is only supported on provider steps",
+                step.name
+            )),
+            StepKind::Provider | StepKind::Worker(_) | StepKind::Dispatch(_) => {}
+        }
+    }
+
+    fn validate_branch_targets(&self, step_names: &HashSet<&str>, errors: &mut Vec<String>) {
         for step in &self.steps {
             for branch in &step.branches {
                 if !step_names.contains(branch.target.as_str()) {
@@ -699,14 +718,14 @@ impl ChainConfig {
                 ));
             }
         }
+    }
 
-        // Check for cycles using BFS from each step.
+    fn validate_branch_cycles(&self, errors: &mut Vec<String>) {
         let index_map = self.step_index_map();
         for (i, step) in self.steps.iter().enumerate() {
             if !step.has_branches() {
                 continue;
             }
-            // Collect all possible next steps from this step (via branches).
             let mut visited = HashSet::new();
             let mut queue = VecDeque::new();
             for branch in &step.branches {
@@ -742,15 +761,12 @@ impl ChainConfig {
                     {
                         queue.push_back(next_idx);
                     }
-                    // Also consider sequential fallthrough for steps without branches.
                     if !target_step.has_branches() && idx + 1 < self.steps.len() {
                         queue.push_back(idx + 1);
                     }
                 }
             }
         }
-
-        errors
     }
 }
 
