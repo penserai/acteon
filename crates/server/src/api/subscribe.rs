@@ -107,14 +107,12 @@ const CATCHUP_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// When `include_history=true` (default), synthetic catch-up events are emitted
 /// for the entity's current state before switching to the live stream.
-#[allow(clippy::too_many_lines)]
 pub async fn subscribe(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     Path(path): Path<SubscribePath>,
     ScopedQuery(sub_query): ScopedQuery<SubscribeQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, axum::Json<serde_json::Value>)> {
-    // 1. Check role permission.
     if !identity.role.has_permission(Permission::StreamSubscribe) {
         return Err((
             StatusCode::FORBIDDEN,
@@ -124,90 +122,21 @@ pub async fn subscribe(
         ));
     }
 
-    // 2. Validate entity_id length and charset (security review M4).
     validate_entity_id(&path.entity_id)?;
 
-    // 3. Determine the caller's allowed tenants for filtering.
     let allowed_tenants: Option<Vec<String>> = identity
         .allowed_tenants()
         .map(|tenants| tenants.into_iter().map(String::from).collect());
 
-    // 4. Entity validation + catch-up events.
-    let catchup_events = match path.entity_type {
-        EntityType::Chain => {
-            let (ns, tenant) = require_ns_tenant(&sub_query)?;
-            validate_tenant_access(allowed_tenants.as_ref(), &tenant)?;
+    let catchup_events = fetch_subscribe_catchup(
+        &state,
+        &identity,
+        &path,
+        &sub_query,
+        allowed_tenants.as_ref(),
+    )
+    .await?;
 
-            let gateway = state.gateway.as_ref();
-            // Bound the state-store fetch — a slow backend would
-            // otherwise hold this worker. Translates to 503 instead
-            // of an indefinite hang (security review H2).
-            let chain_state = tokio::time::timeout(
-                CATCHUP_FETCH_TIMEOUT,
-                gateway.get_chain_status(&ns, &tenant, &path.entity_id),
-            )
-            .await
-            .map_err(|_| catchup_timeout("chain"))?
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    axum::Json(serde_json::json!({ "error": e.to_string() })),
-                )
-            })?;
-
-            let chain_state = chain_state.ok_or_else(forbidden_or_not_found)?;
-
-            if sub_query.include_history {
-                build_chain_catchup(&chain_state)
-            } else {
-                Vec::new()
-            }
-        }
-        EntityType::Group => {
-            let (_ns, tenant) = require_ns_tenant(&sub_query)?;
-            validate_tenant_access(allowed_tenants.as_ref(), &tenant)?;
-
-            let gateway = state.gateway.as_ref();
-            // `get_group` is in-memory so a hang is unlikely, but
-            // wrap symmetrically with the chain path so the contract
-            // is uniform across entity types (security review H2).
-            let group = tokio::time::timeout(
-                CATCHUP_FETCH_TIMEOUT,
-                std::future::ready(gateway.group_manager().get_group(&path.entity_id)),
-            )
-            .await
-            .map_err(|_| catchup_timeout("group"))?;
-
-            let group = group.ok_or_else(forbidden_or_not_found)?;
-            if !identity.can_manage_scope(&group.tenant, &group.namespace) {
-                return Err(forbidden_or_not_found());
-            }
-
-            if sub_query.include_history {
-                build_group_catchup(&group)
-            } else {
-                Vec::new()
-            }
-        }
-        EntityType::Action => {
-            // Actions are ephemeral — skip entity validation.
-            // Catch-up uses the audit store if available. The audit
-            // path is the most likely to be slow under load, so the
-            // timeout matters most here.
-            if sub_query.include_history {
-                tokio::time::timeout(
-                    CATCHUP_FETCH_TIMEOUT,
-                    build_action_catchup(state.audit.as_deref(), &path.entity_id, &identity),
-                )
-                .await
-                .map_err(|_| catchup_timeout("action"))?
-            } else {
-                Vec::new()
-            }
-        }
-    };
-
-    // 5. Build a StreamQuery targeting the entity.
     let mut query = match path.entity_type {
         EntityType::Chain => StreamQuery {
             chain_id: Some(path.entity_id.clone()),
@@ -222,15 +151,12 @@ pub async fn subscribe(
             ..StreamQuery::default()
         },
     };
-
     query.namespace = Some(identity.scope.namespace.clone());
 
-    // 6. Enforce per-tenant connection limit.
     let connection_bucket = match &allowed_tenants {
         Some(tenants) if tenants.len() == 1 => tenants[0].clone(),
         _ => format!("caller:{}", identity.id),
     };
-
     let conn_registry = state.connection_registry.as_ref().ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -239,7 +165,6 @@ pub async fn subscribe(
             })),
         )
     })?;
-
     let guard = conn_registry
         .try_acquire(&connection_bucket)
         .await
@@ -252,108 +177,160 @@ pub async fn subscribe(
             )
         })?;
 
-    // 7. Subscribe to the broadcast channel.
-    //
-    // Two subscriptions are taken: one (`rx`) feeds the data stream
-    // through `make_event_stream`; the second (`detector_rx`) feeds
-    // the terminal-event detector. Both are taken before any
-    // `.await` so neither can miss events that arrive between the
-    // two subscribes — tokio broadcast::Receiver doesn't replay,
-    // and the detector running ahead of or behind the data stream
-    // is acceptable as long as both see the terminal event.
     let gateway = state.gateway.as_ref();
     let rx = gateway.stream_tx().subscribe();
     let detector_rx = gateway.stream_tx().subscribe();
 
-    // 8. Build the filtered SSE stream (catch-up + live).
     let event_stream = super::stream::make_event_stream(rx, allowed_tenants, query, guard, None);
-
-    let catchup_stream = futures::stream::iter(catchup_events);
-    let combined = catchup_stream.chain(event_stream);
-
-    // 9. Auto-close on terminal entity state (design doc §2.5/2.6).
-    //
-    // Chain / Group subscriptions end when the entity reaches a
-    // terminal state. A side task watches `detector_rx`; when it
-    // sees the matching terminal event, it stores the reason in
-    // `reason_slot` and fires a oneshot. The data stream is
-    // wrapped with `take_until(signal_rx)` so it ends at the
-    // first opportunity after the signal fires; a final
-    // `subscription_end` event is then chained on.
-    //
-    // Action subscriptions have no inherent terminal in the live
-    // stream (per design §10: idle timeout, not state-driven). The
-    // wrap is skipped for them — they stay open until the client
-    // disconnects or the server drops the broadcast.
-    let entity_type = path.entity_type;
-    let entity_id_for_terminal = path.entity_id.clone();
-    // `Pin<Box<dyn Stream + Send>>` is the standard trait-object
-    // shape for heterogeneous async streams — neither branch's
-    // concrete type implements `Unpin`, so `Box::pin` is the
-    // ergonomic carrier.
-    let final_stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
-        if entity_type == EntityType::Action {
-            Box::pin(combined)
-        } else {
-            let reason_slot = Arc::new(std::sync::Mutex::new(None::<String>));
-            let reason_for_detector = Arc::clone(&reason_slot);
-            let detector_entity_id = entity_id_for_terminal.clone();
-            let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
-
-            tokio::spawn(async move {
-                let mut det = tokio_stream::wrappers::BroadcastStream::new(detector_rx);
-                let mut signal_tx = Some(signal_tx);
-                while let Some(item) = det.next().await {
-                    let Ok(event) = item else { continue };
-                    if !identity.scope.matches(&event.namespace, &event.tenant) {
-                        continue;
-                    }
-                    if let Some(reason) =
-                        detect_terminal(entity_type, &detector_entity_id, &event.event_type)
-                    {
-                        // Store reason *before* firing the signal
-                        // so the chained terminator can read it
-                        // without a race.
-                        if let Ok(mut slot) = reason_for_detector.lock() {
-                            *slot = Some(reason);
-                        }
-                        if let Some(tx) = signal_tx.take() {
-                            let _ = tx.send(());
-                        }
-                        break;
-                    }
-                }
-            });
-
-            let truncated = combined.take_until(signal_rx);
-            let entity_type_str = entity_type.as_str();
-            let entity_id_for_final = entity_id_for_terminal;
-            let final_event = futures::stream::once(async move {
-                let reason = reason_slot
-                    .lock()
-                    .ok()
-                    .and_then(|mut s| s.take())
-                    .unwrap_or_else(|| "closed".to_string());
-                Ok::<Event, Infallible>(
-                    Event::default().event("subscription_end").data(
-                        serde_json::json!({
-                            "reason": reason,
-                            "entity_type": entity_type_str,
-                            "entity_id": entity_id_for_final,
-                        })
-                        .to_string(),
-                    ),
-                )
-            });
-
-            Box::pin(truncated.chain(final_event))
-        };
+    let combined = futures::stream::iter(catchup_events).chain(event_stream);
+    let final_stream = wrap_with_terminal_detector(
+        combined,
+        path.entity_type,
+        path.entity_id,
+        identity,
+        detector_rx,
+    );
 
     Ok(Sse::new(final_stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("ping"),
     ))
+}
+
+async fn fetch_subscribe_catchup(
+    state: &AppState,
+    identity: &CallerIdentity,
+    path: &SubscribePath,
+    sub_query: &SubscribeQuery,
+    allowed_tenants: Option<&Vec<String>>,
+) -> Result<Vec<Result<Event, Infallible>>, (StatusCode, axum::Json<serde_json::Value>)> {
+    match path.entity_type {
+        EntityType::Chain => {
+            let (ns, tenant) = require_ns_tenant(sub_query)?;
+            validate_tenant_access(allowed_tenants, &tenant)?;
+
+            let gateway = state.gateway.as_ref();
+            let chain_state = tokio::time::timeout(
+                CATCHUP_FETCH_TIMEOUT,
+                gateway.get_chain_status(&ns, &tenant, &path.entity_id),
+            )
+            .await
+            .map_err(|_| catchup_timeout("chain"))?
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "error": e.to_string() })),
+                )
+            })?
+            .ok_or_else(forbidden_or_not_found)?;
+
+            Ok(if sub_query.include_history {
+                build_chain_catchup(&chain_state)
+            } else {
+                Vec::new()
+            })
+        }
+        EntityType::Group => {
+            let (_ns, tenant) = require_ns_tenant(sub_query)?;
+            validate_tenant_access(allowed_tenants, &tenant)?;
+
+            let gateway = state.gateway.as_ref();
+            let group = tokio::time::timeout(
+                CATCHUP_FETCH_TIMEOUT,
+                std::future::ready(gateway.group_manager().get_group(&path.entity_id)),
+            )
+            .await
+            .map_err(|_| catchup_timeout("group"))?
+            .ok_or_else(forbidden_or_not_found)?;
+
+            if !identity.can_manage_scope(&group.tenant, &group.namespace) {
+                return Err(forbidden_or_not_found());
+            }
+
+            Ok(if sub_query.include_history {
+                build_group_catchup(&group)
+            } else {
+                Vec::new()
+            })
+        }
+        EntityType::Action => {
+            if sub_query.include_history {
+                tokio::time::timeout(
+                    CATCHUP_FETCH_TIMEOUT,
+                    build_action_catchup(state.audit.as_deref(), &path.entity_id, identity),
+                )
+                .await
+                .map_err(|_| catchup_timeout("action"))
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
+fn wrap_with_terminal_detector<S>(
+    combined: S,
+    entity_type: EntityType,
+    entity_id: String,
+    identity: CallerIdentity,
+    detector_rx: tokio::sync::broadcast::Receiver<acteon_core::StreamEvent>,
+) -> std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>
+where
+    S: Stream<Item = Result<Event, Infallible>> + Send + 'static,
+{
+    if entity_type == EntityType::Action {
+        return Box::pin(combined);
+    }
+
+    let reason_slot = Arc::new(std::sync::Mutex::new(None::<String>));
+    let reason_for_detector = Arc::clone(&reason_slot);
+    let detector_entity_id = entity_id.clone();
+    let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        let mut det = tokio_stream::wrappers::BroadcastStream::new(detector_rx);
+        let mut signal_tx = Some(signal_tx);
+        while let Some(item) = det.next().await {
+            let Ok(event) = item else { continue };
+            if !identity.scope.matches(&event.namespace, &event.tenant) {
+                continue;
+            }
+            if let Some(reason) =
+                detect_terminal(entity_type, &detector_entity_id, &event.event_type)
+            {
+                if let Ok(mut slot) = reason_for_detector.lock() {
+                    *slot = Some(reason);
+                }
+                if let Some(tx) = signal_tx.take() {
+                    let _ = tx.send(());
+                }
+                break;
+            }
+        }
+    });
+
+    let truncated = combined.take_until(signal_rx);
+    let entity_type_str = entity_type.as_str();
+    let final_event = futures::stream::once(async move {
+        let reason = reason_slot
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take())
+            .unwrap_or_else(|| "closed".to_string());
+        Ok::<Event, Infallible>(
+            Event::default().event("subscription_end").data(
+                serde_json::json!({
+                    "reason": reason,
+                    "entity_type": entity_type_str,
+                    "entity_id": entity_id,
+                })
+                .to_string(),
+            ),
+        )
+    });
+
+    Box::pin(truncated.chain(final_event))
 }
 
 // ---------------------------------------------------------------------------
