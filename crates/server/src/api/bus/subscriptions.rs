@@ -155,7 +155,6 @@ pub struct DeadLetterResponse {
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn create_subscription(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -166,163 +165,58 @@ pub async fn create_subscription(
         if state.bus_backend.is_none() {
             return service_unavailable("bus feature not enabled");
         }
-        // Tenant-isolation invariant #1: the subscription tenant must
-        // match the topic tenant. Otherwise Tenant-A could durably
-        // read Tenant-B's records simply by crafting a topic string.
-        let (topic_ns, topic_tenant, _) = match parse_kafka_name(&req.topic) {
-            Ok(p) => p,
-            Err(msg) => {
-                return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg }))
-                    .into_response();
-            }
+        let (topic_ns, topic_tenant) = match validate_subscription_topic_scope(
+            &req.topic,
+            &req.namespace,
+            &req.tenant,
+            "subscription",
+            "topic",
+        ) {
+            Ok(scope) => scope,
+            Err(resp) => return resp,
         };
-        if topic_ns != req.namespace || topic_tenant != req.tenant {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!(
-                        "cross-tenant subscription rejected: topic '{}' belongs to \
-                         {topic_ns}.{topic_tenant}, subscription is for {}.{}",
-                        req.topic, req.namespace, req.tenant
-                    ),
-                }),
+        if let Some(dlq) = &req.dead_letter_topic
+            && let Err(resp) = validate_subscription_topic_scope(
+                dlq,
+                &req.namespace,
+                &req.tenant,
+                "DLQ",
+                "dead_letter_topic",
             )
-                .into_response();
-        }
-        // Tenant-isolation invariant #2: if a DLQ is supplied, it must
-        // also belong to the subscription's tenant.
-        if let Some(dlq) = &req.dead_letter_topic {
-            let (dlq_ns, dlq_tenant, _) = match parse_kafka_name(dlq) {
-                Ok(p) => p,
-                Err(msg) => {
-                    return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg }))
-                        .into_response();
-                }
-            };
-            if dlq_ns != req.namespace || dlq_tenant != req.tenant {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse {
-                        error: format!(
-                            "cross-tenant DLQ rejected: dead_letter_topic '{dlq}' belongs to \
-                             {dlq_ns}.{dlq_tenant}, subscription is for {}.{}",
-                            req.namespace, req.tenant
-                        ),
-                    }),
-                )
-                    .into_response();
-            }
+        {
+            return resp;
         }
         if let Err(resp) = authorize_bus_op(&identity, &req.tenant, &req.namespace, BusOp::Manage) {
             return resp;
         }
-        let mut sub =
-            acteon_core::Subscription::new(&req.id, &req.topic, &req.namespace, &req.tenant);
-        if let Some(so) = req.starting_offset.as_deref() {
-            sub.starting_offset = match so {
-                "earliest" => acteon_core::SubscriptionStartOffset::Earliest,
-                "latest" => acteon_core::SubscriptionStartOffset::Latest,
-                other => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!("unknown starting_offset '{other}'"),
-                        }),
-                    )
-                        .into_response();
-                }
-            };
-        }
-        if let Some(am) = req.ack_mode.as_deref() {
-            sub.ack_mode = match am {
-                "manual" => acteon_core::AckMode::Manual,
-                "auto_on_delivery" => acteon_core::AckMode::AutoOnDelivery,
-                other => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!("unknown ack_mode '{other}'"),
-                        }),
-                    )
-                        .into_response();
-                }
-            };
-        }
-        sub.receipt_required = req.receipt_required;
-        sub.dead_letter_topic = req.dead_letter_topic.clone();
-        if let Some(t) = req.ack_timeout_ms {
-            sub.ack_timeout_ms = t;
-        }
-        sub.description = req.description.clone();
-        if let Err(resp) = validate_user_labels(&req.labels) {
+        let sub = match build_validated_subscription(&req) {
+            Ok(sub) => sub,
+            Err(resp) => return resp,
+        };
+
+        let store = state.gateway.as_ref().state_store();
+        if let Err(resp) = ensure_registered_bus_topic(
+            store.as_ref(),
+            &topic_ns,
+            &topic_tenant,
+            "topic",
+            &req.topic,
+        )
+        .await
+        {
             return resp;
         }
-        sub.labels = req.labels.clone();
-        if let Err(e) = sub.validate() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
+        if let Some(dlq) = &sub.dead_letter_topic
+            && let Err(resp) = ensure_registered_bus_topic(
+                store.as_ref(),
+                &sub.namespace,
+                &sub.tenant,
+                "dead_letter_topic",
+                dlq,
             )
-                .into_response();
-        }
-
-        // Governance: both the target topic and the DLQ must be
-        // registered in Acteon state. Closes the same shadow-topic
-        // bypass that /publish guards against.
-        let gw = state.gateway.as_ref();
-        let store = gw.state_store();
-        let topic_key = StateKey::new(topic_ns, topic_tenant, KeyKind::BusTopic, &req.topic);
-        match store.get(&topic_key).await {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(ErrorResponse {
-                        error: format!("topic {} is not registered in Acteon", req.topic),
-                    }),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
-        }
-        if let Some(dlq) = &sub.dead_letter_topic {
-            let dlq_key = StateKey::new(
-                sub.namespace.clone(),
-                sub.tenant.clone(),
-                KeyKind::BusTopic,
-                dlq.clone(),
-            );
-            match store.get(&dlq_key).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(ErrorResponse {
-                            error: format!("dead_letter_topic {dlq} is not registered in Acteon"),
-                        }),
-                    )
-                        .into_response();
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            error: e.to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
+            .await
+        {
+            return resp;
         }
 
         let sub_key = StateKey::new(
@@ -340,36 +234,137 @@ pub async fn create_subscription(
             )
                 .into_response();
         };
-        // Atomic conflict check + insert; see `create_topic` for the
-        // rationale.
         match store.check_and_set(&sub_key, &body, None).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        error: format!("subscription {} already exists", sub.id),
-                    }),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
+            Ok(true) => (StatusCode::CREATED, Json(subscription_to_response(&sub))).into_response(),
+            Ok(false) => (
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: format!("subscription {} already exists", sub.id),
+                }),
+            )
+                .into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: e.to_string(),
+                }),
+            )
+                .into_response(),
         }
-
-        (StatusCode::CREATED, Json(subscription_to_response(&sub))).into_response()
     }
     #[cfg(not(feature = "bus"))]
     {
         let _ = (state, req);
         service_unavailable("bus feature not compiled")
+    }
+}
+
+#[cfg(feature = "bus")]
+fn validate_subscription_topic_scope(
+    topic: &str,
+    namespace: &str,
+    tenant: &str,
+    reject_label: &str,
+    field_name: &str,
+) -> Result<(String, String), axum::response::Response> {
+    let (topic_ns, topic_tenant, _) = parse_kafka_name(topic).map_err(|msg| {
+        (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg })).into_response()
+    })?;
+    if topic_ns != namespace || topic_tenant != tenant {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!(
+                    "cross-tenant {reject_label} rejected: {field_name} '{topic}' belongs to \
+                     {topic_ns}.{topic_tenant}, subscription is for {namespace}.{tenant}"
+                ),
+            }),
+        )
+            .into_response());
+    }
+    Ok((topic_ns.to_owned(), topic_tenant.to_owned()))
+}
+
+#[cfg(feature = "bus")]
+fn build_validated_subscription(
+    req: &CreateSubscriptionRequest,
+) -> Result<acteon_core::Subscription, axum::response::Response> {
+    let mut sub = acteon_core::Subscription::new(&req.id, &req.topic, &req.namespace, &req.tenant);
+    if let Some(so) = req.starting_offset.as_deref() {
+        sub.starting_offset = match so {
+            "earliest" => acteon_core::SubscriptionStartOffset::Earliest,
+            "latest" => acteon_core::SubscriptionStartOffset::Latest,
+            other => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!("unknown starting_offset '{other}'"),
+                    }),
+                )
+                    .into_response());
+            }
+        };
+    }
+    if let Some(am) = req.ack_mode.as_deref() {
+        sub.ack_mode = match am {
+            "manual" => acteon_core::AckMode::Manual,
+            "auto_on_delivery" => acteon_core::AckMode::AutoOnDelivery,
+            other => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!("unknown ack_mode '{other}'"),
+                    }),
+                )
+                    .into_response());
+            }
+        };
+    }
+    sub.receipt_required = req.receipt_required;
+    sub.dead_letter_topic.clone_from(&req.dead_letter_topic);
+    if let Some(t) = req.ack_timeout_ms {
+        sub.ack_timeout_ms = t;
+    }
+    sub.description.clone_from(&req.description);
+    validate_user_labels(&req.labels)?;
+    sub.labels.clone_from(&req.labels);
+    if let Err(e) = sub.validate() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response());
+    }
+    Ok(sub)
+}
+
+#[cfg(feature = "bus")]
+async fn ensure_registered_bus_topic(
+    store: &dyn acteon_state::StateStore,
+    namespace: &str,
+    tenant: &str,
+    field_name: &str,
+    topic: &str,
+) -> Result<(), axum::response::Response> {
+    let key = StateKey::new(namespace, tenant, KeyKind::BusTopic, topic);
+    match store.get(&key).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("{field_name} {topic} is not registered in Acteon"),
+            }),
+        )
+            .into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()),
     }
 }
 

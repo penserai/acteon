@@ -203,9 +203,15 @@ pub async fn post_tool_call(
             Ok(c) => c,
             Err(resp) => return resp,
         };
-        if let Err(resp) =
-            enforce_tool_call_conversation_acl(&identity, &namespace, &tenant, &conv, &mut envelope)
-        {
+        if let Err(resp) = enforce_tool_conversation_acl(
+            &identity,
+            &namespace,
+            &tenant,
+            &conv,
+            &mut envelope.sender,
+            "tool calls",
+            "tool-call",
+        ) {
             return resp;
         }
         let payload = match serde_json::to_value(&envelope) {
@@ -244,15 +250,19 @@ pub async fn post_tool_call(
             )
             .await;
         }
-        produce_tool_call_envelope(
+        produce_tool_envelope(
             &state,
             backend,
             &namespace,
             &tenant,
             conv,
             events_topic,
-            envelope,
             payload,
+            ENVELOPE_KIND_TOOL_CALL,
+            envelope.call_id,
+            envelope.sender.as_deref(),
+            envelope.correlation_id.as_deref(),
+            envelope.reply_to.as_deref(),
         )
         .await
     }
@@ -286,28 +296,30 @@ fn build_validated_tool_call(
 }
 
 #[cfg(feature = "bus")]
-fn enforce_tool_call_conversation_acl(
+fn enforce_tool_conversation_acl(
     identity: &CallerIdentity,
     namespace: &str,
     tenant: &str,
     conv: &acteon_core::Conversation,
-    envelope: &mut acteon_core::ToolCall,
+    sender: &mut Option<String>,
+    plural_kind: &str,
+    singular_kind: &str,
 ) -> Result<(), axum::response::Response> {
     if !conv.accepts_messages() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
                 error: format!(
-                    "conversation {} is archived; reopen via /transition before posting tool calls",
+                    "conversation {} is archived; reopen via /transition before posting {plural_kind}",
                     conv.conversation_id
                 ),
             }),
         )
             .into_response());
     }
-    override_envelope_sender(identity, namespace, tenant, &mut envelope.sender)?;
+    override_envelope_sender(identity, namespace, tenant, sender)?;
     if !conv.participants.is_empty() {
-        match envelope.sender.as_deref() {
+        match sender.as_deref() {
             Some(s) if conv.participants.iter().any(|p| p == s) => {}
             Some(s) => {
                 return Err((
@@ -326,7 +338,7 @@ fn enforce_tool_call_conversation_acl(
                     StatusCode::BAD_REQUEST,
                     Json(ErrorResponse {
                         error: format!(
-                            "conversation {} has a participant ACL; tool-call sender is required",
+                            "conversation {} has a participant ACL; {singular_kind} sender is required",
                             conv.conversation_id
                         ),
                     }),
@@ -340,15 +352,19 @@ fn enforce_tool_call_conversation_acl(
 
 #[cfg(feature = "bus")]
 #[allow(clippy::too_many_arguments)]
-async fn produce_tool_call_envelope(
+async fn produce_tool_envelope(
     state: &AppState,
     backend: &acteon_bus::SharedBackend,
     namespace: &str,
     tenant: &str,
     conv: acteon_core::Conversation,
     events_topic: String,
-    envelope: acteon_core::ToolCall,
     payload: serde_json::Value,
+    envelope_kind: &'static str,
+    call_id: String,
+    sender: Option<&str>,
+    correlation_id: Option<&str>,
+    reply_to: Option<&str>,
 ) -> axum::response::Response {
     let mut msg =
         acteon_bus::BusMessage::new(events_topic, payload).with_key(&conv.conversation_id);
@@ -356,17 +372,11 @@ async fn produce_tool_call_envelope(
         "acteon.conversation.id".into(),
         conv.conversation_id.clone(),
     );
-    if let Some(s) = &envelope.sender {
+    if let Some(s) = sender {
         msg.headers
-            .insert("acteon.conversation.sender".into(), s.clone());
+            .insert("acteon.conversation.sender".into(), s.to_owned());
     }
-    stamp_tool_envelope_headers(
-        &mut msg,
-        ENVELOPE_KIND_TOOL_CALL,
-        &envelope.call_id,
-        envelope.correlation_id.as_deref(),
-        envelope.reply_to.as_deref(),
-    );
+    stamp_tool_envelope_headers(&mut msg, envelope_kind, &call_id, correlation_id, reply_to);
     match backend.produce(msg).await {
         Ok(receipt) => {
             let mut cursor_map = std::collections::BTreeMap::new();
@@ -378,7 +388,7 @@ async fn produce_tool_call_envelope(
                 Json(ToolEnvelopeReceipt {
                     events_topic: receipt.topic,
                     conversation_id: conv.conversation_id,
-                    call_id: envelope.call_id,
+                    call_id,
                     partition: receipt.partition,
                     offset: receipt.offset,
                     produced_at: receipt.timestamp,
@@ -434,7 +444,6 @@ async fn produce_tool_call_envelope(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn post_tool_result(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -480,58 +489,17 @@ pub async fn post_tool_result(
             Ok(c) => c,
             Err(resp) => return resp,
         };
-        if !conv.accepts_messages() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!(
-                        "conversation {} is archived; reopen via /transition before posting tool results",
-                        conv.conversation_id
-                    ),
-                }),
-            )
-                .into_response();
-        }
-        // Phase 10: stamp grant-derived agent identity onto sender.
-        if let Err(resp) =
-            override_envelope_sender(&identity, &namespace, &tenant, &mut envelope.sender)
-        {
+        if let Err(resp) = enforce_tool_conversation_acl(
+            &identity,
+            &namespace,
+            &tenant,
+            &conv,
+            &mut envelope.sender,
+            "tool results",
+            "tool-result",
+        ) {
             return resp;
         }
-        if !conv.participants.is_empty() {
-            match envelope.sender.as_deref() {
-                Some(s) if conv.participants.iter().any(|p| p == s) => {}
-                Some(s) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "sender '{s}' is not a participant of conversation {}",
-                                conv.conversation_id
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-                None => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "conversation {} has a participant ACL; tool-result sender is required",
-                                conv.conversation_id
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
-        }
-        // `created_at` was server-stamped at construction (see the
-        // `Utc::now()` in the struct literal above). The previous
-        // version re-stamped it here as well — a copy-paste artifact
-        // from when the request type briefly carried a client-
-        // supplied timestamp. Removed.
         let payload = match serde_json::to_value(&envelope) {
             Ok(v) => v,
             Err(e) => {
@@ -545,8 +513,6 @@ pub async fn post_tool_result(
             }
         };
         let events_topic = conv.effective_events_topic();
-        // Same Phase 3 schema-validation gate as `post_tool_call`;
-        // see the matching comment there.
         if let Err(resp) = validate_payload_against_topic_schema(
             &state,
             &conv.namespace,
@@ -558,83 +524,21 @@ pub async fn post_tool_result(
         {
             return resp;
         }
-        let mut msg = acteon_bus::BusMessage::new(events_topic.clone(), payload)
-            .with_key(&conv.conversation_id);
-        msg.headers.insert(
-            "acteon.conversation.id".into(),
-            conv.conversation_id.clone(),
-        );
-        if let Some(s) = &envelope.sender {
-            msg.headers
-                .insert("acteon.conversation.sender".into(), s.clone());
-        }
-        stamp_tool_envelope_headers(
-            &mut msg,
+        produce_tool_envelope(
+            &state,
+            backend,
+            &namespace,
+            &tenant,
+            conv,
+            events_topic,
+            payload,
             ENVELOPE_KIND_TOOL_RESULT,
-            &envelope.call_id,
+            envelope.call_id,
+            envelope.sender.as_deref(),
             envelope.correlation_id.as_deref(),
-            None, // results don't carry a reply_to
-        );
-        match backend.produce(msg).await {
-            Ok(receipt) => {
-                // Include a cursor pointing at this envelope's
-                // partition+offset so the caller can scan
-                // strictly-newer messages on a follow-up
-                // `lookup_tool_result` without re-reading topic
-                // history. Same encoding as Phase 5 replay cursors.
-                let mut cursor_map = std::collections::BTreeMap::new();
-                cursor_map.insert(receipt.partition, receipt.offset);
-                let cursor = encode_replay_cursor(&cursor_map);
-                let conv_id_for_bump = conv.conversation_id.clone();
-                let resp = (
-                    StatusCode::OK,
-                    Json(ToolEnvelopeReceipt {
-                        events_topic: receipt.topic,
-                        conversation_id: conv.conversation_id,
-                        call_id: envelope.call_id,
-                        partition: receipt.partition,
-                        offset: receipt.offset,
-                        produced_at: receipt.timestamp,
-                        cursor,
-                    }),
-                );
-                // Bump conversation `updated_at` so list/sort by
-                // activity sees tool-driven traffic. Best-effort: if
-                // the CAS contends out, the message is already on
-                // Kafka; we log and return success rather than fail
-                // the produce.
-                let bump_key = StateKey::new(
-                    namespace.clone(),
-                    tenant.clone(),
-                    KeyKind::BusConversation,
-                    &conv_id_for_bump,
-                );
-                let bump = cas_update::<acteon_core::Conversation, _>(
-                    &state,
-                    &bump_key,
-                    "conversation gone",
-                    |c| {
-                        c.updated_at = Utc::now();
-                        Ok(())
-                    },
-                )
-                .await;
-                if bump.is_err() {
-                    tracing::warn!(
-                        conversation_id = %conv_id_for_bump,
-                        "tool-envelope produced but conversation updated_at bump failed (CAS contention exhausted or backend error); list/sort will see a stale timestamp",
-                    );
-                }
-                resp.into_response()
-            }
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response(),
-        }
+            None,
+        )
+        .await
     }
     #[cfg(not(feature = "bus"))]
     {
@@ -658,7 +562,6 @@ pub async fn post_tool_result(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn lookup_tool_result(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -683,44 +586,16 @@ pub async fn lookup_tool_result(
             )
                 .into_response();
         }
-        // Resolve the conversation's events topic from its actual
-        // record. `conversation_id` is required (rather than
-        // defaulting to the tenant's shared events topic) because a
-        // conversation registered with a custom `events_topic`
-        // (Phase 5) would otherwise silently look at the wrong
-        // place — the scan would never find a matching record and
-        // every lookup would 408.
         let conv =
             match load_conversation(&state, &namespace, &tenant, &params.conversation_id).await {
                 Ok(c) => c,
                 Err(resp) => return resp,
             };
-        // Read-side participant ACL — match the gate the write-side
-        // tool handlers already enforce.
-        // Phase 10: agent identity is grant-derived now, not from a
-        // caller-supplied URL parameter. The helper resolves the
-        // `agent_id` bound to the caller's grant for this conv's
-        // (namespace, tenant) and enforces the participant ACL
-        // against it.
         if let Err(resp) = enforce_conversation_read_acl(&identity, &conv) {
             return resp;
         }
         let events_topic = conv.effective_events_topic();
         let timeout_ms = params.timeout_ms.unwrap_or(5_000).min(30_000);
-        // Resolve scan position.
-        //
-        // With a cursor (the typical flow: caller passes back the
-        // receipt's `cursor`), the call's partition resumes from
-        // the recorded offset; partitions the cursor doesn't cover
-        // default to `Latest` *inside the backend* (see the
-        // `ScanFrom::FromOffsets` doc). That keeps single-partition
-        // cursors valid for `reply_to` flows where the result
-        // lands on a different partition.
-        //
-        // Without a cursor, default to `Latest` — cheap on a busy
-        // cluster, but races with the result landing. Earlier the
-        // default was `Earliest`, which turned every lookup into a
-        // full-history scan and was a straightforward DoS vector.
         let scan_from = match &params.cursor {
             Some(c) => match decode_replay_cursor(c) {
                 Ok(offsets) => acteon_bus::ScanFrom::FromOffsets(offsets),
@@ -736,7 +611,7 @@ pub async fn lookup_tool_result(
             },
             None => acteon_bus::ScanFrom::Latest,
         };
-        let mut stream = match backend.scan_topic(&events_topic, scan_from).await {
+        let stream = match backend.scan_topic(&events_topic, scan_from).await {
             Ok(s) => s,
             Err(acteon_bus::BusError::TopicNotFound(_)) => {
                 return (
@@ -757,17 +632,100 @@ pub async fn lookup_tool_result(
                     .into_response();
             }
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        // Yield to the scheduler every `SCAN_YIELD_EVERY` skipped
-        // messages so a busy topic with no matches doesn't starve
-        // other tasks on a single-threaded executor. `stream.next()`
-        // may return `Poll::Ready` repeatedly when the consumer has
-        // buffered data; without a manual yield, the loop body has
-        // no other `.await` points that surrender the worker.
-        let mut skipped: u32 = 0;
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
+        scan_for_tool_result(stream, events_topic, &call_id, timeout_ms).await
+    }
+    #[cfg(not(feature = "bus"))]
+    {
+        let _ = (state, namespace, tenant, call_id, params);
+        service_unavailable("bus feature not compiled")
+    }
+}
+
+#[cfg(feature = "bus")]
+async fn scan_for_tool_result(
+    mut stream: acteon_bus::SubscribeStream,
+    events_topic: String,
+    call_id: &str,
+    timeout_ms: u64,
+) -> axum::response::Response {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut skipped: u32 = 0;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(ErrorResponse {
+                    error: format!(
+                        "no tool result for call_id '{call_id}' arrived within {timeout_ms}ms"
+                    ),
+                }),
+            )
+                .into_response();
+        }
+        let remaining = deadline - now;
+        tokio::select! {
+            next = stream.next() => {
+                match next {
+                    Some(Ok(msg)) => {
+                        let is_result = msg
+                            .headers
+                            .get("acteon.envelope.kind")
+                            .is_some_and(|v| v == ENVELOPE_KIND_TOOL_RESULT);
+                        let matches_call = msg
+                            .headers
+                            .get("acteon.tool.call_id")
+                            .is_some_and(|v| v == call_id);
+                        if !is_result || !matches_call {
+                            skipped = skipped.wrapping_add(1);
+                            if skipped.is_multiple_of(SCAN_YIELD_EVERY) {
+                                tokio::task::yield_now().await;
+                            }
+                            continue;
+                        }
+                        let result: acteon_core::ToolResult =
+                            match serde_json::from_value(msg.payload.clone()) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        call_id = %call_id,
+                                        partition = ?msg.partition,
+                                        offset = ?msg.offset,
+                                        error = %e,
+                                        "skipping malformed tool-result envelope; payload failed to deserialize",
+                                    );
+                                    continue;
+                                }
+                            };
+                        let conv_id = msg.key.clone().unwrap_or_default();
+                        return (
+                            StatusCode::OK,
+                            Json(ToolResultLookupResponse {
+                                call_id: result.call_id.clone(),
+                                events_topic,
+                                conversation_id: conv_id,
+                                partition: msg.partition.unwrap_or(0),
+                                offset: msg.offset.unwrap_or(0),
+                                produced_at: msg.timestamp.unwrap_or_else(Utc::now),
+                                result,
+                            }),
+                        )
+                            .into_response();
+                    }
+                    Some(Err(_)) | None => {
+                        return (
+                            StatusCode::REQUEST_TIMEOUT,
+                            Json(ErrorResponse {
+                                error: format!(
+                                    "stream ended without a tool result for call_id '{call_id}'"
+                                ),
+                            }),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            () = tokio::time::sleep(remaining) => {
                 return (
                     StatusCode::REQUEST_TIMEOUT,
                     Json(ErrorResponse {
@@ -778,105 +736,6 @@ pub async fn lookup_tool_result(
                 )
                     .into_response();
             }
-            let remaining = deadline - now;
-            tokio::select! {
-                next = stream.next() => {
-                    match next {
-                        Some(Ok(msg)) => {
-                            // Header-only filter: only inspect the
-                            // payload when this is *the* tool result
-                            // we're waiting for. Saves
-                            // serde-deserializing every record on a
-                            // busy topic.
-                            let is_result = msg
-                                .headers
-                                .get("acteon.envelope.kind")
-                                .is_some_and(|v| v == ENVELOPE_KIND_TOOL_RESULT);
-                            let matches_call = msg
-                                .headers
-                                .get("acteon.tool.call_id")
-                                .is_some_and(|v| v == &call_id);
-                            if !is_result || !matches_call {
-                                skipped = skipped.wrapping_add(1);
-                                if skipped.is_multiple_of(SCAN_YIELD_EVERY) {
-                                    tokio::task::yield_now().await;
-                                }
-                                continue;
-                            }
-                            let result: acteon_core::ToolResult =
-                                match serde_json::from_value(msg.payload.clone()) {
-                                    Ok(r) => r,
-                                    Err(e) => {
-                                        // Poison-pill: header said this
-                                        // is a tool-result for our
-                                        // `call_id`, but the payload
-                                        // doesn't parse. Treat as
-                                        // garbage and keep scanning —
-                                        // a duplicate or malformed
-                                        // record must not permanently
-                                        // break lookups for that
-                                        // `call_id`. Log loudly so
-                                        // operators notice.
-                                        tracing::warn!(
-                                            call_id = %call_id,
-                                            partition = ?msg.partition,
-                                            offset = ?msg.offset,
-                                            error = %e,
-                                            "skipping malformed tool-result envelope; payload failed to deserialize",
-                                        );
-                                        continue;
-                                    }
-                                };
-                            // The scan key carries the conversation
-                            // id; surface it on the response so the
-                            // caller doesn't have to re-derive it.
-                            let conv_id = msg.key.clone().unwrap_or_default();
-                            return (
-                                StatusCode::OK,
-                                Json(ToolResultLookupResponse {
-                                    call_id: result.call_id.clone(),
-                                    events_topic,
-                                    conversation_id: conv_id,
-                                    partition: msg.partition.unwrap_or(0),
-                                    offset: msg.offset.unwrap_or(0),
-                                    produced_at: msg.timestamp.unwrap_or_else(Utc::now),
-                                    result,
-                                }),
-                            )
-                                .into_response();
-                        }
-                        Some(Err(_)) | None => {
-                            // Stream ended without a match. Treat as
-                            // timeout — clients retry.
-                            return (
-                                StatusCode::REQUEST_TIMEOUT,
-                                Json(ErrorResponse {
-                                    error: format!(
-                                        "stream ended without a tool result for call_id '{call_id}'"
-                                    ),
-                                }),
-                            )
-                                .into_response();
-                        }
-                    }
-                }
-                () = tokio::time::sleep(remaining) => {
-                    return (
-                        StatusCode::REQUEST_TIMEOUT,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "no tool result for call_id '{call_id}' arrived within {timeout_ms}ms"
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
         }
-    }
-    #[cfg(not(feature = "bus"))]
-    {
-        let _ = (state, namespace, tenant, call_id, params);
-        service_unavailable("bus feature not compiled")
     }
 }
