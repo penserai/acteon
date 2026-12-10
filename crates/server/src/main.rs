@@ -92,14 +92,9 @@ enum Commands {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
-    // Handle subcommands (need basic tracing before config is loaded).
+    // Handle `encrypt` before loading config (needs only basic tracing).
     if let Some(Commands::Encrypt) = cli.command {
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            )
-            .init();
+        init_basic_tracing(false);
         return run_encrypt();
     }
 
@@ -121,101 +116,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         toml::from_str("")?
     };
 
-    // Handle the `migrate` subcommand before full tracing/OTel init.
-    if let Some(Commands::Migrate) = cli.command {
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            )
-            .init();
-        return run_migrate(&config).await;
-    }
-
-    if let Some(Commands::ScopeUpgrade {
-        namespace,
-        tenant,
-        purpose,
-        source_id,
-        actor,
-        reason,
-        review_digest,
-    }) = cli.command
-    {
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            )
-            .init();
-        let purpose = match (purpose, source_id) {
-            (UpgradePurpose::Execution, None) => acteon_governance::ScopePurpose::Execution,
-            (UpgradePurpose::AuthenticationControl, Some(source_id)) => {
-                acteon_governance::ScopePurpose::AuthenticationControl { source_id }
-            }
-            _ => {
-                return Err(
-                    "authentication-control needs --source-id; execution must omit it".into(),
-                );
-            }
-        };
-        let (store, _lock) = acteon_server::state_factory::create_state(&config.state).await?;
-        let plan = acteon_governance::AuthorityCoordinator::plan_scope_upgrade(
-            store, &namespace, &tenant, purpose, &actor, &reason,
-        )
-        .await?;
-        let status = if let Some(digest) = review_digest {
-            if plan.apply(&digest).await? {
-                "applied"
-            } else {
-                "reconciled"
-            }
-        } else {
-            "preview"
-        };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &serde_json::json!({"status": status, "plan": plan.report()})
-            )?
-        );
-        return Ok(());
-    }
-
-    if let Some(Commands::A2aPushCutover {
-        actor,
-        reason,
-        review_digest,
-    }) = cli.command
-    {
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            )
-            .init();
-        let (store, _lock) = acteon_server::state_factory::create_state(&config.state).await?;
-        let plan =
-            acteon_server::a2a_push_cutover::A2aPushCutoverPlan::preview(store, actor, reason)
-                .await?;
-        let status = if let Some(digest) = review_digest {
-            if plan.apply(&digest).await? {
-                "applied"
-            } else {
-                "already_applied"
-            }
-        } else {
-            "preview"
-        };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &serde_json::json!({"status": status, "plan": plan.report()})
-            )?
-        );
-        return Ok(());
+    if let Some(command) = cli.command {
+        return run_subcommand(command, &config).await;
     }
 
     config.server.validate_exposure(
@@ -229,46 +131,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // effect boundary so refreshing a value does not rewrite durable state.
     let secret_resolver = config.secret_custody.build_resolver()?;
 
-    if config.execution_authority.is_some() {
-        if !config.auth.enabled || config.auth.authority.is_none() {
-            return Err(
-                "execution authority requires enabled shared authentication authority".into(),
-            );
-        }
-        if config.llm_guardrail.enabled
-            || config.embedding.enabled
-            || !config.enrichments.is_empty()
-        {
-            return Err(
-                "execution authority does not yet qualify guardrail, embedding or enrichment calls"
-                    .into(),
-            );
-        }
-    }
+    validate_execution_authority_prerequisites(&config)?;
 
     // Resolve every external finality trust root before publishing any authority.
-    acteon_server::config::validate_finality_source_key_separation(
-        &config.reconciliation_sources,
-        &config.federation_finality_sources,
-        |name| std::env::var(name).ok().map(zeroize::Zeroizing::new),
-    )?;
-    acteon_server::config::validate_federation_capability_key_separation(
-        config.execution_authority.as_ref(),
-        &config.reconciliation_sources,
-        &config.federation_finality_sources,
-        |name| std::env::var(name).ok().map(zeroize::Zeroizing::new),
-    )?;
-    let reconciliation_installations = acteon_server::config::prepare_reconciliation_sources(
-        &config.reconciliation_sources,
-        config.execution_authority.as_ref(),
-        |name| std::env::var(name).ok().map(zeroize::Zeroizing::new),
-    )?;
-    let federation_finality_installations =
-        acteon_server::config::prepare_federation_finality_sources(
-            &config.federation_finality_sources,
-            config.execution_authority.as_ref(),
-            |name| std::env::var(name).ok().map(zeroize::Zeroizing::new),
-        )?;
+    let (reconciliation_installations, federation_finality_installations) =
+        prepare_finality_verifiers(&config)?;
 
     // Initialize tracing subscriber (with optional OpenTelemetry layer).
     // Must happen after config is loaded so we know whether OTel is enabled,
@@ -282,17 +149,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Build the executor config from TOML values.
-    let mut exec_config = ExecutorConfig::default();
-    if let Some(retries) = config.executor.max_retries {
-        exec_config.max_retries = retries;
-    }
-    if let Some(timeout) = config.executor.timeout_seconds {
-        exec_config.execution_timeout = Duration::from_secs(timeout);
-    }
-    if let Some(concurrent) = config.executor.max_concurrent {
-        exec_config.max_concurrent = concurrent;
-    }
+    let exec_config = build_executor_config(&config);
 
     // Install aws-lc-rs (with X25519MLKEM768 post-quantum hybrid key exchange
     // enabled first by default) as the process-wide rustls CryptoProvider before
@@ -300,44 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     acteon_crypto::tls::install_default_crypto_provider();
 
     // Build a shared HTTP client with TLS config for all outbound calls.
-    let loaded_outbound_tls = if config.tls.enabled {
-        if config.tls.client.danger_accept_invalid_certs {
-            warn!(
-                "TLS certificate verification is DISABLED (danger_accept_invalid_certs = true). \
-                 All outbound HTTPS connections will accept any certificate. \
-                 This setting MUST NOT be used in production."
-            );
-        }
-        let client_min_version = acteon_crypto::tls::MinTlsVersion::parse(
-            &config.tls.client.min_version,
-        )
-        .ok_or_else(|| {
-            format!(
-                "invalid tls.client.min_version: {:?}",
-                config.tls.client.min_version
-            )
-        })?;
-        let client_pq_mode =
-            acteon_crypto::tls::PostQuantumTlsMode::parse(&config.tls.client.post_quantum)
-                .ok_or_else(|| {
-                    format!(
-                        "invalid tls.client.post_quantum: {:?}",
-                        config.tls.client.post_quantum
-                    )
-                })?;
-        Some(std::sync::Arc::new(
-            acteon_crypto::tls::LoadedTlsClientConfig::load_with_policy(
-                config.tls.client.cert_path.as_deref(),
-                config.tls.client.key_path.as_deref(),
-                config.tls.client.ca_bundle_path.as_deref(),
-                config.tls.client.danger_accept_invalid_certs,
-                client_min_version,
-                client_pq_mode,
-            )?,
-        ))
-    } else {
-        None
-    };
+    let loaded_outbound_tls = load_outbound_tls(&config)?;
     let http_builder = || -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError> {
         match &loaded_outbound_tls {
             Some(loaded) => loaded.client_builder(),
@@ -378,162 +198,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Validate credentials before an execution runtime can publish permits.
-    let prepared_auth = if config.auth.enabled {
-        let auth_master_key = master_key
-            .as_ref()
-            .ok_or("authentication master key unavailable")?;
-        let auth_path = config.auth.config_path.as_deref().unwrap_or("auth.toml");
-
-        // Resolve relative to the config file's directory.
-        let auth_path = if Path::new(auth_path).is_relative() {
-            Path::new(&cli.config)
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join(auth_path)
-        } else {
-            Path::new(auth_path).to_path_buf()
-        };
-
-        let auth_contents = std::fs::read_to_string(&auth_path)
-            .map_err(|e| format!("failed to read auth config at {}: {e}", auth_path.display()))?;
-        let mut auth_config: acteon_server::auth::config::AuthFileConfig =
-            toml::from_str(&auth_contents)
-                .map_err(|e| format!("failed to parse auth config: {e}"))?;
-
-        decrypt_auth_config(&mut auth_config, auth_master_key)?;
-
-        AuthProvider::validate_configuration(&auth_config)?;
-        if config.auth.authority.is_some() && auth_config.authority_revision.is_none_or(|r| r == 0)
-        {
-            return Err("shared authentication requires a positive authority_revision".into());
-        }
-        Some((auth_path, auth_config))
-    } else {
-        None
-    };
-
-    // Build the rate limiter if enabled.
-    let rate_limiter = if config.rate_limit.enabled {
-        let rl_path = config
-            .rate_limit
-            .config_path
-            .as_deref()
-            .unwrap_or("ratelimit.toml");
-
-        // Resolve relative to the config file's directory.
-        let rl_path = if Path::new(rl_path).is_relative() {
-            Path::new(&cli.config)
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join(rl_path)
-        } else {
-            Path::new(rl_path).to_path_buf()
-        };
-
-        let rl_contents = std::fs::read_to_string(&rl_path).map_err(|e| {
-            format!(
-                "failed to read rate limit config at {}: {e}",
-                rl_path.display()
-            )
-        })?;
-        let rl_config: RateLimitFileConfig = toml::from_str(&rl_contents)
-            .map_err(|e| format!("failed to parse rate limit config: {e}"))?;
-
-        info!(path = %rl_path.display(), "rate limiter initialized");
-        Some(Arc::new(RateLimiter::new(
-            Arc::clone(&store),
-            rl_config,
-            config.rate_limit.on_error,
-        )))
-    } else {
-        None
-    };
-
-    // Create a shared group manager for the gateway and background processor.
+    let prepared_auth = load_prepared_auth(&config, &cli.config, master_key.as_ref())?;
+    let rate_limiter = load_rate_limiter(&config, &cli.config, &store)?;
     let group_manager = Arc::new(GroupManager::new());
-
-    // Parse the payload encryption key(s) if available.
-    //
-    // Key rotation support:
-    //   ACTEON_PAYLOAD_KEYS="kid:hex,kid:hex,..."  (first key encrypts, all decrypt)
-    //   ACTEON_PAYLOAD_KEY="hex"                    (single-key backward compat)
-    let payload_encryptor: Option<Arc<acteon_crypto::PayloadEncryptor>> = if config
-        .encryption
-        .enabled
-    {
-        if let Ok(raw_keys) = std::env::var("ACTEON_PAYLOAD_KEYS") {
-            let mut entries = Vec::new();
-            for pair in raw_keys.split(',') {
-                let pair = pair.trim();
-                if pair.is_empty() {
-                    continue;
-                }
-                let (kid, hex) = pair.split_once(':').ok_or_else(|| {
-                    format!("invalid ACTEON_PAYLOAD_KEYS entry (expected kid:hex): {pair}")
-                })?;
-                let key = acteon_crypto::parse_master_key(hex)
-                    .map_err(|e| format!("invalid key for kid={kid}: {e}"))?;
-                entries.push(acteon_crypto::PayloadKeyEntry {
-                    kid: kid.to_owned(),
-                    key,
-                });
-            }
-            if entries.is_empty() {
-                return Err("ACTEON_PAYLOAD_KEYS is set but contains no valid key entries".into());
-            }
-            info!(
-                key_count = entries.len(),
-                primary_kid = %entries[0].kid,
-                "payload encryption at rest enabled (multi-key)"
-            );
-            Some(Arc::new(acteon_crypto::PayloadEncryptor::with_keys(
-                entries,
-            )))
-        } else if let Ok(raw) = std::env::var("ACTEON_PAYLOAD_KEY") {
-            let key = acteon_crypto::parse_master_key(&raw)
-                .map_err(|e| format!("invalid ACTEON_PAYLOAD_KEY: {e}"))?;
-            let enc = Arc::new(acteon_crypto::PayloadEncryptor::new(key));
-            info!("payload encryption at rest enabled");
-            Some(enc)
-        } else {
-            return Err(
-                    "ACTEON_PAYLOAD_KEY or ACTEON_PAYLOAD_KEYS environment variable is required when encryption.enabled = true".into(),
-                );
-        }
-    } else {
-        None
-    };
-
-    // Wrap audit store with encryption if enabled.
-    // Wrapping order: EncryptingAuditStore(RedactingAuditStore(Inner))
-    // Redaction runs first (on plaintext), then encryption.
-    let audit_store: Option<Arc<dyn acteon_audit::store::AuditStore>> = if let Some(store) =
-        audit_store
-    {
-        // Wrap with redaction if configured.
-        let store = if config.audit.redact.enabled {
-            let redact_config = acteon_audit::RedactConfig::new(config.audit.redact.fields.clone())
-                .with_placeholder(&config.audit.redact.placeholder);
-            Arc::new(acteon_audit::RedactingAuditStore::new(
-                store,
-                &redact_config,
-            )) as Arc<dyn acteon_audit::store::AuditStore>
-        } else {
-            store
-        };
-
-        // Wrap with encryption if enabled.
-        if let Some(ref enc) = payload_encryptor {
-            Some(Arc::new(acteon_audit::EncryptingAuditStore::new(
-                store,
-                Arc::clone(enc),
-            )) as Arc<dyn acteon_audit::store::AuditStore>)
-        } else {
-            Some(store)
-        }
-    } else {
-        None
-    };
+    let payload_encryptor = init_payload_encryptor(&config)?;
+    let audit_store = decorate_audit_store(audit_store, &config, payload_encryptor.as_ref());
 
     // Build the gateway.
     let external_url = config
@@ -623,49 +292,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_attachments_per_action(config.attachments.max_attachments_per_action);
 
     let mut gateway = builder.build()?;
-    let execution_runtime = if let Some(execution_config) = &config.execution_authority {
-        let control = config.auth.authority.as_ref().unwrap();
-        let key = acteon_server::auth::crypto::SecretString::new(
-            std::env::var("ACTEON_EXECUTION_AUTHORITY_KEY")
-                .map_err(|_| "ACTEON_EXECUTION_AUTHORITY_KEY is required for execution authority")?
-                .into(),
-        );
-        let prepared = execution_providers.prepare(
-            execution_config,
-            (&control.namespace, &control.tenant),
-            key.expose_secret().as_bytes(),
-        )?;
-        let runtime = acteon_server::execution_authority::ExecutionAuthorityRuntime::install(
-            &execution_providers,
-            prepared,
-            acteon_server::execution_authority::ExecutionRuntimeDependencies {
-                state: store.clone(),
-                executor: exec_config.clone(),
-                clock: Arc::new(acteon_time::SystemClock::default()),
-                stream_tx: Some(gateway.stream_tx().clone()),
-                audit: gateway.audit_store(),
-                encryptor: payload_encryptor.clone(),
-                outbound_tls: loaded_outbound_tls.clone(),
-                signing_key: zeroize::Zeroizing::new(key.expose_secret().as_bytes().to_vec()),
-            },
-        )
-        .await?;
-        let runtime = if reconciliation_installations.is_empty() {
-            runtime
-        } else {
-            runtime.with_trusted_reconciliation_verifiers(reconciliation_installations)?
-        };
-        let runtime = Arc::new(if federation_finality_installations.is_empty() {
-            runtime
-        } else {
-            runtime.with_trusted_federation_finality_verifiers(federation_finality_installations)?
-        });
-        gateway.install_provider_execution_mediator(runtime.mediator());
-        gateway.install_chain_execution_mediator(runtime.clone());
-        Some(runtime)
-    } else {
-        None
-    };
+    let execution_runtime = install_execution_authority(
+        &config,
+        &execution_providers,
+        &mut gateway,
+        &store,
+        &exec_config,
+        payload_encryptor.as_ref(),
+        loaded_outbound_tls.as_ref(),
+        reconciliation_installations,
+        federation_finality_installations,
+    )
+    .await?;
 
     // Publish authentication only after actual provider construction and gateway
     // validation. A failed runtime definition must not expose new auth tables.
@@ -682,18 +320,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("dead-letter queue enabled");
     }
 
-    // Optionally load rules from a directory.
-    if let Some(ref dir) = config.rules.directory {
-        let path = Path::new(dir);
-        if path.is_dir() {
-            let yaml_frontend = YamlFrontend;
-            let frontends: Vec<&dyn acteon_rules::RuleFrontend> = vec![&yaml_frontend];
-            let count = gateway.load_rules_from_directory(path, &frontends)?;
-            info!(count, directory = %dir, "loaded rules from directory");
-        } else {
-            tracing::warn!(directory = %dir, "rules directory does not exist");
-        }
-    }
+    load_rules_from_dir(&config, &mut gateway)?;
 
     // Invalid credentials or scope projections must not mint deployment permits.
     // Publish only after authentication and rule configuration have succeeded.
@@ -703,165 +330,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
     }
 
-    // Quotas warm lazily through validated, revision-fenced scope reads. A
-    // global canonical scan could bypass a blocked discovery bucket and would
-    // expose partial configuration while warming individual records.
+    bootstrap_gateway_state(
+        &config,
+        &gateway,
+        &store,
+        &group_manager,
+        embedding_bridge.as_ref(),
+        payload_encryptor.as_deref(),
+    )
+    .await;
 
-    // Audit retention reads current durable scope authority. Copying startup
-    // records into embedded definitions would hide later remote changes.
-
-    // Templates and profiles publish together through the same revision-fenced
-    // loader used after mutations and by background reconciliation.
-    match gateway.sync_templates_from_store().await {
-        Ok(count) => info!(count, "loaded template catalog from state store"),
-        Err(error) => tracing::warn!(%error, "failed to load template catalog from state store"),
-    }
-
-    // Load chain definitions from state store on startup.
-    match store
-        .scan_keys_by_kind(acteon_state::KeyKind::ChainDefinition)
-        .await
-    {
-        Ok(entries) => {
-            let mut count = 0usize;
-            for (_key, value) in entries {
-                if let Ok(config) = serde_json::from_str::<acteon_core::ChainConfig>(&value) {
-                    let _ = gateway.set_chain_config(config);
-                    count += 1;
-                }
-            }
-            if count > 0 {
-                info!(count, "loaded chain definitions from state store");
-            }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to load chain definitions from state store");
-        }
-    }
-
-    // Pre-warm the embedding topic cache with topics from loaded rules.
-    if let Some(ref bridge) = embedding_bridge {
-        let rules = gateway.rule_snapshot();
-        let topics: Vec<&str> = rules
-            .rules()
-            .iter()
-            .flat_map(|r| r.condition.semantic_topics())
-            .collect();
-        if !topics.is_empty() {
-            info!(count = topics.len(), "pre-warming embedding topic cache");
-            bridge.warm_topics(&topics).await;
-        }
-    }
-
-    // Recover pending groups from state store on startup.
-    if config.background.enabled
-        && !config.background.namespace.is_empty()
-        && !config.background.tenant.is_empty()
-    {
-        match group_manager
-            .recover_groups(
-                store.as_ref(),
-                &config.background.namespace,
-                &config.background.tenant,
-                payload_encryptor.as_deref(),
-            )
-            .await
-        {
-            Ok(count) if count > 0 => {
-                info!(count, "recovered pending groups from state store");
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to recover groups from state store");
-            }
-        }
-    }
-
-    // Spawn audit cleanup background task if audit is enabled.
-    let _cleanup_handle = if let Some(ref audit) = audit_store {
-        let interval = Duration::from_secs(config.audit.cleanup_interval_seconds);
-        let store = Arc::clone(audit);
-        Some(tokio::spawn(async move {
-            let mut timer = tokio::time::interval(interval);
-            // The first tick completes immediately; skip it so we don't run
-            // cleanup at startup.
-            timer.tick().await;
-            loop {
-                timer.tick().await;
-                match store.cleanup_expired().await {
-                    Ok(0) => {}
-                    Ok(n) => info!(removed = n, "audit cleanup removed expired records"),
-                    Err(e) => tracing::warn!(error = %e, "audit cleanup failed"),
-                }
-            }
-        }))
-    } else {
-        None
-    };
+    let _cleanup_handle = spawn_audit_cleanup_task(&config, audit_store.as_ref());
 
     // Snapshot the SSE broadcast sender before sharing the runtime.
-    // `.clone()` here only clones the Arc inside the
-    // tokio::broadcast::Sender (cheap, fan-out preserved).
     let bg_stream_tx = gateway.stream_tx().clone();
     let gateway = Arc::new(gateway);
 
-    // Rules directory hot-reload watcher. Mirrors the auth/quotas
-    // pattern: debounced (500ms) notify watcher on the configured
-    // directory, recursive so changes to nested files trip a
-    // reload, runs the same routine `POST /v1/rules/reload` would.
-    if config.rules.watch
-        && let Some(ref dir) = config.rules.directory
-    {
-        let dir_path = std::path::PathBuf::from(dir);
-        if dir_path.is_dir() {
-            let gw = Arc::clone(&gateway);
-            acteon_server::file_watcher::spawn_watcher(
-                dir_path.clone(),
-                acteon_server::file_watcher::WatchMode::Directory,
-                acteon_server::file_watcher::DEFAULT_DEBOUNCE,
-                None,
-                move || {
-                    let gw = Arc::clone(&gw);
-                    let dir = dir_path.clone();
-                    async move {
-                        info!(directory = %dir.display(), "reloading rules from directory");
-                        match gw
-                            .load_rules_from_directory_async(dir, vec![Arc::new(YamlFrontend)])
-                            .await
-                        {
-                            Ok(count) => info!(count, "rules reloaded"),
-                            Err(e) => warn!(error = %e, "rules reload failed"),
-                        }
-                    }
-                },
-            );
-        }
-    }
+    spawn_rules_hot_reload_watcher(&config, &gateway);
+
     // Snapshot the Arc<GatewayMetrics> at startup so hot-path metric
-    // increments share the same counters. The inner
-    // counters are AtomicU64 — no lock needed once we hold the Arc.
+    // increments share the same counters.
     let gateway_metrics = gateway.as_ref().metrics_arc();
 
-    // A2A push-notification delivery worker (Phase 4.2). Subscribes
-    // to the gateway's stream broadcast and POSTs every A2A task
-    // event to each registered `TaskPushNotificationConfig`. Spawn
-    // here, after the gateway is wrapped but before any handlers can
-    // emit events, so the subscriber misses nothing.
-    let _a2a_push_worker = {
-        let state_store = gateway.as_ref().state_store().clone();
-        let rx = gateway.as_ref().stream_tx().subscribe();
-        let worker = acteon_server::api::a2a_push_worker::PushDeliveryWorker::new(
-            state_store,
-            acteon_http::GuardedClient::from_builder(
-                http_builder()?.timeout(Duration::from_secs(30)),
-                acteon_http::OutboundPolicy::default(),
-                false,
-            )?,
-            rx,
-        )
-        .with_secret_resolver(secret_resolver.clone());
-        tokio::spawn(worker.run())
-    };
+    // A2A push-notification delivery worker (Phase 4.2).
+    let _a2a_push_worker = spawn_a2a_push_worker(&gateway, &http_builder, secret_resolver)?;
 
     // Spawn background processor for group flushing and timeout processing.
     // This must be after gateway Arc is created so handlers can dispatch notifications.
@@ -904,71 +396,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let swarm_registry = swarm_registry_state.clone();
 
     #[cfg(feature = "bus")]
-    let bus_backend: Option<acteon_bus::SharedBackend> = if config.bus.enabled {
-        let kcfg = acteon_bus::KafkaBusConfig {
-            bootstrap_servers: config.bus.kafka.bootstrap_servers.clone(),
-            client_id: config.bus.kafka.client_id.clone(),
-            produce_timeout_ms: config.bus.kafka.produce_timeout_ms,
-            transactional_id: config.bus.kafka.transactional_id.clone(),
-            transaction_timeout_ms: config.bus.kafka.transaction_timeout_ms,
-            extra: config.bus.kafka.extra.clone(),
-        };
-        match acteon_bus::KafkaBackend::new(&kcfg) {
-            Ok(b) => {
-                info!(
-                    bootstrap = %kcfg.bootstrap_servers,
-                    client_id = %kcfg.client_id,
-                    transactional = kcfg.transactional_id.is_some(),
-                    transactional_id = ?kcfg.transactional_id,
-                    "agentic bus enabled (Kafka backend)"
-                );
-                Some(b as acteon_bus::SharedBackend)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to initialize bus backend; bus endpoints will return 503");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    // Discovery is bounded; publication uncertainty still requires consumer-side
-    // call_id deduplication. Shutdown stops admissions before draining delivery.
-    #[cfg(feature = "bus")]
-    let bus_reconciler_stop = tokio_util::sync::CancellationToken::new();
-    #[cfg(feature = "bus")]
-    let bus_reconciler_handle = if let Some(b) = bus_backend.clone() {
-        let store = gateway.as_ref().state_store().clone();
-        let cfg = acteon_server::bus_reconciler::BusReconcilerConfig {
-            scan_budget: config.background.recovery.budget(),
-            ..Default::default()
-        };
-        cfg.scan_budget.validate()?;
-        info!(
-            interval_s = cfg.interval.as_secs(),
-            min_age_s = cfg.min_age.as_secs(),
-            "spawning bus approval reconciler",
-        );
-        Some(
-            acteon_server::bus_reconciler::spawn_bus_approval_reconciler_with_shutdown(
-                store,
-                b,
-                &cfg,
-                bus_reconciler_stop.clone(),
-            ),
-        )
-    } else {
-        None
-    };
+    let BusSubsystem {
+        backend: bus_backend,
+        reconciler_stop: bus_reconciler_stop,
+        reconciler_handle: bus_reconciler_handle,
+        sessions: bus_sessions,
+    } = init_bus_subsystem(&config, &gateway)?;
 
     let (static_templates, static_quotas) =
         main_serving::bootstrap_static_catalogs(&config, &gateway).await;
 
-    #[cfg(feature = "bus")]
-    let bus_sessions = Arc::new(acteon_server::bus_sessions::BusSessionRegistry::new(
-        config.bus.sessions.clone(),
-    )?);
     let agent_driver_runtime = execution_runtime.clone();
     let timeline = acteon_server::timeline_factory::create(
         &config,
@@ -980,38 +417,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .clone()
         .map(acteon_server::timeline_factory::spawn_maintenance);
     #[cfg(feature = "bus")]
-    if let Some(service) = &timeline {
-        for source in &service.config.sources {
-            let backend = bus_backend
-                .clone()
-                .ok_or("timeline sources require an enabled bus backend")?;
-            let service = Arc::clone(service);
-            let source = source.clone();
-            tokio::spawn(async move {
-                loop {
-                    match acteon_timeline::bus::consume(
-                        Arc::clone(&service),
-                        backend.as_ref(),
-                        &source,
-                    )
-                    .await
-                    {
-                        Err(
-                            error @ (acteon_timeline::Error::Invalid(_)
-                            | acteon_timeline::Error::Conflict
-                            | acteon_timeline::Error::Json(_)),
-                        ) => {
-                            tracing::error!(%error, source=%source.source, "timeline source halted on invalid input");
-                            break;
-                        }
-                        Err(error) => tracing::error!(%error, "timeline source restarting"),
-                        Ok(()) => (),
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                }
-            });
-        }
-    }
+    spawn_timeline_bus_consumers(timeline.as_ref(), bus_backend.as_ref())?;
     let state = AppState {
         timeline,
         gateway: Arc::clone(&gateway),
@@ -1141,5 +547,722 @@ fn run_encrypt() -> Result<(), Box<dyn std::error::Error>> {
 
     let encrypted = encrypt_value(plaintext, &master_key)?;
     println!("{encrypted}");
+    Ok(())
+}
+
+fn init_basic_tracing(to_stderr: bool) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if to_stderr {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(filter)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+}
+
+async fn run_subcommand(
+    command: Commands,
+    config: &ActeonConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        Commands::Encrypt => {
+            init_basic_tracing(false);
+            run_encrypt()
+        }
+        Commands::Migrate => {
+            init_basic_tracing(false);
+            run_migrate(config).await
+        }
+        Commands::ScopeUpgrade {
+            namespace,
+            tenant,
+            purpose,
+            source_id,
+            actor,
+            reason,
+            review_digest,
+        } => {
+            init_basic_tracing(true);
+            let purpose = match (purpose, source_id) {
+                (UpgradePurpose::Execution, None) => acteon_governance::ScopePurpose::Execution,
+                (UpgradePurpose::AuthenticationControl, Some(source_id)) => {
+                    acteon_governance::ScopePurpose::AuthenticationControl { source_id }
+                }
+                _ => {
+                    return Err(
+                        "authentication-control needs --source-id; execution must omit it".into(),
+                    );
+                }
+            };
+            let (store, _lock) = acteon_server::state_factory::create_state(&config.state).await?;
+            let plan = acteon_governance::AuthorityCoordinator::plan_scope_upgrade(
+                store, &namespace, &tenant, purpose, &actor, &reason,
+            )
+            .await?;
+            let status = if let Some(digest) = review_digest {
+                if plan.apply(&digest).await? {
+                    "applied"
+                } else {
+                    "reconciled"
+                }
+            } else {
+                "preview"
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"status": status, "plan": plan.report()})
+                )?
+            );
+            Ok(())
+        }
+        Commands::A2aPushCutover {
+            actor,
+            reason,
+            review_digest,
+        } => {
+            init_basic_tracing(true);
+            let (store, _lock) = acteon_server::state_factory::create_state(&config.state).await?;
+            let plan =
+                acteon_server::a2a_push_cutover::A2aPushCutoverPlan::preview(store, actor, reason)
+                    .await?;
+            let status = if let Some(digest) = review_digest {
+                if plan.apply(&digest).await? {
+                    "applied"
+                } else {
+                    "already_applied"
+                }
+            } else {
+                "preview"
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"status": status, "plan": plan.report()})
+                )?
+            );
+            Ok(())
+        }
+    }
+}
+
+fn validate_execution_authority_prerequisites(
+    config: &ActeonConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if config.execution_authority.is_some() {
+        if !config.auth.enabled || config.auth.authority.is_none() {
+            return Err(
+                "execution authority requires enabled shared authentication authority".into(),
+            );
+        }
+        if config.llm_guardrail.enabled
+            || config.embedding.enabled
+            || !config.enrichments.is_empty()
+        {
+            return Err(
+                "execution authority does not yet qualify guardrail, embedding or enrichment calls"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+type FinalityVerifiers = (
+    Vec<acteon_server::execution_authority::TrustedReconciliationInstallation>,
+    Vec<acteon_server::execution_authority::TrustedFederationFinalityInstallation>,
+);
+
+fn prepare_finality_verifiers(
+    config: &ActeonConfig,
+) -> Result<FinalityVerifiers, Box<dyn std::error::Error>> {
+    let read_env = |name: &str| std::env::var(name).ok().map(zeroize::Zeroizing::new);
+    acteon_server::config::validate_finality_source_key_separation(
+        &config.reconciliation_sources,
+        &config.federation_finality_sources,
+        read_env,
+    )?;
+    acteon_server::config::validate_federation_capability_key_separation(
+        config.execution_authority.as_ref(),
+        &config.reconciliation_sources,
+        &config.federation_finality_sources,
+        read_env,
+    )?;
+    let reconciliation = acteon_server::config::prepare_reconciliation_sources(
+        &config.reconciliation_sources,
+        config.execution_authority.as_ref(),
+        read_env,
+    )?;
+    let federation_finality = acteon_server::config::prepare_federation_finality_sources(
+        &config.federation_finality_sources,
+        config.execution_authority.as_ref(),
+        read_env,
+    )?;
+    Ok((reconciliation, federation_finality))
+}
+
+fn build_executor_config(config: &ActeonConfig) -> ExecutorConfig {
+    let mut exec_config = ExecutorConfig::default();
+    if let Some(retries) = config.executor.max_retries {
+        exec_config.max_retries = retries;
+    }
+    if let Some(timeout) = config.executor.timeout_seconds {
+        exec_config.execution_timeout = Duration::from_secs(timeout);
+    }
+    if let Some(concurrent) = config.executor.max_concurrent {
+        exec_config.max_concurrent = concurrent;
+    }
+    exec_config
+}
+
+fn load_outbound_tls(
+    config: &ActeonConfig,
+) -> Result<Option<Arc<acteon_crypto::tls::LoadedTlsClientConfig>>, Box<dyn std::error::Error>> {
+    if !config.tls.enabled {
+        return Ok(None);
+    }
+    if config.tls.client.danger_accept_invalid_certs {
+        warn!(
+            "TLS certificate verification is DISABLED (danger_accept_invalid_certs = true). \
+             All outbound HTTPS connections will accept any certificate. \
+             This setting MUST NOT be used in production."
+        );
+    }
+    let client_min_version = acteon_crypto::tls::MinTlsVersion::parse(
+        &config.tls.client.min_version,
+    )
+    .ok_or_else(|| {
+        format!(
+            "invalid tls.client.min_version: {:?}",
+            config.tls.client.min_version
+        )
+    })?;
+    let client_pq_mode = acteon_crypto::tls::PostQuantumTlsMode::parse(
+        &config.tls.client.post_quantum,
+    )
+    .ok_or_else(|| {
+        format!(
+            "invalid tls.client.post_quantum: {:?}",
+            config.tls.client.post_quantum
+        )
+    })?;
+    Ok(Some(Arc::new(
+        acteon_crypto::tls::LoadedTlsClientConfig::load_with_policy(
+            config.tls.client.cert_path.as_deref(),
+            config.tls.client.key_path.as_deref(),
+            config.tls.client.ca_bundle_path.as_deref(),
+            config.tls.client.danger_accept_invalid_certs,
+            client_min_version,
+            client_pq_mode,
+        )?,
+    )))
+}
+
+fn resolve_relative_config_path(config_path: &str, relative_or_abs: &str) -> std::path::PathBuf {
+    if Path::new(relative_or_abs).is_relative() {
+        Path::new(config_path)
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(relative_or_abs)
+    } else {
+        Path::new(relative_or_abs).to_path_buf()
+    }
+}
+
+fn load_prepared_auth(
+    config: &ActeonConfig,
+    config_path: &str,
+    master_key: Option<&MasterKey>,
+) -> Result<
+    Option<(
+        std::path::PathBuf,
+        acteon_server::auth::config::AuthFileConfig,
+    )>,
+    Box<dyn std::error::Error>,
+> {
+    if !config.auth.enabled {
+        return Ok(None);
+    }
+    let auth_master_key = master_key.ok_or("authentication master key unavailable")?;
+    let auth_path = resolve_relative_config_path(
+        config_path,
+        config.auth.config_path.as_deref().unwrap_or("auth.toml"),
+    );
+
+    let auth_contents = std::fs::read_to_string(&auth_path)
+        .map_err(|e| format!("failed to read auth config at {}: {e}", auth_path.display()))?;
+    let mut auth_config: acteon_server::auth::config::AuthFileConfig =
+        toml::from_str(&auth_contents).map_err(|e| format!("failed to parse auth config: {e}"))?;
+
+    decrypt_auth_config(&mut auth_config, auth_master_key)?;
+    AuthProvider::validate_configuration(&auth_config)?;
+    if config.auth.authority.is_some() && auth_config.authority_revision.is_none_or(|r| r == 0) {
+        return Err("shared authentication requires a positive authority_revision".into());
+    }
+    Ok(Some((auth_path, auth_config)))
+}
+
+fn load_rate_limiter(
+    config: &ActeonConfig,
+    config_path: &str,
+    store: &Arc<dyn acteon_state::StateStore>,
+) -> Result<Option<Arc<RateLimiter>>, Box<dyn std::error::Error>> {
+    if !config.rate_limit.enabled {
+        return Ok(None);
+    }
+    let rl_path = resolve_relative_config_path(
+        config_path,
+        config
+            .rate_limit
+            .config_path
+            .as_deref()
+            .unwrap_or("ratelimit.toml"),
+    );
+    let rl_contents = std::fs::read_to_string(&rl_path).map_err(|e| {
+        format!(
+            "failed to read rate limit config at {}: {e}",
+            rl_path.display()
+        )
+    })?;
+    let rl_config: RateLimitFileConfig = toml::from_str(&rl_contents)
+        .map_err(|e| format!("failed to parse rate limit config: {e}"))?;
+
+    info!(path = %rl_path.display(), "rate limiter initialized");
+    Ok(Some(Arc::new(RateLimiter::new(
+        Arc::clone(store),
+        rl_config,
+        config.rate_limit.on_error,
+    ))))
+}
+
+/// Parse payload encryption key(s) when `[encryption].enabled = true`.
+///
+/// Key rotation support:
+/// - `ACTEON_PAYLOAD_KEYS="kid:hex,kid:hex,..."` (first key encrypts, all decrypt)
+/// - `ACTEON_PAYLOAD_KEY="hex"` (single-key backward compat)
+fn init_payload_encryptor(
+    config: &ActeonConfig,
+) -> Result<Option<Arc<acteon_crypto::PayloadEncryptor>>, Box<dyn std::error::Error>> {
+    if !config.encryption.enabled {
+        return Ok(None);
+    }
+    if let Ok(raw_keys) = std::env::var("ACTEON_PAYLOAD_KEYS") {
+        let mut entries = Vec::new();
+        for pair in raw_keys.split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let (kid, hex) = pair.split_once(':').ok_or_else(|| {
+                format!("invalid ACTEON_PAYLOAD_KEYS entry (expected kid:hex): {pair}")
+            })?;
+            let key = acteon_crypto::parse_master_key(hex)
+                .map_err(|e| format!("invalid key for kid={kid}: {e}"))?;
+            entries.push(acteon_crypto::PayloadKeyEntry {
+                kid: kid.to_owned(),
+                key,
+            });
+        }
+        if entries.is_empty() {
+            return Err("ACTEON_PAYLOAD_KEYS is set but contains no valid key entries".into());
+        }
+        info!(
+            key_count = entries.len(),
+            primary_kid = %entries[0].kid,
+            "payload encryption at rest enabled (multi-key)"
+        );
+        Ok(Some(Arc::new(acteon_crypto::PayloadEncryptor::with_keys(
+            entries,
+        ))))
+    } else if let Ok(raw) = std::env::var("ACTEON_PAYLOAD_KEY") {
+        let key = acteon_crypto::parse_master_key(&raw)
+            .map_err(|e| format!("invalid ACTEON_PAYLOAD_KEY: {e}"))?;
+        info!("payload encryption at rest enabled");
+        Ok(Some(Arc::new(acteon_crypto::PayloadEncryptor::new(key))))
+    } else {
+        Err(
+            "ACTEON_PAYLOAD_KEY or ACTEON_PAYLOAD_KEYS environment variable is required when encryption.enabled = true"
+                .into(),
+        )
+    }
+}
+
+/// Wrap the audit store with redaction (runs first on plaintext) and encryption.
+fn decorate_audit_store(
+    audit_store: Option<Arc<dyn acteon_audit::store::AuditStore>>,
+    config: &ActeonConfig,
+    payload_encryptor: Option<&Arc<acteon_crypto::PayloadEncryptor>>,
+) -> Option<Arc<dyn acteon_audit::store::AuditStore>> {
+    let store = audit_store?;
+    let store = if config.audit.redact.enabled {
+        let redact_config = acteon_audit::RedactConfig::new(config.audit.redact.fields.clone())
+            .with_placeholder(&config.audit.redact.placeholder);
+        Arc::new(acteon_audit::RedactingAuditStore::new(
+            store,
+            &redact_config,
+        )) as Arc<dyn acteon_audit::store::AuditStore>
+    } else {
+        store
+    };
+    if let Some(enc) = payload_encryptor {
+        Some(Arc::new(acteon_audit::EncryptingAuditStore::new(
+            store,
+            Arc::clone(enc),
+        )) as Arc<dyn acteon_audit::store::AuditStore>)
+    } else {
+        Some(store)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_execution_authority(
+    config: &ActeonConfig,
+    execution_providers: &acteon_server::execution_authority::ExecutionProviderRegistry,
+    gateway: &mut acteon_gateway::Gateway,
+    store: &Arc<dyn acteon_state::StateStore>,
+    exec_config: &ExecutorConfig,
+    payload_encryptor: Option<&Arc<acteon_crypto::PayloadEncryptor>>,
+    loaded_outbound_tls: Option<&Arc<acteon_crypto::tls::LoadedTlsClientConfig>>,
+    reconciliation_installations: Vec<
+        acteon_server::execution_authority::TrustedReconciliationInstallation,
+    >,
+    federation_finality_installations: Vec<
+        acteon_server::execution_authority::TrustedFederationFinalityInstallation,
+    >,
+) -> Result<
+    Option<Arc<acteon_server::execution_authority::ExecutionAuthorityRuntime>>,
+    Box<dyn std::error::Error>,
+> {
+    let Some(execution_config) = &config.execution_authority else {
+        return Ok(None);
+    };
+    let control = config.auth.authority.as_ref().unwrap();
+    let key = acteon_server::auth::crypto::SecretString::new(
+        std::env::var("ACTEON_EXECUTION_AUTHORITY_KEY")
+            .map_err(|_| "ACTEON_EXECUTION_AUTHORITY_KEY is required for execution authority")?
+            .into(),
+    );
+    let prepared = execution_providers.prepare(
+        execution_config,
+        (&control.namespace, &control.tenant),
+        key.expose_secret().as_bytes(),
+    )?;
+    let runtime = acteon_server::execution_authority::ExecutionAuthorityRuntime::install(
+        execution_providers,
+        prepared,
+        acteon_server::execution_authority::ExecutionRuntimeDependencies {
+            state: store.clone(),
+            executor: exec_config.clone(),
+            clock: Arc::new(acteon_time::SystemClock::default()),
+            stream_tx: Some(gateway.stream_tx().clone()),
+            audit: gateway.audit_store(),
+            encryptor: payload_encryptor.cloned(),
+            outbound_tls: loaded_outbound_tls.cloned(),
+            signing_key: zeroize::Zeroizing::new(key.expose_secret().as_bytes().to_vec()),
+        },
+    )
+    .await?;
+    let runtime = if reconciliation_installations.is_empty() {
+        runtime
+    } else {
+        runtime.with_trusted_reconciliation_verifiers(reconciliation_installations)?
+    };
+    let runtime = Arc::new(if federation_finality_installations.is_empty() {
+        runtime
+    } else {
+        runtime.with_trusted_federation_finality_verifiers(federation_finality_installations)?
+    });
+    gateway.install_provider_execution_mediator(runtime.mediator());
+    gateway.install_chain_execution_mediator(runtime.clone());
+    Ok(Some(runtime))
+}
+
+fn load_rules_from_dir(
+    config: &ActeonConfig,
+    gateway: &mut acteon_gateway::Gateway,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(ref dir) = config.rules.directory {
+        let path = Path::new(dir);
+        if path.is_dir() {
+            let yaml_frontend = YamlFrontend;
+            let frontends: Vec<&dyn acteon_rules::RuleFrontend> = vec![&yaml_frontend];
+            let count = gateway.load_rules_from_directory(path, &frontends)?;
+            info!(count, directory = %dir, "loaded rules from directory");
+        } else {
+            tracing::warn!(directory = %dir, "rules directory does not exist");
+        }
+    }
+    Ok(())
+}
+
+async fn bootstrap_gateway_state(
+    config: &ActeonConfig,
+    gateway: &acteon_gateway::Gateway,
+    store: &Arc<dyn acteon_state::StateStore>,
+    group_manager: &Arc<GroupManager>,
+    embedding_bridge: Option<&Arc<acteon_embedding::EmbeddingBridge>>,
+    payload_encryptor: Option<&acteon_crypto::PayloadEncryptor>,
+) {
+    // Templates and profiles publish together through the same revision-fenced
+    // loader used after mutations and by background reconciliation.
+    match gateway.sync_templates_from_store().await {
+        Ok(count) => info!(count, "loaded template catalog from state store"),
+        Err(error) => tracing::warn!(%error, "failed to load template catalog from state store"),
+    }
+
+    // Load chain definitions from state store on startup.
+    match store
+        .scan_keys_by_kind(acteon_state::KeyKind::ChainDefinition)
+        .await
+    {
+        Ok(entries) => {
+            let mut count = 0usize;
+            for (_key, value) in entries {
+                if let Ok(chain_cfg) = serde_json::from_str::<acteon_core::ChainConfig>(&value) {
+                    let _ = gateway.set_chain_config(chain_cfg);
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                info!(count, "loaded chain definitions from state store");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load chain definitions from state store");
+        }
+    }
+
+    // Pre-warm the embedding topic cache with topics from loaded rules.
+    if let Some(bridge) = embedding_bridge {
+        let rules = gateway.rule_snapshot();
+        let topics: Vec<&str> = rules
+            .rules()
+            .iter()
+            .flat_map(|r| r.condition.semantic_topics())
+            .collect();
+        if !topics.is_empty() {
+            info!(count = topics.len(), "pre-warming embedding topic cache");
+            bridge.warm_topics(&topics).await;
+        }
+    }
+
+    // Recover pending groups from state store on startup.
+    if config.background.enabled
+        && !config.background.namespace.is_empty()
+        && !config.background.tenant.is_empty()
+    {
+        match group_manager
+            .recover_groups(
+                store.as_ref(),
+                &config.background.namespace,
+                &config.background.tenant,
+                payload_encryptor,
+            )
+            .await
+        {
+            Ok(count) if count > 0 => {
+                info!(count, "recovered pending groups from state store");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to recover groups from state store");
+            }
+        }
+    }
+}
+
+fn spawn_audit_cleanup_task(
+    config: &ActeonConfig,
+    audit_store: Option<&Arc<dyn acteon_audit::store::AuditStore>>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let audit = audit_store?;
+    let interval = Duration::from_secs(config.audit.cleanup_interval_seconds);
+    let store = Arc::clone(audit);
+    Some(tokio::spawn(async move {
+        let mut timer = tokio::time::interval(interval);
+        // The first tick completes immediately; skip it so we don't run
+        // cleanup at startup.
+        timer.tick().await;
+        loop {
+            timer.tick().await;
+            match store.cleanup_expired().await {
+                Ok(0) => {}
+                Ok(n) => info!(removed = n, "audit cleanup removed expired records"),
+                Err(e) => tracing::warn!(error = %e, "audit cleanup failed"),
+            }
+        }
+    }))
+}
+
+fn spawn_rules_hot_reload_watcher(config: &ActeonConfig, gateway: &Arc<acteon_gateway::Gateway>) {
+    if config.rules.watch
+        && let Some(ref dir) = config.rules.directory
+    {
+        let dir_path = std::path::PathBuf::from(dir);
+        if dir_path.is_dir() {
+            let gw = Arc::clone(gateway);
+            acteon_server::file_watcher::spawn_watcher(
+                dir_path.clone(),
+                acteon_server::file_watcher::WatchMode::Directory,
+                acteon_server::file_watcher::DEFAULT_DEBOUNCE,
+                None,
+                move || {
+                    let gw = Arc::clone(&gw);
+                    let dir = dir_path.clone();
+                    async move {
+                        info!(directory = %dir.display(), "reloading rules from directory");
+                        match gw
+                            .load_rules_from_directory_async(dir, vec![Arc::new(YamlFrontend)])
+                            .await
+                        {
+                            Ok(count) => info!(count, "rules reloaded"),
+                            Err(e) => warn!(error = %e, "rules reload failed"),
+                        }
+                    }
+                },
+            );
+        }
+    }
+}
+
+fn spawn_a2a_push_worker<F>(
+    gateway: &Arc<acteon_gateway::Gateway>,
+    http_builder: &F,
+    secret_resolver: Arc<acteon_secrets::SecretResolver>,
+) -> Result<tokio::task::JoinHandle<()>, Box<dyn std::error::Error>>
+where
+    F: Fn() -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError>,
+{
+    let state_store = gateway.as_ref().state_store().clone();
+    let rx = gateway.as_ref().stream_tx().subscribe();
+    let worker = acteon_server::api::a2a_push_worker::PushDeliveryWorker::new(
+        state_store,
+        acteon_http::GuardedClient::from_builder(
+            http_builder()?.timeout(Duration::from_secs(30)),
+            acteon_http::OutboundPolicy::default(),
+            false,
+        )?,
+        rx,
+    )
+    .with_secret_resolver(secret_resolver);
+    Ok(tokio::spawn(worker.run()))
+}
+
+#[cfg(feature = "bus")]
+struct BusSubsystem {
+    backend: Option<acteon_bus::SharedBackend>,
+    reconciler_stop: tokio_util::sync::CancellationToken,
+    reconciler_handle: Option<tokio::task::JoinHandle<()>>,
+    sessions: Arc<acteon_server::bus_sessions::BusSessionRegistry>,
+}
+
+#[cfg(feature = "bus")]
+fn init_bus_subsystem(
+    config: &ActeonConfig,
+    gateway: &Arc<acteon_gateway::Gateway>,
+) -> Result<BusSubsystem, Box<dyn std::error::Error>> {
+    let bus_backend: Option<acteon_bus::SharedBackend> = if config.bus.enabled {
+        let kcfg = acteon_bus::KafkaBusConfig {
+            bootstrap_servers: config.bus.kafka.bootstrap_servers.clone(),
+            client_id: config.bus.kafka.client_id.clone(),
+            produce_timeout_ms: config.bus.kafka.produce_timeout_ms,
+            transactional_id: config.bus.kafka.transactional_id.clone(),
+            transaction_timeout_ms: config.bus.kafka.transaction_timeout_ms,
+            extra: config.bus.kafka.extra.clone(),
+        };
+        match acteon_bus::KafkaBackend::new(&kcfg) {
+            Ok(b) => {
+                info!(
+                    bootstrap = %kcfg.bootstrap_servers,
+                    client_id = %kcfg.client_id,
+                    transactional = kcfg.transactional_id.is_some(),
+                    transactional_id = ?kcfg.transactional_id,
+                    "agentic bus enabled (Kafka backend)"
+                );
+                Some(b as acteon_bus::SharedBackend)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to initialize bus backend; bus endpoints will return 503");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let bus_reconciler_stop = tokio_util::sync::CancellationToken::new();
+    let bus_reconciler_handle = if let Some(b) = bus_backend.clone() {
+        let store = gateway.as_ref().state_store().clone();
+        let cfg = acteon_server::bus_reconciler::BusReconcilerConfig {
+            scan_budget: config.background.recovery.budget(),
+            ..Default::default()
+        };
+        cfg.scan_budget.validate()?;
+        info!(
+            interval_s = cfg.interval.as_secs(),
+            min_age_s = cfg.min_age.as_secs(),
+            "spawning bus approval reconciler",
+        );
+        Some(
+            acteon_server::bus_reconciler::spawn_bus_approval_reconciler_with_shutdown(
+                store,
+                b,
+                &cfg,
+                bus_reconciler_stop.clone(),
+            ),
+        )
+    } else {
+        None
+    };
+
+    let bus_sessions = Arc::new(acteon_server::bus_sessions::BusSessionRegistry::new(
+        config.bus.sessions.clone(),
+    )?);
+
+    Ok(BusSubsystem {
+        backend: bus_backend,
+        reconciler_stop: bus_reconciler_stop,
+        reconciler_handle: bus_reconciler_handle,
+        sessions: bus_sessions,
+    })
+}
+
+#[cfg(feature = "bus")]
+fn spawn_timeline_bus_consumers(
+    timeline: Option<&Arc<acteon_timeline::TimelineService>>,
+    bus_backend: Option<&acteon_bus::SharedBackend>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(service) = timeline else {
+        return Ok(());
+    };
+    for source in &service.config.sources {
+        let backend = bus_backend
+            .cloned()
+            .ok_or("timeline sources require an enabled bus backend")?;
+        let service = Arc::clone(service);
+        let source = source.clone();
+        tokio::spawn(async move {
+            loop {
+                match acteon_timeline::bus::consume(Arc::clone(&service), backend.as_ref(), &source)
+                    .await
+                {
+                    Err(
+                        error @ (acteon_timeline::Error::Invalid(_)
+                        | acteon_timeline::Error::Conflict
+                        | acteon_timeline::Error::Json(_)),
+                    ) => {
+                        tracing::error!(%error, source=%source.source, "timeline source halted on invalid input");
+                        break;
+                    }
+                    Err(error) => tracing::error!(%error, "timeline source restarting"),
+                    Ok(()) => (),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+    }
     Ok(())
 }
