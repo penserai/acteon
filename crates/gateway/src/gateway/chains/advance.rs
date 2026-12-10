@@ -12,10 +12,10 @@ use acteon_state::{KeyKind, StateKey};
 use crate::error::GatewayError;
 use crate::gateway::DispatchOrigin;
 
+use super::advance_outcome::{OutcomeDisposition, StepOutcomeContext};
 use super::{
     CHAIN_ANCESTRY_LABEL, CHAIN_PARENT_ID_LABEL, CHAIN_PARENT_STEP_LABEL, CHAIN_ROOT_ACTION_LABEL,
-    Gateway, chain_dispatch_failure, chain_step_action_type, gateway_error_is_retryable,
-    normalize_chain_dispatch_outcome,
+    Gateway, chain_dispatch_failure, gateway_error_is_retryable, normalize_chain_dispatch_outcome,
 };
 
 impl Gateway {
@@ -342,102 +342,18 @@ impl Gateway {
                 + 1
         });
 
-        // Build the synthetic action. A provider step executes it directly;
-        // a dispatch step sends it back through the full gateway pipeline.
-        let (provider, action_type) = dispatch_config.map_or_else(
-            || {
-                (
-                    step_config.provider.as_str(),
-                    step_config.action_type.as_str(),
-                )
-            },
-            |config| (config.provider.as_str(), config.action_type.as_str()),
+        let (mut step_action, dispatch_preflight_error) = self.build_chain_step_action(
+            namespace,
+            tenant,
+            chain_id,
+            step_idx,
+            step_config,
+            &chain_config,
+            &chain_state,
+            dispatch_config,
+            next_attempt,
+            payload,
         );
-        let mut step_action = Action::new(namespace, tenant, provider, action_type, payload);
-        let mut dispatch_preflight_error = None;
-
-        if let Some(config) = dispatch_config {
-            let stable_identity = format!(
-                "{namespace}\0{tenant}\0{chain_id}\0{}\0{next_attempt}",
-                step_config.name
-            );
-            step_action.id = ActionId::new(format!(
-                "chain-dispatch-{}",
-                uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, stable_identity.as_bytes())
-            ));
-            if config.inherit_metadata {
-                step_action.metadata = chain_state.origin_action.metadata.clone();
-            }
-            step_action
-                .trace_context
-                .clone_from(&chain_state.origin_action.trace_context);
-            if let Some(ancestry) = chain_state
-                .origin_action
-                .metadata
-                .labels
-                .get(CHAIN_ANCESTRY_LABEL)
-            {
-                step_action
-                    .metadata
-                    .labels
-                    .insert(CHAIN_ANCESTRY_LABEL.to_owned(), ancestry.clone());
-            }
-            if let Some(root_action_id) = chain_state
-                .origin_action
-                .metadata
-                .labels
-                .get(CHAIN_ROOT_ACTION_LABEL)
-            {
-                step_action
-                    .metadata
-                    .labels
-                    .insert(CHAIN_ROOT_ACTION_LABEL.to_owned(), root_action_id.clone());
-            }
-            step_action
-                .metadata
-                .labels
-                .insert(CHAIN_PARENT_ID_LABEL.to_owned(), chain_id.to_owned());
-            step_action
-                .metadata
-                .labels
-                .insert(CHAIN_PARENT_STEP_LABEL.to_owned(), step_idx.to_string());
-            step_action
-                .metadata
-                .labels
-                .entry(CHAIN_ROOT_ACTION_LABEL.to_owned())
-                .or_insert_with(|| chain_state.origin_action.id.to_string());
-
-            step_action.dedup_key = if let Some(template) = &config.dedup_key {
-                let resolved = crate::chain::resolve_template(
-                    &serde_json::Value::String(template.clone()),
-                    &chain_state.origin_action,
-                    &chain_state.step_results,
-                    &chain_config.steps,
-                    chain_id,
-                    step_idx,
-                    &chain_state.execution_path,
-                    &chain_state.parallel_sub_results,
-                );
-                match resolved {
-                    serde_json::Value::String(value) if !value.trim().is_empty() => Some(value),
-                    _ => {
-                        dispatch_preflight_error = Some(chain_dispatch_failure(
-                            "invalid_dedup_key",
-                            "dispatch dedup_key template must resolve to a non-empty string"
-                                .to_owned(),
-                            false,
-                        ));
-                        None
-                    }
-                }
-            } else {
-                Some(format!(
-                    "chain-dispatch:{chain_id}:{}:a{next_attempt}",
-                    step_config.name
-                ))
-            };
-        }
-        self.sign_server_action(&mut step_action);
 
         // Idempotency: ensure this step is not executed twice.
         let step_dedup_key = StateKey::new(
@@ -530,111 +446,27 @@ impl Gateway {
 
         // Enforce tenant quota for direct provider steps so chains cannot
         // bypass limits. Full-pipeline dispatch steps perform this inside
-        // `dispatch_inner`. Degrade outcomes swap the provider and
-        // re-check so the fallback provider's own budget is also
-        // enforced (matching the semantics in `dispatch_inner`).
-        // The hop limit prevents a misconfigured chain of degrade
-        // policies from looping indefinitely.
-        if dispatch_config.is_none() {
-            const MAX_QUOTA_DEGRADE_HOPS: usize = 3;
-            let mut hops = 0usize;
-            let mut blocked: Option<ActionOutcome> = None;
-            loop {
-                // Chain steps run asynchronously from the original
-                // dispatch — the user-facing caller is not in scope,
-                // so principal-scoped policies never match a chain
-                // step. Tenant-wide and provider-scoped budgets are
-                // still enforced normally.
-                let quota_outcome = if hops == 0 {
-                    self.check_quota(&step_action, None).await?
-                } else {
-                    // Fallback mode: only provider-scoped policies
-                    // are re-evaluated so the generic tenant-wide
-                    // budget is not double-charged on each degrade
-                    // hop.
-                    self.check_quota_fallback(&step_action, None).await?
-                };
-                let Some(quota_outcome) = quota_outcome else {
-                    break;
-                };
-                match quota_outcome {
-                    ActionOutcome::QuotaExceeded {
-                        ref overage_behavior,
-                        ..
-                    } if overage_behavior.starts_with("degrade:")
-                        && hops < MAX_QUOTA_DEGRADE_HOPS =>
-                    {
-                        if let Some(fallback) = overage_behavior.strip_prefix("degrade:") {
-                            info!(
-                                chain_id = %chain_id,
-                                step = %step_config.name,
-                                from = %step_action.provider,
-                                to = %fallback,
-                                "quota exceeded — degrading chain step to fallback provider"
-                            );
-                            step_action.provider = fallback.into();
-                            hops += 1;
-                            continue;
-                        }
-                        blocked = Some(quota_outcome);
-                        break;
-                    }
-                    ActionOutcome::QuotaExceeded {
-                        ref overage_behavior,
-                        ..
-                    } if overage_behavior == "block"
-                        || overage_behavior.starts_with("degrade:") =>
-                    {
-                        // Block, or a degrade that exhausted the hop limit.
-                        blocked = Some(quota_outcome);
-                        break;
-                    }
-                    _ => {
-                        // Warn / Notify already recorded by check_quota;
-                        // proceed with execution on the current provider.
-                        break;
-                    }
-                }
-            }
-            if let Some(_blocked) = blocked {
-                let now = self.clock.now();
-                chain_state.step_results[step_idx] = Some(StepResult {
-                    step_name: step_config.name.clone(),
-                    success: false,
-                    response_body: None,
-                    error: Some("quota exceeded — chain step blocked".to_string()),
-                    completed_at: now,
-                    attempt: None,
-                    started_at: None,
-                });
-                chain_state.status = ChainStatus::Failed;
-                chain_state.updated_at = now;
-                self.persist_chain_state(&chain_key, &mut chain_state, self.completed_chain_ttl)
-                    .await?;
-                self.cleanup_pending_chain(namespace, tenant, chain_id)
-                    .await?;
-                self.metrics.increment_chains_failed();
-                if let Some(ref sr) = chain_state.step_results[step_idx] {
-                    self.emit_chain_step_audit(
-                        &chain_state,
-                        step_config,
-                        step_idx,
-                        "chain_step_quota_exceeded",
-                        sr,
-                        Duration::ZERO,
-                        None,
-                    )
-                    .await;
-                }
-                self.emit_chain_terminal_audit(&chain_state, "chain_failed")
-                    .await;
-                let _ = self.state.delete(&step_dedup_key).await;
-                guard
-                    .release()
-                    .await
-                    .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-                return Ok(());
-            }
+        // `dispatch_inner`.
+        if dispatch_config.is_none()
+            && !self
+                .enforce_chain_step_quota(
+                    namespace,
+                    tenant,
+                    chain_id,
+                    &chain_key,
+                    &step_dedup_key,
+                    step_idx,
+                    step_config,
+                    &mut chain_state,
+                    &mut step_action,
+                )
+                .await?
+        {
+            guard
+                .release()
+                .await
+                .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
+            return Ok(());
         }
 
         let step_payload = step_action.payload.clone();
@@ -758,535 +590,27 @@ impl Gateway {
             chain_state.status = ChainStatus::Running;
         }
 
-        let current_attempt = if step_idx < chain_state.step_attempts.len() {
-            chain_state.step_attempts[step_idx]
-        } else {
-            1
+        let outcome_ctx = StepOutcomeContext {
+            namespace,
+            tenant,
+            chain_id,
+            chain_key: &chain_key,
+            pending_key: &pending_key,
+            step_idx,
+            step_config,
+            chain_config: &chain_config,
+            step_index_map: &step_index_map,
+            step_payload: &step_payload,
+            step_started_at,
+            step_duration,
+            now,
         };
-
-        match &outcome {
-            ActionOutcome::Executed(resp) => {
-                // Record successful attempt in history.
-                if step_idx < chain_state.step_history.len() {
-                    chain_state.step_history[step_idx].push(acteon_core::chain::StepAttempt {
-                        attempt: current_attempt,
-                        started_at: step_started_at,
-                        completed_at: now,
-                        success: true,
-                        response_body: Some(resp.body.clone()),
-                        error: None,
-                        duration_ms: step_duration.as_millis().try_into().unwrap_or(u64::MAX),
-                    });
-                }
-
-                let step_result = StepResult {
-                    step_name: step_config.name.clone(),
-                    success: true,
-                    response_body: Some(resp.body.clone()),
-                    error: None,
-                    completed_at: now,
-                    attempt: Some(current_attempt),
-                    started_at: Some(step_started_at),
-                };
-                chain_state.step_results[step_idx] = Some(step_result.clone());
-
-                // Determine next step using branch evaluation.
-                let next_step_idx =
-                    Self::resolve_next_step(&chain_config, step_idx, &step_result, &step_index_map);
-
-                if let Some(next_idx) = next_step_idx {
-                    // Advance to the next step (may be non-sequential for branching).
-                    chain_state.current_step = next_idx;
-                    chain_state.updated_at = now;
-                    chain_state
-                        .execution_path
-                        .push(chain_config.steps[next_idx].name.clone());
-                    self.persist_chain_state(&chain_key, &mut chain_state, None)
-                        .await?;
-                    let ready_at = chain_config.steps[next_idx]
-                        .delay_seconds
-                        .map_or(0, |d| now.timestamp_millis() + (d.cast_signed() * 1000));
-                    self.state.index_chain_ready(&pending_key, ready_at).await?;
-                    // step success, more steps
-                    self.emit_chain_step_audit(
-                        &chain_state,
-                        step_config,
-                        step_idx,
-                        "chain_step_completed",
-                        &step_result,
-                        step_duration,
-                        Some(&step_payload),
-                    )
-                    .await;
-                    self.emit_stream_event(StreamEvent {
-                        id: uuid::Uuid::now_v7().to_string(),
-                        timestamp: self.clock.now(),
-                        event_type: StreamEventType::ChainStepCompleted {
-                            chain_id: chain_id.to_string(),
-                            step_name: step_config.name.clone(),
-                            step_index: step_idx,
-                            success: true,
-                            next_step: Some(chain_config.steps[next_idx].name.clone()),
-                        },
-                        namespace: namespace.to_string(),
-                        tenant: tenant.to_string(),
-                        action_type: Some(chain_step_action_type(step_config)),
-                        action_id: Some(chain_state.origin_action.id.to_string()),
-                    });
-                } else {
-                    // Chain completed successfully.
-                    chain_state.status = ChainStatus::Completed;
-                    chain_state.updated_at = now;
-                    self.persist_chain_state(
-                        &chain_key,
-                        &mut chain_state,
-                        self.completed_chain_ttl,
-                    )
-                    .await?;
-                    self.cleanup_pending_chain(namespace, tenant, chain_id)
-                        .await?;
-                    self.metrics.increment_chains_completed();
-                    // step success, chain completed
-                    self.emit_chain_step_audit(
-                        &chain_state,
-                        step_config,
-                        step_idx,
-                        "chain_step_completed",
-                        &step_result,
-                        step_duration,
-                        Some(&step_payload),
-                    )
-                    .await;
-                    self.emit_chain_terminal_audit(&chain_state, "chain_completed")
-                        .await;
-                    self.emit_stream_event(StreamEvent {
-                        id: uuid::Uuid::now_v7().to_string(),
-                        timestamp: self.clock.now(),
-                        event_type: StreamEventType::ChainStepCompleted {
-                            chain_id: chain_id.to_string(),
-                            step_name: step_config.name.clone(),
-                            step_index: step_idx,
-                            success: true,
-                            next_step: None,
-                        },
-                        namespace: namespace.to_string(),
-                        tenant: tenant.to_string(),
-                        action_type: Some(chain_step_action_type(step_config)),
-                        action_id: Some(chain_state.origin_action.id.to_string()),
-                    });
-                    self.emit_stream_event(StreamEvent {
-                        id: uuid::Uuid::now_v7().to_string(),
-                        timestamp: self.clock.now(),
-                        event_type: StreamEventType::ChainCompleted {
-                            chain_id: chain_id.to_string(),
-                            status: "completed".to_string(),
-                            execution_path: chain_state.execution_path.clone(),
-                        },
-                        namespace: namespace.to_string(),
-                        tenant: tenant.to_string(),
-                        action_type: Some(chain_state.chain_name.clone()),
-                        action_id: Some(chain_state.origin_action.id.to_string()),
-                    });
-                    info!(chain_id = %chain_id, "chain completed successfully");
-                }
-            }
-            ActionOutcome::Failed(err) => {
-                let current_attempt = if step_idx < chain_state.step_attempts.len() {
-                    chain_state.step_attempts[step_idx]
-                } else {
-                    1
-                };
-
-                // Record this attempt in step history.
-                if step_idx < chain_state.step_history.len() {
-                    chain_state.step_history[step_idx].push(acteon_core::chain::StepAttempt {
-                        attempt: current_attempt,
-                        started_at: step_started_at,
-                        completed_at: now,
-                        success: false,
-                        response_body: None,
-                        error: Some(err.message.clone()),
-                        duration_ms: step_duration.as_millis().try_into().unwrap_or(u64::MAX),
-                    });
-                }
-
-                // Check retry policy before applying on_failure.
-                if let Some(ref retry_policy) = step_config.retry
-                    && current_attempt <= retry_policy.max_retries
-                    && err.retryable
-                {
-                    let delay_ms = retry_policy.compute_delay_ms(current_attempt);
-                    info!(
-                        chain_id = %chain_id,
-                        step = %step_config.name,
-                        attempt = current_attempt,
-                        max_retries = retry_policy.max_retries,
-                        delay_ms = delay_ms,
-                        "step failed, scheduling retry"
-                    );
-
-                    // Clear dedup key so the retry can execute.
-                    let dedup_key = StateKey::new(
-                        namespace,
-                        tenant,
-                        KeyKind::Dedup,
-                        format!(
-                            "chain-step:{chain_id}:{}:a{current_attempt}",
-                            step_config.name
-                        ),
-                    );
-                    let _ = self.state.delete(&dedup_key).await;
-
-                    // Don't record a final step_result yet — leave it as None for re-execution.
-                    chain_state.step_results[step_idx] = None;
-                    chain_state.updated_at = now;
-                    self.persist_chain_state(&chain_key, &mut chain_state, None)
-                        .await?;
-
-                    let ready_at =
-                        now.timestamp_millis() + i64::try_from(delay_ms).unwrap_or(i64::MAX);
-                    self.state.index_chain_ready(&pending_key, ready_at).await?;
-
-                    // Emit retry audit event.
-                    let retry_result = StepResult {
-                        step_name: step_config.name.clone(),
-                        success: false,
-                        response_body: None,
-                        error: Some(err.message.clone()),
-                        completed_at: now,
-                        attempt: Some(current_attempt),
-                        started_at: Some(step_started_at),
-                    };
-                    self.emit_chain_step_audit(
-                        &chain_state,
-                        step_config,
-                        step_idx,
-                        "chain_step_retrying",
-                        &retry_result,
-                        step_duration,
-                        Some(&step_payload),
-                    )
-                    .await;
-
-                    return Ok(());
-                }
-
-                let step_policy = step_config
-                    .on_failure
-                    .as_ref()
-                    .unwrap_or(&acteon_core::chain::StepFailurePolicy::Abort);
-
-                chain_state.step_results[step_idx] = Some(StepResult {
-                    step_name: step_config.name.clone(),
-                    success: false,
-                    response_body: None,
-                    error: Some(err.message.clone()),
-                    completed_at: now,
-                    attempt: Some(current_attempt),
-                    started_at: Some(step_started_at),
-                });
-
-                match step_policy {
-                    acteon_core::chain::StepFailurePolicy::Abort => {
-                        chain_state.status = ChainStatus::Failed;
-                        chain_state.updated_at = now;
-                        self.persist_chain_state(
-                            &chain_key,
-                            &mut chain_state,
-                            self.completed_chain_ttl,
-                        )
-                        .await?;
-                        self.cleanup_pending_chain(namespace, tenant, chain_id)
-                            .await?;
-                        self.metrics.increment_chains_failed();
-                        // #5: step failed, Abort
-                        if let Some(ref sr) = chain_state.step_results[step_idx] {
-                            self.emit_chain_step_audit(
-                                &chain_state,
-                                step_config,
-                                step_idx,
-                                "chain_step_failed",
-                                sr,
-                                step_duration,
-                                Some(&step_payload),
-                            )
-                            .await;
-                        }
-                        self.emit_chain_terminal_audit(&chain_state, "chain_failed")
-                            .await;
-                        self.emit_stream_event(StreamEvent {
-                            id: uuid::Uuid::now_v7().to_string(),
-                            timestamp: self.clock.now(),
-                            event_type: StreamEventType::ChainStepCompleted {
-                                chain_id: chain_id.to_string(),
-                                step_name: step_config.name.clone(),
-                                step_index: step_idx,
-                                success: false,
-                                next_step: None,
-                            },
-                            namespace: namespace.to_string(),
-                            tenant: tenant.to_string(),
-                            action_type: Some(chain_step_action_type(step_config)),
-                            action_id: Some(chain_state.origin_action.id.to_string()),
-                        });
-                        self.emit_stream_event(StreamEvent {
-                            id: uuid::Uuid::now_v7().to_string(),
-                            timestamp: self.clock.now(),
-                            event_type: StreamEventType::ChainCompleted {
-                                chain_id: chain_id.to_string(),
-                                status: "failed".to_string(),
-                                execution_path: chain_state.execution_path.clone(),
-                            },
-                            namespace: namespace.to_string(),
-                            tenant: tenant.to_string(),
-                            action_type: Some(chain_state.chain_name.clone()),
-                            action_id: Some(chain_state.origin_action.id.to_string()),
-                        });
-                        warn!(
-                            chain_id = %chain_id,
-                            step = %step_config.name,
-                            "chain step failed, aborting"
-                        );
-                    }
-                    acteon_core::chain::StepFailurePolicy::Skip => {
-                        // For skip, also evaluate branch conditions (a failed
-                        // step may branch to a recovery step).
-                        let skip_result = chain_state.step_results[step_idx]
-                            .as_ref()
-                            .expect("step result was just set")
-                            .clone();
-                        let next_step_idx = Self::resolve_next_step(
-                            &chain_config,
-                            step_idx,
-                            &skip_result,
-                            &step_index_map,
-                        );
-
-                        if let Some(next_idx) = next_step_idx {
-                            chain_state.current_step = next_idx;
-                            chain_state.updated_at = now;
-                            chain_state
-                                .execution_path
-                                .push(chain_config.steps[next_idx].name.clone());
-                            self.persist_chain_state(&chain_key, &mut chain_state, None)
-                                .await?;
-                            let ready_at = chain_config.steps[next_idx]
-                                .delay_seconds
-                                .map_or(0, |d| now.timestamp_millis() + (d.cast_signed() * 1000));
-                            self.state.index_chain_ready(&pending_key, ready_at).await?;
-                            // step failed, Skip, more steps
-                            self.emit_chain_step_audit(
-                                &chain_state,
-                                step_config,
-                                step_idx,
-                                "chain_step_skipped",
-                                &skip_result,
-                                step_duration,
-                                Some(&step_payload),
-                            )
-                            .await;
-                            self.emit_stream_event(StreamEvent {
-                                id: uuid::Uuid::now_v7().to_string(),
-                                timestamp: self.clock.now(),
-                                event_type: StreamEventType::ChainStepCompleted {
-                                    chain_id: chain_id.to_string(),
-                                    step_name: step_config.name.clone(),
-                                    step_index: step_idx,
-                                    success: false,
-                                    next_step: Some(chain_config.steps[next_idx].name.clone()),
-                                },
-                                namespace: namespace.to_string(),
-                                tenant: tenant.to_string(),
-                                action_type: Some(chain_step_action_type(step_config)),
-                                action_id: Some(chain_state.origin_action.id.to_string()),
-                            });
-                        } else {
-                            chain_state.status = ChainStatus::Completed;
-                            chain_state.updated_at = now;
-                            self.persist_chain_state(
-                                &chain_key,
-                                &mut chain_state,
-                                self.completed_chain_ttl,
-                            )
-                            .await?;
-                            self.cleanup_pending_chain(namespace, tenant, chain_id)
-                                .await?;
-                            self.metrics.increment_chains_completed();
-                            // step failed, Skip, chain completed
-                            self.emit_chain_step_audit(
-                                &chain_state,
-                                step_config,
-                                step_idx,
-                                "chain_step_skipped",
-                                &skip_result,
-                                step_duration,
-                                Some(&step_payload),
-                            )
-                            .await;
-                            self.emit_chain_terminal_audit(&chain_state, "chain_completed")
-                                .await;
-                            self.emit_stream_event(StreamEvent {
-                                id: uuid::Uuid::now_v7().to_string(),
-                                timestamp: self.clock.now(),
-                                event_type: StreamEventType::ChainStepCompleted {
-                                    chain_id: chain_id.to_string(),
-                                    step_name: step_config.name.clone(),
-                                    step_index: step_idx,
-                                    success: false,
-                                    next_step: None,
-                                },
-                                namespace: namespace.to_string(),
-                                tenant: tenant.to_string(),
-                                action_type: Some(chain_step_action_type(step_config)),
-                                action_id: Some(chain_state.origin_action.id.to_string()),
-                            });
-                            self.emit_stream_event(StreamEvent {
-                                id: uuid::Uuid::now_v7().to_string(),
-                                timestamp: self.clock.now(),
-                                event_type: StreamEventType::ChainCompleted {
-                                    chain_id: chain_id.to_string(),
-                                    status: "completed".to_string(),
-                                    execution_path: chain_state.execution_path.clone(),
-                                },
-                                namespace: namespace.to_string(),
-                                tenant: tenant.to_string(),
-                                action_type: Some(chain_state.chain_name.clone()),
-                                action_id: Some(chain_state.origin_action.id.to_string()),
-                            });
-                        }
-                    }
-                    acteon_core::chain::StepFailurePolicy::Dlq => {
-                        if let Some(ref dlq) = self.dlq
-                            && dlq
-                                .push(step_action, err.message.clone(), err.attempts)
-                                .await
-                                .is_err()
-                        {
-                            tracing::error!(
-                                "failed action was not retained in dead-letter storage"
-                            );
-                        }
-                        chain_state.status = ChainStatus::Failed;
-                        chain_state.updated_at = now;
-                        self.persist_chain_state(
-                            &chain_key,
-                            &mut chain_state,
-                            self.completed_chain_ttl,
-                        )
-                        .await?;
-                        self.cleanup_pending_chain(namespace, tenant, chain_id)
-                            .await?;
-                        self.metrics.increment_chains_failed();
-                        // #8: step failed, Dlq
-                        if let Some(ref sr) = chain_state.step_results[step_idx] {
-                            self.emit_chain_step_audit(
-                                &chain_state,
-                                step_config,
-                                step_idx,
-                                "chain_step_failed",
-                                sr,
-                                step_duration,
-                                Some(&step_payload),
-                            )
-                            .await;
-                        }
-                        self.emit_chain_terminal_audit(&chain_state, "chain_failed")
-                            .await;
-                        if let Some(ref sr) = chain_state.step_results[step_idx] {
-                            self.emit_stream_event(StreamEvent {
-                                id: uuid::Uuid::now_v7().to_string(),
-                                timestamp: self.clock.now(),
-                                event_type: StreamEventType::ChainStepCompleted {
-                                    chain_id: chain_id.to_string(),
-                                    step_name: sr.step_name.clone(),
-                                    step_index: step_idx,
-                                    success: false,
-                                    next_step: None,
-                                },
-                                namespace: namespace.to_string(),
-                                tenant: tenant.to_string(),
-                                action_type: Some(chain_step_action_type(step_config)),
-                                action_id: Some(chain_state.origin_action.id.to_string()),
-                            });
-                        }
-                        self.emit_stream_event(StreamEvent {
-                            id: uuid::Uuid::now_v7().to_string(),
-                            timestamp: self.clock.now(),
-                            event_type: StreamEventType::ChainCompleted {
-                                chain_id: chain_id.to_string(),
-                                status: "failed".to_string(),
-                                execution_path: chain_state.execution_path.clone(),
-                            },
-                            namespace: namespace.to_string(),
-                            tenant: tenant.to_string(),
-                            action_type: Some(chain_state.chain_name.clone()),
-                            action_id: Some(chain_state.origin_action.id.to_string()),
-                        });
-                    }
-                }
-            }
-            _ => {
-                // Unexpected outcome — treat as failure.
-                chain_state.step_results[step_idx] = Some(StepResult {
-                    step_name: step_config.name.clone(),
-                    success: false,
-                    response_body: None,
-                    error: Some(format!("unexpected outcome: {outcome:?}")),
-                    completed_at: now,
-                    attempt: None,
-                    started_at: None,
-                });
-                chain_state.status = ChainStatus::Failed;
-                chain_state.updated_at = now;
-                self.persist_chain_state(&chain_key, &mut chain_state, self.completed_chain_ttl)
-                    .await?;
-                self.cleanup_pending_chain(namespace, tenant, chain_id)
-                    .await?;
-                self.metrics.increment_chains_failed();
-                // #9: unexpected outcome
-                if let Some(ref sr) = chain_state.step_results[step_idx] {
-                    self.emit_chain_step_audit(
-                        &chain_state,
-                        step_config,
-                        step_idx,
-                        "chain_step_failed",
-                        sr,
-                        step_duration,
-                        Some(&step_payload),
-                    )
-                    .await;
-                }
-                self.emit_chain_terminal_audit(&chain_state, "chain_failed")
-                    .await;
-                self.emit_stream_event(StreamEvent {
-                    id: uuid::Uuid::now_v7().to_string(),
-                    timestamp: self.clock.now(),
-                    event_type: StreamEventType::ChainStepCompleted {
-                        chain_id: chain_id.to_string(),
-                        step_name: step_config.name.clone(),
-                        step_index: step_idx,
-                        success: false,
-                        next_step: None,
-                    },
-                    namespace: namespace.to_string(),
-                    tenant: tenant.to_string(),
-                    action_type: Some(chain_step_action_type(step_config)),
-                    action_id: Some(chain_state.origin_action.id.to_string()),
-                });
-                self.emit_stream_event(StreamEvent {
-                    id: uuid::Uuid::now_v7().to_string(),
-                    timestamp: self.clock.now(),
-                    event_type: StreamEventType::ChainCompleted {
-                        chain_id: chain_id.to_string(),
-                        status: "failed".to_string(),
-                        execution_path: chain_state.execution_path.clone(),
-                    },
-                    namespace: namespace.to_string(),
-                    tenant: tenant.to_string(),
-                    action_type: Some(chain_state.chain_name.clone()),
-                    action_id: Some(chain_state.origin_action.id.to_string()),
-                });
-            }
+        if matches!(
+            self.handle_chain_step_outcome(&outcome_ctx, &mut chain_state, step_action, &outcome)
+                .await?,
+            OutcomeDisposition::RetryScheduled
+        ) {
+            return Ok(());
         }
 
         // Clean up the dedup key after the step result has been persisted.
@@ -1307,5 +631,225 @@ impl Gateway {
         }
 
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_chain_step_action(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        step_idx: usize,
+        step_config: &acteon_core::ChainStepConfig,
+        chain_config: &acteon_core::ChainConfig,
+        chain_state: &ChainState,
+        dispatch_config: Option<&acteon_core::DispatchStepConfig>,
+        next_attempt: u32,
+        payload: serde_json::Value,
+    ) -> (Action, Option<ActionOutcome>) {
+        // Build the synthetic action. A provider step executes it directly;
+        // a dispatch step sends it back through the full gateway pipeline.
+        let (provider, action_type) = dispatch_config.map_or_else(
+            || {
+                (
+                    step_config.provider.as_str(),
+                    step_config.action_type.as_str(),
+                )
+            },
+            |config| (config.provider.as_str(), config.action_type.as_str()),
+        );
+        let mut step_action = Action::new(namespace, tenant, provider, action_type, payload);
+        let mut dispatch_preflight_error = None;
+
+        if let Some(config) = dispatch_config {
+            let stable_identity = format!(
+                "{namespace}\0{tenant}\0{chain_id}\0{}\0{next_attempt}",
+                step_config.name
+            );
+            step_action.id = ActionId::new(format!(
+                "chain-dispatch-{}",
+                uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, stable_identity.as_bytes())
+            ));
+            if config.inherit_metadata {
+                step_action.metadata = chain_state.origin_action.metadata.clone();
+            }
+            step_action
+                .trace_context
+                .clone_from(&chain_state.origin_action.trace_context);
+            if let Some(ancestry) = chain_state
+                .origin_action
+                .metadata
+                .labels
+                .get(CHAIN_ANCESTRY_LABEL)
+            {
+                step_action
+                    .metadata
+                    .labels
+                    .insert(CHAIN_ANCESTRY_LABEL.to_owned(), ancestry.clone());
+            }
+            if let Some(root_action_id) = chain_state
+                .origin_action
+                .metadata
+                .labels
+                .get(CHAIN_ROOT_ACTION_LABEL)
+            {
+                step_action
+                    .metadata
+                    .labels
+                    .insert(CHAIN_ROOT_ACTION_LABEL.to_owned(), root_action_id.clone());
+            }
+            step_action
+                .metadata
+                .labels
+                .insert(CHAIN_PARENT_ID_LABEL.to_owned(), chain_id.to_owned());
+            step_action
+                .metadata
+                .labels
+                .insert(CHAIN_PARENT_STEP_LABEL.to_owned(), step_idx.to_string());
+            step_action
+                .metadata
+                .labels
+                .entry(CHAIN_ROOT_ACTION_LABEL.to_owned())
+                .or_insert_with(|| chain_state.origin_action.id.to_string());
+
+            step_action.dedup_key = if let Some(template) = &config.dedup_key {
+                let resolved = crate::chain::resolve_template(
+                    &serde_json::Value::String(template.clone()),
+                    &chain_state.origin_action,
+                    &chain_state.step_results,
+                    &chain_config.steps,
+                    chain_id,
+                    step_idx,
+                    &chain_state.execution_path,
+                    &chain_state.parallel_sub_results,
+                );
+                match resolved {
+                    serde_json::Value::String(value) if !value.trim().is_empty() => Some(value),
+                    _ => {
+                        dispatch_preflight_error = Some(chain_dispatch_failure(
+                            "invalid_dedup_key",
+                            "dispatch dedup_key template must resolve to a non-empty string"
+                                .to_owned(),
+                            false,
+                        ));
+                        None
+                    }
+                }
+            } else {
+                Some(format!(
+                    "chain-dispatch:{chain_id}:{}:a{next_attempt}",
+                    step_config.name
+                ))
+            };
+        }
+        self.sign_server_action(&mut step_action);
+        (step_action, dispatch_preflight_error)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn enforce_chain_step_quota(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_key: &StateKey,
+        step_dedup_key: &StateKey,
+        step_idx: usize,
+        step_config: &acteon_core::ChainStepConfig,
+        chain_state: &mut ChainState,
+        step_action: &mut Action,
+    ) -> Result<bool, GatewayError> {
+        const MAX_QUOTA_DEGRADE_HOPS: usize = 3;
+        let mut hops = 0usize;
+        let mut blocked: Option<ActionOutcome> = None;
+        loop {
+            // Chain steps run asynchronously from the original
+            // dispatch — the user-facing caller is not in scope,
+            // so principal-scoped policies never match a chain
+            // step. Tenant-wide and provider-scoped budgets are
+            // still enforced normally.
+            let quota_outcome = if hops == 0 {
+                self.check_quota(step_action, None).await?
+            } else {
+                // Fallback mode: only provider-scoped policies
+                // are re-evaluated so the generic tenant-wide
+                // budget is not double-charged on each degrade
+                // hop.
+                self.check_quota_fallback(step_action, None).await?
+            };
+            let Some(quota_outcome) = quota_outcome else {
+                break;
+            };
+            match quota_outcome {
+                ActionOutcome::QuotaExceeded {
+                    ref overage_behavior,
+                    ..
+                } if overage_behavior.starts_with("degrade:") && hops < MAX_QUOTA_DEGRADE_HOPS => {
+                    if let Some(fallback) = overage_behavior.strip_prefix("degrade:") {
+                        info!(
+                            chain_id = %chain_id,
+                            step = %step_config.name,
+                            from = %step_action.provider,
+                            to = %fallback,
+                            "quota exceeded — degrading chain step to fallback provider"
+                        );
+                        step_action.provider = fallback.into();
+                        hops += 1;
+                        continue;
+                    }
+                    blocked = Some(quota_outcome);
+                    break;
+                }
+                ActionOutcome::QuotaExceeded {
+                    ref overage_behavior,
+                    ..
+                } if overage_behavior == "block" || overage_behavior.starts_with("degrade:") => {
+                    // Block, or a degrade that exhausted the hop limit.
+                    blocked = Some(quota_outcome);
+                    break;
+                }
+                _ => {
+                    // Warn / Notify already recorded by check_quota;
+                    // proceed with execution on the current provider.
+                    break;
+                }
+            }
+        }
+        if blocked.is_some() {
+            let now = self.clock.now();
+            chain_state.step_results[step_idx] = Some(StepResult {
+                step_name: step_config.name.clone(),
+                success: false,
+                response_body: None,
+                error: Some("quota exceeded — chain step blocked".to_string()),
+                completed_at: now,
+                attempt: None,
+                started_at: None,
+            });
+            chain_state.status = ChainStatus::Failed;
+            chain_state.updated_at = now;
+            self.persist_chain_state(chain_key, chain_state, self.completed_chain_ttl)
+                .await?;
+            self.cleanup_pending_chain(namespace, tenant, chain_id)
+                .await?;
+            self.metrics.increment_chains_failed();
+            if let Some(ref sr) = chain_state.step_results[step_idx] {
+                self.emit_chain_step_audit(
+                    chain_state,
+                    step_config,
+                    step_idx,
+                    "chain_step_quota_exceeded",
+                    sr,
+                    Duration::ZERO,
+                    None,
+                )
+                .await;
+            }
+            self.emit_chain_terminal_audit(chain_state, "chain_failed")
+                .await;
+            let _ = self.state.delete(step_dedup_key).await;
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
