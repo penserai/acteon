@@ -724,7 +724,7 @@ impl Gateway {
     }
 
     /// Handle a sub-chain step: launch child chain, poll completion, or propagate failure.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn advance_chain_sub_chain(
         &self,
         namespace: &str,
@@ -742,45 +742,25 @@ impl Gateway {
         let StepKind::SubChain(sub_chain_name) = step_config.kind() else {
             unreachable!("advance_chain_sub_chain called on a non-sub-chain step")
         };
-        // Look for an existing child chain for this step.
         let existing_child = self
             .find_child_chain_for_step(chain_state, sub_chain_name, step_idx)
             .await?;
 
         match existing_child {
             None => {
-                // No child chain yet — start one.
                 let child_id = self
                     .start_sub_chain(chain_state, step_idx, sub_chain_name)
                     .await?;
-
-                chain_state.status = ChainStatus::WaitingSubChain;
-                chain_state.updated_at = self.clock.now();
-                self.persist_chain_state(chain_key, chain_state, None)
+                self.park_waiting_sub_chain(chain_key, pending_key, chain_state)
                     .await?;
-
-                // Re-index to poll again in 5 seconds.
-                let ready_at = self.clock.now().timestamp_millis() + 5000;
-                self.state.index_chain_ready(pending_key, ready_at).await?;
-
                 debug!(
                     chain_id = %chain_id,
                     child_chain_id = %child_id,
                     sub_chain = %sub_chain_name,
                     "sub-chain started, parent waiting"
                 );
-
-                guard
-                    .release()
-                    .await
-                    .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-                Ok(())
             }
             Some(child_state) => {
-                // The child primary row records the parent relation.
-                // A crash after that row but before the parent CAS
-                // leaves this redundant link absent; preserve the
-                // discovered child when the parent is next persisted.
                 if !chain_state.child_chain_ids.contains(&child_state.chain_id) {
                     chain_state
                         .child_chain_ids
@@ -788,155 +768,41 @@ impl Gateway {
                 }
                 match child_state.status {
                     ChainStatus::Completed => {
-                        // Sub-chain completed — extract result and continue.
                         let step_result =
                             self.extract_sub_chain_result(sub_chain_name, &child_state);
                         chain_state.step_results[step_idx] = Some(step_result.clone());
                         chain_state.status = ChainStatus::Running;
-                        chain_state.updated_at = self.clock.now();
-
-                        let next_step_idx = Self::resolve_next_step(
-                            chain_config,
+                        self.advance_or_complete_sub_chain(
+                            namespace,
+                            tenant,
+                            chain_id,
+                            chain_key,
+                            pending_key,
                             step_idx,
+                            chain_config,
+                            chain_state,
                             &step_result,
                             step_index_map,
-                        );
-
-                        if let Some(next_idx) = next_step_idx {
-                            chain_state.current_step = next_idx;
-                            chain_state
-                                .execution_path
-                                .push(chain_config.steps[next_idx].name.clone());
-                            self.persist_chain_state(chain_key, chain_state, None)
-                                .await?;
-                            let ready_at =
-                                chain_config.steps[next_idx].delay_seconds.map_or(0, |d| {
-                                    self.clock.now().timestamp_millis() + (d.cast_signed() * 1000)
-                                });
-                            self.state.index_chain_ready(pending_key, ready_at).await?;
-                        } else {
-                            chain_state.status = ChainStatus::Completed;
-                            self.persist_chain_state(
-                                chain_key,
-                                chain_state,
-                                self.completed_chain_ttl,
-                            )
-                            .await?;
-                            self.cleanup_pending_chain(namespace, tenant, chain_id)
-                                .await?;
-                            self.metrics.increment_chains_completed();
-                            self.emit_chain_terminal_audit(chain_state, "chain_completed")
-                                .await;
-                            info!(chain_id = %chain_id, "chain completed successfully");
-                        }
-
-                        guard
-                            .release()
-                            .await
-                            .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-                        Ok(())
+                            true,
+                        )
+                        .await?;
                     }
                     ChainStatus::Failed | ChainStatus::TimedOut | ChainStatus::Cancelled => {
-                        // Sub-chain failed — apply step on_failure policy.
-                        let error_msg =
-                            format!("sub-chain `{sub_chain_name}` {:?}", child_state.status);
-                        let step_result = StepResult {
-                            step_name: format!("sub_chain:{sub_chain_name}"),
-                            success: false,
-                            response_body: None,
-                            error: Some(error_msg.clone()),
-                            completed_at: self.clock.now(),
-                            attempt: None,
-                            started_at: None,
-                        };
-                        chain_state.step_results[step_idx] = Some(step_result.clone());
-                        chain_state.status = ChainStatus::Running;
-
-                        let step_policy = step_config
-                            .on_failure
-                            .as_ref()
-                            .unwrap_or(&acteon_core::chain::StepFailurePolicy::Abort);
-
-                        match step_policy {
-                            acteon_core::chain::StepFailurePolicy::Abort => {
-                                chain_state.status = ChainStatus::Failed;
-                                chain_state.updated_at = self.clock.now();
-                                self.persist_chain_state(
-                                    chain_key,
-                                    chain_state,
-                                    self.completed_chain_ttl,
-                                )
-                                .await?;
-                                self.cleanup_pending_chain(namespace, tenant, chain_id)
-                                    .await?;
-                                self.metrics.increment_chains_failed();
-                                self.emit_chain_terminal_audit(chain_state, "chain_failed")
-                                    .await;
-                                warn!(
-                                    chain_id = %chain_id,
-                                    sub_chain = %sub_chain_name,
-                                    "sub-chain failed, aborting parent chain"
-                                );
-                            }
-                            acteon_core::chain::StepFailurePolicy::Skip => {
-                                let next_step_idx = Self::resolve_next_step(
-                                    chain_config,
-                                    step_idx,
-                                    &step_result,
-                                    step_index_map,
-                                );
-                                if let Some(next_idx) = next_step_idx {
-                                    chain_state.current_step = next_idx;
-                                    chain_state.updated_at = self.clock.now();
-                                    chain_state
-                                        .execution_path
-                                        .push(chain_config.steps[next_idx].name.clone());
-                                    self.persist_chain_state(chain_key, chain_state, None)
-                                        .await?;
-                                    let ready_at =
-                                        chain_config.steps[next_idx].delay_seconds.map_or(0, |d| {
-                                            self.clock.now().timestamp_millis()
-                                                + (d.cast_signed() * 1000)
-                                        });
-                                    self.state.index_chain_ready(pending_key, ready_at).await?;
-                                } else {
-                                    chain_state.status = ChainStatus::Completed;
-                                    chain_state.updated_at = self.clock.now();
-                                    self.persist_chain_state(
-                                        chain_key,
-                                        chain_state,
-                                        self.completed_chain_ttl,
-                                    )
-                                    .await?;
-                                    self.cleanup_pending_chain(namespace, tenant, chain_id)
-                                        .await?;
-                                    self.metrics.increment_chains_completed();
-                                    self.emit_chain_terminal_audit(chain_state, "chain_completed")
-                                        .await;
-                                }
-                            }
-                            acteon_core::chain::StepFailurePolicy::Dlq => {
-                                chain_state.status = ChainStatus::Failed;
-                                chain_state.updated_at = self.clock.now();
-                                self.persist_chain_state(
-                                    chain_key,
-                                    chain_state,
-                                    self.completed_chain_ttl,
-                                )
-                                .await?;
-                                self.cleanup_pending_chain(namespace, tenant, chain_id)
-                                    .await?;
-                                self.metrics.increment_chains_failed();
-                                self.emit_chain_terminal_audit(chain_state, "chain_failed")
-                                    .await;
-                            }
-                        }
-
-                        guard
-                            .release()
-                            .await
-                            .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-                        Ok(())
+                        self.handle_failed_sub_chain(
+                            namespace,
+                            tenant,
+                            chain_id,
+                            chain_key,
+                            pending_key,
+                            step_idx,
+                            step_config,
+                            sub_chain_name,
+                            &child_state,
+                            chain_config,
+                            chain_state,
+                            step_index_map,
+                        )
+                        .await?;
                     }
                     ChainStatus::Running
                     | ChainStatus::WaitingSubChain
@@ -945,22 +811,150 @@ impl Gateway {
                     | ChainStatus::WaitingSignal
                     | ChainStatus::WaitingWorker
                     | ChainStatus::WaitingProvider => {
-                        // Still running — re-schedule poll in 5 seconds.
-                        chain_state.status = ChainStatus::WaitingSubChain;
-                        chain_state.updated_at = self.clock.now();
-                        self.persist_chain_state(chain_key, chain_state, None)
+                        self.park_waiting_sub_chain(chain_key, pending_key, chain_state)
                             .await?;
-                        let ready_at = self.clock.now().timestamp_millis() + 5000;
-                        self.state.index_chain_ready(pending_key, ready_at).await?;
-
-                        guard
-                            .release()
-                            .await
-                            .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-                        Ok(())
                     }
                 }
             }
         }
+        guard
+            .release()
+            .await
+            .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn park_waiting_sub_chain(
+        &self,
+        chain_key: &StateKey,
+        pending_key: &StateKey,
+        chain_state: &mut ChainState,
+    ) -> Result<(), GatewayError> {
+        chain_state.status = ChainStatus::WaitingSubChain;
+        chain_state.updated_at = self.clock.now();
+        self.persist_chain_state(chain_key, chain_state, None)
+            .await?;
+        let ready_at = self.clock.now().timestamp_millis() + 5000;
+        self.state.index_chain_ready(pending_key, ready_at).await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn advance_or_complete_sub_chain(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_key: &StateKey,
+        pending_key: &StateKey,
+        step_idx: usize,
+        chain_config: &ChainConfig,
+        chain_state: &mut ChainState,
+        step_result: &StepResult,
+        step_index_map: &HashMap<String, usize>,
+        log_completion: bool,
+    ) -> Result<(), GatewayError> {
+        let next_step_idx =
+            Self::resolve_next_step(chain_config, step_idx, step_result, step_index_map);
+        chain_state.updated_at = self.clock.now();
+        if let Some(next_idx) = next_step_idx {
+            chain_state.current_step = next_idx;
+            chain_state
+                .execution_path
+                .push(chain_config.steps[next_idx].name.clone());
+            self.persist_chain_state(chain_key, chain_state, None)
+                .await?;
+            let ready_at = chain_config.steps[next_idx].delay_seconds.map_or(0, |d| {
+                self.clock.now().timestamp_millis() + (d.cast_signed() * 1000)
+            });
+            self.state.index_chain_ready(pending_key, ready_at).await?;
+        } else {
+            chain_state.status = ChainStatus::Completed;
+            self.persist_chain_state(chain_key, chain_state, self.completed_chain_ttl)
+                .await?;
+            self.cleanup_pending_chain(namespace, tenant, chain_id)
+                .await?;
+            self.metrics.increment_chains_completed();
+            self.emit_chain_terminal_audit(chain_state, "chain_completed")
+                .await;
+            if log_completion {
+                info!(chain_id = %chain_id, "chain completed successfully");
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_failed_sub_chain(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_key: &StateKey,
+        pending_key: &StateKey,
+        step_idx: usize,
+        step_config: &ChainStepConfig,
+        sub_chain_name: &str,
+        child_state: &ChainState,
+        chain_config: &ChainConfig,
+        chain_state: &mut ChainState,
+        step_index_map: &HashMap<String, usize>,
+    ) -> Result<(), GatewayError> {
+        let error_msg = format!("sub-chain `{sub_chain_name}` {:?}", child_state.status);
+        let step_result = StepResult {
+            step_name: format!("sub_chain:{sub_chain_name}"),
+            success: false,
+            response_body: None,
+            error: Some(error_msg),
+            completed_at: self.clock.now(),
+            attempt: None,
+            started_at: None,
+        };
+        chain_state.step_results[step_idx] = Some(step_result.clone());
+        chain_state.status = ChainStatus::Running;
+
+        let step_policy = step_config
+            .on_failure
+            .as_ref()
+            .unwrap_or(&acteon_core::chain::StepFailurePolicy::Abort);
+
+        match step_policy {
+            acteon_core::chain::StepFailurePolicy::Skip => {
+                self.advance_or_complete_sub_chain(
+                    namespace,
+                    tenant,
+                    chain_id,
+                    chain_key,
+                    pending_key,
+                    step_idx,
+                    chain_config,
+                    chain_state,
+                    &step_result,
+                    step_index_map,
+                    false,
+                )
+                .await?;
+            }
+            acteon_core::chain::StepFailurePolicy::Abort
+            | acteon_core::chain::StepFailurePolicy::Dlq => {
+                chain_state.status = ChainStatus::Failed;
+                chain_state.updated_at = self.clock.now();
+                self.persist_chain_state(chain_key, chain_state, self.completed_chain_ttl)
+                    .await?;
+                self.cleanup_pending_chain(namespace, tenant, chain_id)
+                    .await?;
+                self.metrics.increment_chains_failed();
+                self.emit_chain_terminal_audit(chain_state, "chain_failed")
+                    .await;
+                if matches!(step_policy, acteon_core::chain::StepFailurePolicy::Abort) {
+                    warn!(
+                        chain_id = %chain_id,
+                        sub_chain = %sub_chain_name,
+                        "sub-chain failed, aborting parent chain"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }

@@ -1064,7 +1064,6 @@ pub async fn append_conversation_message(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn replay_conversation_messages(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -1084,243 +1083,34 @@ pub async fn replay_conversation_messages(
             Ok(c) => c,
             Err(resp) => return resp,
         };
-        // Read-side participant ACL. Without this, any caller with
-        // the tenant grant could replay a private thread by id.
-        // Phase 10: agent identity is grant-derived now, not from a
-        // caller-supplied URL parameter. The helper resolves the
-        // `agent_id` bound to the caller's grant for this conv's
-        // (namespace, tenant) and enforces the participant ACL
-        // against it.
         if let Err(resp) = enforce_conversation_read_acl(&identity, &conv) {
             return resp;
         }
         let limit = params.limit.unwrap_or(200).min(1000);
         let timeout_ms = params.timeout_ms.unwrap_or(1500);
         let events_topic = conv.effective_events_topic();
-        // Capture per-partition high-water marks at scan start so we
-        // can report `Complete` when the tracked offsets reach them.
-        // Without this, an `assign()`-based scan never naturally
-        // ends — Kafka holds the stream open waiting for new records,
-        // and we'd have no way to distinguish "drained" from "took a
-        // 1.5s nap on a quiet topic."
         let watermarks = match backend.scan_topic_watermarks(&events_topic).await {
             Ok(w) => w,
-            Err(acteon_bus::BusError::TopicNotFound(_)) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(ErrorResponse {
-                        error: format!("events topic {events_topic} not found"),
-                    }),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
+            Err(e) => return map_topic_scan_error(&events_topic, e),
         };
-        // Resume from the cursor if one was provided; otherwise start
-        // at earliest/latest per `from`. `from` is ignored when
-        // `cursor` is set so a paginating client doesn't accidentally
-        // restart the scan.
-        let scan_from = match (&params.cursor, params.from.as_deref()) {
-            (Some(cursor_str), _) => match decode_replay_cursor(cursor_str) {
-                Ok(offsets) => acteon_bus::ScanFrom::FromOffsets(offsets),
-                Err(msg) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!("invalid replay cursor: {msg}"),
-                        }),
-                    )
-                        .into_response();
-                }
-            },
-            (None, Some("latest")) => acteon_bus::ScanFrom::Latest,
-            (None, Some("earliest") | None) => acteon_bus::ScanFrom::Earliest,
-            (None, Some(other)) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse {
-                        error: format!("unknown 'from' value '{other}' (expected earliest|latest)"),
-                    }),
-                )
-                    .into_response();
-            }
-        };
-        // Pre-seed the per-partition offset tracker so that *if* the
-        // scan exits without consuming any record on a given
-        // partition (timeout, or no matches), the cursor still
-        // points at a sensible resume position. Without this, an
-        // empty `Latest` scan returned `cursor = "{}"`, which
-        // decoded back to `ScanFrom::FromOffsets({})` — an empty TPL
-        // — and the caller's polling loop would never see a new
-        // message. We use `start - 1` because the kafka backend
-        // resumes at `last_seen + 1`.
-        //
-        // For `Earliest`, seed all known partitions with `-1` →
-        // resume at offset 0.
-        // For `Latest`, seed each partition with `hwm - 1` → resume
-        // at `hwm` (next-to-be-produced).
-        // For `FromOffsets(map)`, copy the caller's positions and
-        // fill any partitions absent from the map with `hwm - 1`
-        // (the contract is "caller has already drained them").
-        let mut last_offsets: std::collections::BTreeMap<i32, i64> =
-            std::collections::BTreeMap::new();
-        match &scan_from {
-            acteon_bus::ScanFrom::Earliest => {
-                for &p in watermarks.high_water_marks.keys() {
-                    last_offsets.insert(p, -1);
-                }
-            }
-            acteon_bus::ScanFrom::Latest => {
-                for (&p, &hwm) in &watermarks.high_water_marks {
-                    last_offsets.insert(p, hwm - 1);
-                }
-            }
-            acteon_bus::ScanFrom::FromOffsets(map) => {
-                for (&p, &off) in map {
-                    last_offsets.insert(p, off);
-                }
-                for (&p, &hwm) in &watermarks.high_water_marks {
-                    last_offsets.entry(p).or_insert(hwm - 1);
-                }
-            }
-        }
-        // `scan_topic` uses Kafka's `assign()` rather than dynamic
-        // consumer-group subscribe — no `__consumer_offsets` rows are
-        // created so repeated replays don't accumulate dead groups in
-        // the cluster.
-        let mut stream = match backend.scan_topic(&events_topic, scan_from).await {
+        let scan_from = match resolve_replay_scan_from(&params) {
             Ok(s) => s,
-            Err(acteon_bus::BusError::TopicNotFound(_)) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(ErrorResponse {
-                        error: format!("events topic {events_topic} not found"),
-                    }),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
+            Err(resp) => return resp,
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        let mut messages: Vec<ReplayMessageEntry> = Vec::new();
-        // `last_offsets` was pre-seeded above. The loop bumps each
-        // partition's entry on every record physically read so the
-        // cursor reflects scan position rather than per-conversation
-        // position.
-        // Each branch terminates the loop with an explicit reason;
-        // `loop { break <value>; }` lets the compiler prove
-        // exhaustiveness without an unread initial value.
-        // Fetch `limit + 1` so we can distinguish "exactly `limit`
-        // messages exist" from "more exist" (the latter yields
-        // `Limit`). Yield to the scheduler every `SCAN_YIELD_EVERY`
-        // skipped records (those that belong to other conversations
-        // on the shared events topic) so a busy tenant can't starve
-        // other tasks on a single-threaded executor.
-        let mut replay_skipped: u32 = 0;
-        let exit_reason: ReplayExitReason = loop {
-            if messages.len() > limit {
-                messages.truncate(limit);
-                break ReplayExitReason::Limit;
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break ReplayExitReason::Timeout;
-            }
-            // Detect end-of-stream by comparing every partition's
-            // tracked offset against its captured high-water mark.
-            // `hwm - 1` is "last produced offset" (Kafka's `hwm` is
-            // "next-to-be-produced"), so the partition is drained
-            // when `last_offset >= hwm - 1`. Empty partitions
-            // (hwm == 0) are trivially drained.
-            let drained =
-                watermarks
-                    .high_water_marks
-                    .iter()
-                    .all(|(p, hwm)| match last_offsets.get(p) {
-                        _ if *hwm == 0 => true,
-                        Some(seen) => *seen >= *hwm - 1,
-                        None => false,
-                    });
-            if drained {
-                break ReplayExitReason::Complete;
-            }
-            let remaining = deadline - now;
-            tokio::select! {
-                next = stream.next() => {
-                    match next {
-                        Some(Ok(msg)) => {
-                            let p = msg.partition.unwrap_or(0);
-                            let off = msg.offset.unwrap_or(0);
-                            // Always advance the per-partition cursor,
-                            // even when the message belongs to a
-                            // different conversation; a future
-                            // pagination must skip past every record
-                            // we've physically read.
-                            last_offsets
-                                .entry(p)
-                                .and_modify(|e| {
-                                    if off > *e {
-                                        *e = off;
-                                    }
-                                })
-                                .or_insert(off);
-                            let belongs = msg
-                                .headers
-                                .get("acteon.conversation.id")
-                                .is_some_and(|v| v == &conv.conversation_id);
-                            if !belongs {
-                                replay_skipped = replay_skipped.wrapping_add(1);
-                                if replay_skipped.is_multiple_of(SCAN_YIELD_EVERY) {
-                                    tokio::task::yield_now().await;
-                                }
-                                continue;
-                            }
-                            messages.push(ReplayMessageEntry {
-                                partition: p,
-                                offset: off,
-                                key: msg.key.clone(),
-                                payload: msg.payload.clone(),
-                                headers: msg.headers.clone(),
-                                timestamp: msg.timestamp.unwrap_or_else(Utc::now),
-                            });
-                        }
-                        Some(Err(_)) | None => {
-                            // Stream ended unexpectedly — not at the
-                            // high-water mark, but no more messages
-                            // from the backend. Treat as a partial
-                            // result so the client paginates; safer
-                            // than silently lying about completeness.
-                            break ReplayExitReason::Timeout;
-                        }
-                    }
-                }
-                () = tokio::time::sleep(remaining) => {
-                    break ReplayExitReason::Timeout;
-                }
-            }
+        let mut last_offsets = seed_replay_offsets(&scan_from, &watermarks);
+        let stream = match backend.scan_topic(&events_topic, scan_from).await {
+            Ok(s) => s,
+            Err(e) => return map_topic_scan_error(&events_topic, e),
         };
-        // Always emit a cursor — even on `Complete`. The
-        // `Complete` cursor encodes the per-partition tail at scan
-        // end, so a tailing client can immediately re-poll to pick
-        // up messages produced after this snapshot. Clients that
-        // genuinely just want a one-shot drain ignore the cursor
-        // when `exit_reason == Complete`.
+        let (messages, exit_reason) = drain_conversation_replay(
+            stream,
+            &conv.conversation_id,
+            &watermarks,
+            &mut last_offsets,
+            limit,
+            timeout_ms,
+        )
+        .await;
         let cursor = Some(encode_replay_cursor(&last_offsets));
         (
             StatusCode::OK,
@@ -1339,6 +1129,160 @@ pub async fn replay_conversation_messages(
         let _ = (state, namespace, tenant, conversation_id, params);
         service_unavailable("bus feature not compiled")
     }
+}
+
+#[cfg(feature = "bus")]
+fn map_topic_scan_error(events_topic: &str, err: acteon_bus::BusError) -> axum::response::Response {
+    match err {
+        acteon_bus::BusError::TopicNotFound(_) => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("events topic {events_topic} not found"),
+            }),
+        )
+            .into_response(),
+        e => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(feature = "bus")]
+fn resolve_replay_scan_from(
+    params: &ReplayConversationParams,
+) -> Result<acteon_bus::ScanFrom, axum::response::Response> {
+    match (&params.cursor, params.from.as_deref()) {
+        (Some(cursor_str), _) => decode_replay_cursor(cursor_str)
+            .map(acteon_bus::ScanFrom::FromOffsets)
+            .map_err(|msg| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!("invalid replay cursor: {msg}"),
+                    }),
+                )
+                    .into_response()
+            }),
+        (None, Some("latest")) => Ok(acteon_bus::ScanFrom::Latest),
+        (None, Some("earliest") | None) => Ok(acteon_bus::ScanFrom::Earliest),
+        (None, Some(other)) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!("unknown 'from' value '{other}' (expected earliest|latest)"),
+            }),
+        )
+            .into_response()),
+    }
+}
+
+#[cfg(feature = "bus")]
+fn seed_replay_offsets(
+    scan_from: &acteon_bus::ScanFrom,
+    watermarks: &acteon_bus::ScanWatermarks,
+) -> std::collections::BTreeMap<i32, i64> {
+    let mut last_offsets = std::collections::BTreeMap::new();
+    match scan_from {
+        acteon_bus::ScanFrom::Earliest => {
+            for &p in watermarks.high_water_marks.keys() {
+                last_offsets.insert(p, -1);
+            }
+        }
+        acteon_bus::ScanFrom::Latest => {
+            for (&p, &hwm) in &watermarks.high_water_marks {
+                last_offsets.insert(p, hwm - 1);
+            }
+        }
+        acteon_bus::ScanFrom::FromOffsets(map) => {
+            for (&p, &off) in map {
+                last_offsets.insert(p, off);
+            }
+            for (&p, &hwm) in &watermarks.high_water_marks {
+                last_offsets.entry(p).or_insert(hwm - 1);
+            }
+        }
+    }
+    last_offsets
+}
+
+#[cfg(feature = "bus")]
+async fn drain_conversation_replay(
+    mut stream: acteon_bus::SubscribeStream,
+    conversation_id: &str,
+    watermarks: &acteon_bus::ScanWatermarks,
+    last_offsets: &mut std::collections::BTreeMap<i32, i64>,
+    limit: usize,
+    timeout_ms: u64,
+) -> (Vec<ReplayMessageEntry>, ReplayExitReason) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut messages: Vec<ReplayMessageEntry> = Vec::new();
+    let mut replay_skipped: u32 = 0;
+    let exit_reason = loop {
+        if messages.len() > limit {
+            messages.truncate(limit);
+            break ReplayExitReason::Limit;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break ReplayExitReason::Timeout;
+        }
+        let drained =
+            watermarks
+                .high_water_marks
+                .iter()
+                .all(|(p, hwm)| match last_offsets.get(p) {
+                    _ if *hwm == 0 => true,
+                    Some(seen) => *seen >= *hwm - 1,
+                    None => false,
+                });
+        if drained {
+            break ReplayExitReason::Complete;
+        }
+        let remaining = deadline - now;
+        tokio::select! {
+            next = stream.next() => {
+                match next {
+                    Some(Ok(msg)) => {
+                        let p = msg.partition.unwrap_or(0);
+                        let off = msg.offset.unwrap_or(0);
+                        last_offsets
+                            .entry(p)
+                            .and_modify(|e| {
+                                if off > *e {
+                                    *e = off;
+                                }
+                            })
+                            .or_insert(off);
+                        let belongs = msg
+                            .headers
+                            .get("acteon.conversation.id")
+                            .is_some_and(|v| v == conversation_id);
+                        if !belongs {
+                            replay_skipped = replay_skipped.wrapping_add(1);
+                            if replay_skipped.is_multiple_of(SCAN_YIELD_EVERY) {
+                                tokio::task::yield_now().await;
+                            }
+                            continue;
+                        }
+                        messages.push(ReplayMessageEntry {
+                            partition: p,
+                            offset: off,
+                            key: msg.key.clone(),
+                            payload: msg.payload.clone(),
+                            headers: msg.headers.clone(),
+                            timestamp: msg.timestamp.unwrap_or_else(Utc::now),
+                        });
+                    }
+                    Some(Err(_)) | None => break ReplayExitReason::Timeout,
+                }
+            }
+            () = tokio::time::sleep(remaining) => break ReplayExitReason::Timeout,
+        }
+    };
+    (messages, exit_reason)
 }
 
 /// Direct `StateKey` lookup of a conversation record.

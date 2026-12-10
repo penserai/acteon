@@ -176,7 +176,6 @@ fn stamp_tool_envelope_headers(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn post_tool_call(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -188,10 +187,6 @@ pub async fn post_tool_call(
         let Some(backend) = state.bus_backend.as_ref() else {
             return service_unavailable("bus feature not enabled");
         };
-        // Same two-level auth as `append_conversation_message`: must
-        // be allowed to manage conversations *and* publish on the
-        // tenant. A registry-only role can't quietly inject tool
-        // traffic onto the events topic.
         if let Err(resp) =
             authorize_bus_op(&identity, &tenant, &namespace, BusOp::ConversationAccess)
         {
@@ -200,83 +195,18 @@ pub async fn post_tool_call(
         if let Err(resp) = authorize_bus_op(&identity, &tenant, &namespace, BusOp::Publish) {
             return resp;
         }
-        // Construct the typed envelope first so validation runs
-        // before we do any bus or state I/O.
-        let mut envelope =
-            acteon_core::ToolCall::new(&req.call_id, &req.tool, req.arguments.clone());
-        envelope.correlation_id = req.correlation_id.clone();
-        envelope.reply_to = req.reply_to.clone();
-        envelope.sender = req.sender.clone();
-        envelope.metadata = req.metadata.clone();
-        if let Err(e) = envelope.validate() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response();
-        }
-        if let Err(resp) = validate_user_labels(&envelope.metadata) {
-            return resp;
-        }
+        let mut envelope = match build_validated_tool_call(&req) {
+            Ok(e) => e,
+            Err(resp) => return resp,
+        };
         let conv = match load_conversation(&state, &namespace, &tenant, &conversation_id).await {
             Ok(c) => c,
             Err(resp) => return resp,
         };
-        if !conv.accepts_messages() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!(
-                        "conversation {} is archived; reopen via /transition before posting tool calls",
-                        conv.conversation_id
-                    ),
-                }),
-            )
-                .into_response();
-        }
-        // Phase 10: stamp the grant-derived agent identity onto the
-        // envelope's `sender`. If the caller supplied a sender,
-        // it must match the bound identity (catches honest mistakes
-        // and refuses spoofing). The participant-ACL check below
-        // then runs against the authenticated identity.
         if let Err(resp) =
-            override_envelope_sender(&identity, &namespace, &tenant, &mut envelope.sender)
+            enforce_tool_call_conversation_acl(&identity, &namespace, &tenant, &conv, &mut envelope)
         {
             return resp;
-        }
-        // Participant ACL: a sender outside the participant list is
-        // rejected; if the ACL is set and the grant binds no
-        // agent_id (so `sender` is still None), reject explicitly.
-        if !conv.participants.is_empty() {
-            match envelope.sender.as_deref() {
-                Some(s) if conv.participants.iter().any(|p| p == s) => {}
-                Some(s) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "sender '{s}' is not a participant of conversation {}",
-                                conv.conversation_id
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-                None => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "conversation {} has a participant ACL; tool-call sender is required",
-                                conv.conversation_id
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
         }
         let payload = match serde_json::to_value(&envelope) {
             Ok(v) => v,
@@ -291,10 +221,6 @@ pub async fn post_tool_call(
             }
         };
         let events_topic = conv.effective_events_topic();
-        // Phase 3 schema validation. If the conversation events topic
-        // has a schema binding, the payload must match — otherwise
-        // tool envelopes would silently bypass the publish-edge gate
-        // that `/v1/bus/publish` enforces.
         if let Err(resp) = validate_payload_against_topic_schema(
             &state,
             &conv.namespace,
@@ -306,12 +232,6 @@ pub async fn post_tool_call(
         {
             return resp;
         }
-        // Phase 6c HITL fork: when the requester sets
-        // `require_approval`, park the envelope under a `BusApproval`
-        // row instead of producing to Kafka. The parked row carries
-        // the *validated* envelope (so the approval handler doesn't
-        // re-run validation rules that may have drifted since
-        // parking) plus the original conversation context.
         if req.require_approval {
             return park_tool_call_for_approval(
                 &state,
@@ -324,90 +244,178 @@ pub async fn post_tool_call(
             )
             .await;
         }
-        let mut msg = acteon_bus::BusMessage::new(events_topic.clone(), payload)
-            .with_key(&conv.conversation_id);
-        // Conversation-level routing headers, mirroring
-        // `append_conversation_message`.
-        msg.headers.insert(
-            "acteon.conversation.id".into(),
-            conv.conversation_id.clone(),
-        );
-        if let Some(s) = &envelope.sender {
-            msg.headers
-                .insert("acteon.conversation.sender".into(), s.clone());
-        }
-        stamp_tool_envelope_headers(
-            &mut msg,
-            ENVELOPE_KIND_TOOL_CALL,
-            &envelope.call_id,
-            envelope.correlation_id.as_deref(),
-            envelope.reply_to.as_deref(),
-        );
-        match backend.produce(msg).await {
-            Ok(receipt) => {
-                // Include a cursor pointing at this envelope's
-                // partition+offset so the caller can scan
-                // strictly-newer messages on a follow-up
-                // `lookup_tool_result` without re-reading topic
-                // history. Same encoding as Phase 5 replay cursors.
-                let mut cursor_map = std::collections::BTreeMap::new();
-                cursor_map.insert(receipt.partition, receipt.offset);
-                let cursor = encode_replay_cursor(&cursor_map);
-                let conv_id_for_bump = conv.conversation_id.clone();
-                let resp = (
-                    StatusCode::OK,
-                    Json(ToolEnvelopeReceipt {
-                        events_topic: receipt.topic,
-                        conversation_id: conv.conversation_id,
-                        call_id: envelope.call_id,
-                        partition: receipt.partition,
-                        offset: receipt.offset,
-                        produced_at: receipt.timestamp,
-                        cursor,
-                    }),
-                );
-                // Bump conversation `updated_at` so list/sort by
-                // activity sees tool-driven traffic. Best-effort: if
-                // the CAS contends out, the message is already on
-                // Kafka; we log and return success rather than fail
-                // the produce.
-                let bump_key = StateKey::new(
-                    namespace.clone(),
-                    tenant.clone(),
-                    KeyKind::BusConversation,
-                    &conv_id_for_bump,
-                );
-                let bump = cas_update::<acteon_core::Conversation, _>(
-                    &state,
-                    &bump_key,
-                    "conversation gone",
-                    |c| {
-                        c.updated_at = Utc::now();
-                        Ok(())
-                    },
-                )
-                .await;
-                if bump.is_err() {
-                    tracing::warn!(
-                        conversation_id = %conv_id_for_bump,
-                        "tool-envelope produced but conversation updated_at bump failed (CAS contention exhausted or backend error); list/sort will see a stale timestamp",
-                    );
-                }
-                resp.into_response()
-            }
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response(),
-        }
+        produce_tool_call_envelope(
+            &state,
+            backend,
+            &namespace,
+            &tenant,
+            conv,
+            events_topic,
+            envelope,
+            payload,
+        )
+        .await
     }
     #[cfg(not(feature = "bus"))]
     {
         let _ = (state, namespace, tenant, conversation_id, req);
         service_unavailable("bus feature not compiled")
+    }
+}
+
+#[cfg(feature = "bus")]
+fn build_validated_tool_call(
+    req: &PostToolCallRequest,
+) -> Result<acteon_core::ToolCall, axum::response::Response> {
+    let mut envelope = acteon_core::ToolCall::new(&req.call_id, &req.tool, req.arguments.clone());
+    envelope.correlation_id.clone_from(&req.correlation_id);
+    envelope.reply_to.clone_from(&req.reply_to);
+    envelope.sender.clone_from(&req.sender);
+    envelope.metadata.clone_from(&req.metadata);
+    if let Err(e) = envelope.validate() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response());
+    }
+    validate_user_labels(&envelope.metadata)?;
+    Ok(envelope)
+}
+
+#[cfg(feature = "bus")]
+fn enforce_tool_call_conversation_acl(
+    identity: &CallerIdentity,
+    namespace: &str,
+    tenant: &str,
+    conv: &acteon_core::Conversation,
+    envelope: &mut acteon_core::ToolCall,
+) -> Result<(), axum::response::Response> {
+    if !conv.accepts_messages() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!(
+                    "conversation {} is archived; reopen via /transition before posting tool calls",
+                    conv.conversation_id
+                ),
+            }),
+        )
+            .into_response());
+    }
+    override_envelope_sender(identity, namespace, tenant, &mut envelope.sender)?;
+    if !conv.participants.is_empty() {
+        match envelope.sender.as_deref() {
+            Some(s) if conv.participants.iter().any(|p| p == s) => {}
+            Some(s) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "sender '{s}' is not a participant of conversation {}",
+                            conv.conversation_id
+                        ),
+                    }),
+                )
+                    .into_response());
+            }
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "conversation {} has a participant ACL; tool-call sender is required",
+                            conv.conversation_id
+                        ),
+                    }),
+                )
+                    .into_response());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "bus")]
+#[allow(clippy::too_many_arguments)]
+async fn produce_tool_call_envelope(
+    state: &AppState,
+    backend: &acteon_bus::SharedBackend,
+    namespace: &str,
+    tenant: &str,
+    conv: acteon_core::Conversation,
+    events_topic: String,
+    envelope: acteon_core::ToolCall,
+    payload: serde_json::Value,
+) -> axum::response::Response {
+    let mut msg =
+        acteon_bus::BusMessage::new(events_topic, payload).with_key(&conv.conversation_id);
+    msg.headers.insert(
+        "acteon.conversation.id".into(),
+        conv.conversation_id.clone(),
+    );
+    if let Some(s) = &envelope.sender {
+        msg.headers
+            .insert("acteon.conversation.sender".into(), s.clone());
+    }
+    stamp_tool_envelope_headers(
+        &mut msg,
+        ENVELOPE_KIND_TOOL_CALL,
+        &envelope.call_id,
+        envelope.correlation_id.as_deref(),
+        envelope.reply_to.as_deref(),
+    );
+    match backend.produce(msg).await {
+        Ok(receipt) => {
+            let mut cursor_map = std::collections::BTreeMap::new();
+            cursor_map.insert(receipt.partition, receipt.offset);
+            let cursor = encode_replay_cursor(&cursor_map);
+            let conv_id_for_bump = conv.conversation_id.clone();
+            let resp = (
+                StatusCode::OK,
+                Json(ToolEnvelopeReceipt {
+                    events_topic: receipt.topic,
+                    conversation_id: conv.conversation_id,
+                    call_id: envelope.call_id,
+                    partition: receipt.partition,
+                    offset: receipt.offset,
+                    produced_at: receipt.timestamp,
+                    cursor,
+                }),
+            );
+            let bump_key = StateKey::new(
+                namespace.to_owned(),
+                tenant.to_owned(),
+                KeyKind::BusConversation,
+                &conv_id_for_bump,
+            );
+            let bump = cas_update::<acteon_core::Conversation, _>(
+                state,
+                &bump_key,
+                "conversation gone",
+                |c| {
+                    c.updated_at = Utc::now();
+                    Ok(())
+                },
+            )
+            .await;
+            if bump.is_err() {
+                tracing::warn!(
+                    conversation_id = %conv_id_for_bump,
+                    "tool-envelope produced but conversation updated_at bump failed (CAS contention exhausted or backend error); list/sort will see a stale timestamp",
+                );
+            }
+            resp.into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
     }
 }
 
