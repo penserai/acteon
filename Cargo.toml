@@ -301,7 +301,6 @@ schemars = "1"
 # TLS & Post-Quantum Cryptography
 aws-lc-rs = "1.18"
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
-rustls-pemfile = "2"
 webpki-roots = "1.0"
 tokio-rustls = "0.26"
 
