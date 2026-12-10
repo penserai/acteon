@@ -222,30 +222,9 @@ pub(crate) fn build_task_terminal_audit_record(
     record
 }
 
-/// Build an `AuditRecord` from the dispatch context.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) fn build_audit_record(
-    completed_at: chrono::DateTime<chrono::Utc>,
-    id: String,
-    action: &Action,
-    verdict: &RuleVerdict,
-    outcome: &ActionOutcome,
-    dispatched_at: chrono::DateTime<chrono::Utc>,
-    elapsed: Duration,
-    ttl_seconds: Option<u64>,
-    store_payload: bool,
-    caller: Option<&Caller>,
-) -> AuditRecord {
-    #[allow(clippy::cast_possible_wrap)]
-    let expires_at = ttl_seconds.map(|secs| dispatched_at + chrono::Duration::seconds(secs as i64));
-
-    let action_payload = if store_payload {
-        Some(action.payload.clone())
-    } else {
-        None
-    };
-
-    let outcome_details = match outcome {
+/// Serialize structured audit `outcome_details` for an [`ActionOutcome`].
+fn build_outcome_details(outcome: &ActionOutcome) -> serde_json::Value {
+    match outcome {
         ActionOutcome::ProviderPending(work) => serde_json::json!({
             "execution_id": work.execution_id, "attempts": work.attempts, "state": work.state,
         }),
@@ -291,6 +270,13 @@ pub(crate) fn build_audit_record(
             "new_state": new_state,
             "notify": notify,
         }),
+        other => build_governance_outcome_details(other),
+    }
+}
+
+/// Serialize `outcome_details` for approval, chain, scheduling, and policy outcomes.
+fn build_governance_outcome_details(outcome: &ActionOutcome) -> serde_json::Value {
+    match outcome {
         ActionOutcome::PendingApproval {
             approval_id,
             expires_at,
@@ -371,18 +357,15 @@ pub(crate) fn build_audit_record(
             "reason": reason,
             "matched_rule": matched_rule,
         }),
-    };
+        _ => serde_json::json!({}),
+    }
+}
 
-    let chain_id = if let ActionOutcome::ChainStarted { chain_id, .. } = outcome {
-        Some(chain_id.clone())
-    } else {
-        None
-    };
-
-    // Serialize attachment metadata (never binary data).
+/// Serialize attachment metadata (never binary data) with decoded byte sizes.
+fn build_attachment_metadata(action: &Action) -> Vec<serde_json::Value> {
     // Compute the decoded binary size from the base64 length (each 4 base64
     // chars encode 3 bytes, minus padding).
-    let attachment_metadata: Vec<serde_json::Value> = action
+    action
         .attachments
         .iter()
         .map(|a| {
@@ -403,7 +386,49 @@ pub(crate) fn build_audit_record(
                 "size_bytes": decoded_size,
             })
         })
-        .collect();
+        .collect()
+}
+
+/// Compute SHA-256 of canonical bytes for signed actions at audit time so the
+/// verify endpoint can check without reconstructing the full action.
+fn compute_canonical_hash(action: &Action) -> Option<String> {
+    if action.signature.is_some() {
+        use sha2::Digest;
+        let hash = sha2::Sha256::digest(action.canonical_bytes());
+        Some(hex::encode(hash))
+    } else {
+        None
+    }
+}
+
+/// Build an `AuditRecord` from the dispatch context.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_audit_record(
+    completed_at: chrono::DateTime<chrono::Utc>,
+    id: String,
+    action: &Action,
+    verdict: &RuleVerdict,
+    outcome: &ActionOutcome,
+    dispatched_at: chrono::DateTime<chrono::Utc>,
+    elapsed: Duration,
+    ttl_seconds: Option<u64>,
+    store_payload: bool,
+    caller: Option<&Caller>,
+) -> AuditRecord {
+    #[allow(clippy::cast_possible_wrap)]
+    let expires_at = ttl_seconds.map(|secs| dispatched_at + chrono::Duration::seconds(secs as i64));
+
+    let action_payload = if store_payload {
+        Some(action.payload.clone())
+    } else {
+        None
+    };
+
+    let chain_id = if let ActionOutcome::ChainStarted { chain_id, .. } = outcome {
+        Some(chain_id.clone())
+    } else {
+        None
+    };
 
     AuditRecord {
         id,
@@ -418,7 +443,7 @@ pub(crate) fn build_audit_record(
         outcome: outcome_tag(outcome).to_owned(),
         action_payload,
         verdict_details: serde_json::json!({ "verdict": verdict.as_tag() }),
-        outcome_details,
+        outcome_details: build_outcome_details(outcome),
         metadata: enrich_audit_metadata(action),
         dispatched_at,
         completed_at,
@@ -429,20 +454,11 @@ pub(crate) fn build_audit_record(
         record_hash: None,
         previous_hash: None,
         sequence_number: None,
-        attachment_metadata,
+        attachment_metadata: build_attachment_metadata(action),
         signature: action.signature.clone(),
         signer_id: action.signer_id.clone(),
         kid: action.kid.clone(),
-        canonical_hash: if action.signature.is_some() {
-            // Compute SHA-256 of canonical bytes at audit time so the
-            // verify endpoint can check without reconstructing the
-            // full action (which audit records don't carry entirely).
-            use sha2::Digest;
-            let hash = sha2::Sha256::digest(action.canonical_bytes());
-            Some(hex::encode(hash))
-        } else {
-            None
-        },
+        canonical_hash: compute_canonical_hash(action),
     }
 }
 
@@ -497,12 +513,6 @@ pub(crate) fn build_intent_audit_record(
         signature: action.signature.clone(),
         signer_id: action.signer_id.clone(),
         kid: action.kid.clone(),
-        canonical_hash: if action.signature.is_some() {
-            use sha2::Digest;
-            let hash = sha2::Sha256::digest(action.canonical_bytes());
-            Some(hex::encode(hash))
-        } else {
-            None
-        },
+        canonical_hash: compute_canonical_hash(action),
     }
 }

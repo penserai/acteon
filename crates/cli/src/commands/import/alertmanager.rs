@@ -279,252 +279,240 @@ fn parse_duration_to_seconds(s: &str) -> u64 {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn indexed_receiver_name(recv_name: &str, idx: usize, total: usize) -> String {
+    let base = sanitize_name(recv_name);
+    if total > 1 {
+        format!("{base}-{}", idx + 1)
+    } else {
+        base
+    }
+}
+
+fn convert_slack_configs(
+    recv_name: &str,
+    cfgs: &[SlackConfig],
+    global: &GlobalConfig,
+    providers: &mut Vec<ProviderEntry>,
+) {
+    for (i, cfg) in cfgs.iter().enumerate() {
+        let name = indexed_receiver_name(recv_name, i, cfgs.len());
+        let mut fields = Vec::new();
+        if let Some(ref ch) = cfg.channel {
+            fields.push(("default_channel".into(), ch.clone()));
+        }
+        let url = cfg.api_url.as_deref().or(global.slack_api_url.as_deref());
+        providers.push(ProviderEntry {
+            name,
+            provider_type: if url.is_some() {
+                "webhook".into()
+            } else {
+                "log".into()
+            },
+            comment: Some(format!(
+                "Imported from Alertmanager receiver '{recv_name}' (slack).{}",
+                if url.is_none() {
+                    " TODO: set webhook_url or switch type to 'slack'."
+                } else {
+                    ""
+                }
+            )),
+            fields: if let Some(u) = url {
+                vec![("webhook_url".into(), u.to_owned())]
+            } else {
+                fields
+            },
+        });
+    }
+}
+
+fn convert_pagerduty_configs(
+    recv_name: &str,
+    cfgs: &[PagerdutyConfig],
+    providers: &mut Vec<ProviderEntry>,
+) {
+    for (i, cfg) in cfgs.iter().enumerate() {
+        let name = indexed_receiver_name(recv_name, i, cfgs.len());
+        let key = cfg.routing_key.as_deref().or(cfg.service_key.as_deref());
+        providers.push(ProviderEntry {
+            name,
+            provider_type: "pagerduty".into(),
+            comment: Some(format!(
+                "Imported from Alertmanager receiver '{recv_name}' (pagerduty).{}",
+                if key.is_none() {
+                    " TODO: set routing key."
+                } else {
+                    ""
+                }
+            )),
+            fields: vec![("routing_key".into(), key.unwrap_or("TODO").to_owned())],
+        });
+    }
+}
+
+fn convert_opsgenie_configs(
+    recv_name: &str,
+    cfgs: &[OpsgenieConfig],
+    providers: &mut Vec<ProviderEntry>,
+) {
+    for (i, cfg) in cfgs.iter().enumerate() {
+        let name = indexed_receiver_name(recv_name, i, cfgs.len());
+        providers.push(ProviderEntry {
+            name,
+            provider_type: "opsgenie".into(),
+            comment: Some(format!(
+                "Imported from Alertmanager receiver '{recv_name}' (opsgenie). Requires --features opsgenie.",
+            )),
+            fields: vec![(
+                "opsgenie.api_key".into(),
+                cfg.api_key.clone().unwrap_or_else(|| "TODO".into()),
+            )],
+        });
+    }
+}
+
+fn convert_webhook_configs(
+    recv_name: &str,
+    cfgs: &[WebhookConfig],
+    providers: &mut Vec<ProviderEntry>,
+) {
+    for (i, cfg) in cfgs.iter().enumerate() {
+        let name = indexed_receiver_name(recv_name, i, cfgs.len());
+        providers.push(ProviderEntry {
+            name,
+            provider_type: "webhook".into(),
+            comment: Some(format!(
+                "Imported from Alertmanager receiver '{recv_name}' (webhook).",
+            )),
+            fields: vec![(
+                "webhook_url".into(),
+                cfg.url.clone().unwrap_or_else(|| "TODO".into()),
+            )],
+        });
+    }
+}
+
+fn convert_email_configs(
+    recv_name: &str,
+    cfgs: &[EmailConfig],
+    global: &GlobalConfig,
+    providers: &mut Vec<ProviderEntry>,
+) {
+    for (i, cfg) in cfgs.iter().enumerate() {
+        let name = indexed_receiver_name(recv_name, i, cfgs.len());
+        let host = cfg
+            .smarthost
+            .as_deref()
+            .or(global.smtp_smarthost.as_deref())
+            .unwrap_or("localhost:25");
+        let parts: Vec<&str> = host.splitn(2, ':').collect();
+        providers.push(ProviderEntry {
+            name,
+            provider_type: "email".into(),
+            comment: Some(format!(
+                "Imported from Alertmanager receiver '{recv_name}' (email).",
+            )),
+            fields: vec![
+                ("email_backend".into(), "smtp".into()),
+                ("smtp_host".into(), parts[0].to_owned()),
+                (
+                    "smtp_port".into(),
+                    (*parts.get(1).unwrap_or(&"25")).to_owned(),
+                ),
+                (
+                    "from_address".into(),
+                    cfg.from
+                        .as_deref()
+                        .or(global.smtp_from.as_deref())
+                        .unwrap_or("acteon@localhost")
+                        .to_owned(),
+                ),
+            ],
+        });
+    }
+}
+
+fn convert_victorops_configs(
+    recv_name: &str,
+    cfgs: &[VictoropsConfig],
+    providers: &mut Vec<ProviderEntry>,
+) {
+    for (i, cfg) in cfgs.iter().enumerate() {
+        let name = indexed_receiver_name(recv_name, i, cfgs.len());
+        providers.push(ProviderEntry {
+            name: name.clone(),
+            provider_type: "victorops".into(),
+            comment: Some(format!(
+                "Imported from Alertmanager receiver '{recv_name}' (victorops). Requires --features victorops.",
+            )),
+            fields: vec![
+                (
+                    "victorops.api_key".into(),
+                    cfg.api_key.clone().unwrap_or_else(|| "TODO".into()),
+                ),
+                (
+                    format!("victorops.routes.{name}"),
+                    cfg.routing_key.clone().unwrap_or_else(|| "TODO".into()),
+                ),
+            ],
+        });
+    }
+}
+
+fn convert_pushover_configs(
+    recv_name: &str,
+    cfgs: &[PushoverConfig],
+    providers: &mut Vec<ProviderEntry>,
+) {
+    for (i, cfg) in cfgs.iter().enumerate() {
+        let name = indexed_receiver_name(recv_name, i, cfgs.len());
+        providers.push(ProviderEntry {
+            name: name.clone(),
+            provider_type: "pushover".into(),
+            comment: Some(format!(
+                "Imported from Alertmanager receiver '{recv_name}' (pushover). Requires --features pushover.",
+            )),
+            fields: vec![
+                (
+                    "pushover.app_token".into(),
+                    cfg.token.clone().unwrap_or_else(|| "TODO".into()),
+                ),
+                (
+                    format!("pushover.recipients.{name}"),
+                    cfg.user_key.clone().unwrap_or_else(|| "TODO".into()),
+                ),
+            ],
+        });
+    }
+}
+
 fn convert_receivers(receivers: &[Receiver], global: &GlobalConfig) -> Vec<ProviderEntry> {
     let mut providers = Vec::new();
 
     for recv in receivers {
-        // Slack
+        let before = providers.len();
         if let Some(ref cfgs) = recv.slack_configs {
-            for (i, cfg) in cfgs.iter().enumerate() {
-                let suffix = if cfgs.len() > 1 {
-                    format!("-{}", i + 1)
-                } else {
-                    String::new()
-                };
-                let name = format!("{}{suffix}", sanitize_name(&recv.name));
-                let mut fields = Vec::new();
-                if let Some(ref ch) = cfg.channel {
-                    fields.push(("default_channel".into(), ch.clone()));
-                }
-                let url = cfg.api_url.as_deref().or(global.slack_api_url.as_deref());
-                providers.push(ProviderEntry {
-                    name,
-                    provider_type: if url.is_some() {
-                        "webhook".into()
-                    } else {
-                        "log".into()
-                    },
-                    comment: Some(format!(
-                        "Imported from Alertmanager receiver '{}' (slack).{}",
-                        recv.name,
-                        if url.is_none() {
-                            " TODO: set webhook_url or switch type to 'slack'."
-                        } else {
-                            ""
-                        }
-                    )),
-                    fields: if let Some(u) = url {
-                        vec![("webhook_url".into(), u.to_owned())]
-                    } else {
-                        fields
-                    },
-                });
-            }
+            convert_slack_configs(&recv.name, cfgs, global, &mut providers);
         }
-
-        // PagerDuty
         if let Some(ref cfgs) = recv.pagerduty_configs {
-            for (i, cfg) in cfgs.iter().enumerate() {
-                let suffix = if cfgs.len() > 1 {
-                    format!("-{}", i + 1)
-                } else {
-                    String::new()
-                };
-                let name = format!("{}{suffix}", sanitize_name(&recv.name));
-                let key = cfg.routing_key.as_deref().or(cfg.service_key.as_deref());
-                providers.push(ProviderEntry {
-                    name,
-                    provider_type: "pagerduty".into(),
-                    comment: Some(format!(
-                        "Imported from Alertmanager receiver '{}' (pagerduty).{}",
-                        recv.name,
-                        if key.is_none() {
-                            " TODO: set routing key."
-                        } else {
-                            ""
-                        }
-                    )),
-                    fields: if let Some(k) = key {
-                        vec![("routing_key".into(), k.to_owned())]
-                    } else {
-                        vec![("routing_key".into(), "TODO".into())]
-                    },
-                });
-            }
+            convert_pagerduty_configs(&recv.name, cfgs, &mut providers);
         }
-
-        // OpsGenie
         if let Some(ref cfgs) = recv.opsgenie_configs {
-            for (i, cfg) in cfgs.iter().enumerate() {
-                let suffix = if cfgs.len() > 1 {
-                    format!("-{}", i + 1)
-                } else {
-                    String::new()
-                };
-                let name = format!("{}{suffix}", sanitize_name(&recv.name));
-                providers.push(ProviderEntry {
-                    name,
-                    provider_type: "opsgenie".into(),
-                    comment: Some(format!(
-                        "Imported from Alertmanager receiver '{}' (opsgenie). Requires --features opsgenie.",
-                        recv.name,
-                    )),
-                    fields: vec![(
-                        "opsgenie.api_key".into(),
-                        cfg.api_key.clone().unwrap_or_else(|| "TODO".into()),
-                    )],
-                });
-            }
+            convert_opsgenie_configs(&recv.name, cfgs, &mut providers);
         }
-
-        // Webhook
         if let Some(ref cfgs) = recv.webhook_configs {
-            for (i, cfg) in cfgs.iter().enumerate() {
-                let suffix = if cfgs.len() > 1 {
-                    format!("-{}", i + 1)
-                } else {
-                    String::new()
-                };
-                let name = format!("{}{suffix}", sanitize_name(&recv.name));
-                providers.push(ProviderEntry {
-                    name,
-                    provider_type: "webhook".into(),
-                    comment: Some(format!(
-                        "Imported from Alertmanager receiver '{}' (webhook).",
-                        recv.name,
-                    )),
-                    fields: vec![(
-                        "webhook_url".into(),
-                        cfg.url.clone().unwrap_or_else(|| "TODO".into()),
-                    )],
-                });
-            }
+            convert_webhook_configs(&recv.name, cfgs, &mut providers);
         }
-
-        // Email
         if let Some(ref cfgs) = recv.email_configs {
-            for (i, cfg) in cfgs.iter().enumerate() {
-                let suffix = if cfgs.len() > 1 {
-                    format!("-{}", i + 1)
-                } else {
-                    String::new()
-                };
-                let name = format!("{}{suffix}", sanitize_name(&recv.name));
-                let host = cfg
-                    .smarthost
-                    .as_deref()
-                    .or(global.smtp_smarthost.as_deref())
-                    .unwrap_or("localhost:25");
-                let parts: Vec<&str> = host.splitn(2, ':').collect();
-                providers.push(ProviderEntry {
-                    name,
-                    provider_type: "email".into(),
-                    comment: Some(format!(
-                        "Imported from Alertmanager receiver '{}' (email).",
-                        recv.name,
-                    )),
-                    fields: vec![
-                        ("email_backend".into(), "smtp".into()),
-                        ("smtp_host".into(), parts[0].to_owned()),
-                        (
-                            "smtp_port".into(),
-                            (*parts.get(1).unwrap_or(&"25")).to_owned(),
-                        ),
-                        (
-                            "from_address".into(),
-                            cfg.from
-                                .as_deref()
-                                .or(global.smtp_from.as_deref())
-                                .unwrap_or("acteon@localhost")
-                                .to_owned(),
-                        ),
-                    ],
-                });
-            }
+            convert_email_configs(&recv.name, cfgs, global, &mut providers);
         }
-
-        // VictorOps
         if let Some(ref cfgs) = recv.victorops_configs {
-            for (i, cfg) in cfgs.iter().enumerate() {
-                let suffix = if cfgs.len() > 1 {
-                    format!("-{}", i + 1)
-                } else {
-                    String::new()
-                };
-                let name = format!("{}{suffix}", sanitize_name(&recv.name));
-                providers.push(ProviderEntry {
-                    name: name.clone(),
-                    provider_type: "victorops".into(),
-                    comment: Some(format!(
-                        "Imported from Alertmanager receiver '{}' (victorops). Requires --features victorops.",
-                        recv.name,
-                    )),
-                    fields: vec![
-                        (
-                            "victorops.api_key".into(),
-                            cfg.api_key.clone().unwrap_or_else(|| "TODO".into()),
-                        ),
-                        (
-                            format!("victorops.routes.{name}"),
-                            cfg.routing_key.clone().unwrap_or_else(|| "TODO".into()),
-                        ),
-                    ],
-                });
-            }
+            convert_victorops_configs(&recv.name, cfgs, &mut providers);
         }
-
-        // Pushover
         if let Some(ref cfgs) = recv.pushover_configs {
-            for (i, cfg) in cfgs.iter().enumerate() {
-                let suffix = if cfgs.len() > 1 {
-                    format!("-{}", i + 1)
-                } else {
-                    String::new()
-                };
-                let name = format!("{}{suffix}", sanitize_name(&recv.name));
-                providers.push(ProviderEntry {
-                    name: name.clone(),
-                    provider_type: "pushover".into(),
-                    comment: Some(format!(
-                        "Imported from Alertmanager receiver '{}' (pushover). Requires --features pushover.",
-                        recv.name,
-                    )),
-                    fields: vec![
-                        (
-                            "pushover.app_token".into(),
-                            cfg.token.clone().unwrap_or_else(|| "TODO".into()),
-                        ),
-                        (
-                            format!("pushover.recipients.{name}"),
-                            cfg.user_key.clone().unwrap_or_else(|| "TODO".into()),
-                        ),
-                    ],
-                });
-            }
+            convert_pushover_configs(&recv.name, cfgs, &mut providers);
         }
 
-        // If no configs matched, emit a log placeholder
-        let has_any = recv.slack_configs.as_ref().is_some_and(|v| !v.is_empty())
-            || recv
-                .pagerduty_configs
-                .as_ref()
-                .is_some_and(|v| !v.is_empty())
-            || recv
-                .opsgenie_configs
-                .as_ref()
-                .is_some_and(|v| !v.is_empty())
-            || recv.webhook_configs.as_ref().is_some_and(|v| !v.is_empty())
-            || recv.email_configs.as_ref().is_some_and(|v| !v.is_empty())
-            || recv
-                .victorops_configs
-                .as_ref()
-                .is_some_and(|v| !v.is_empty())
-            || recv
-                .pushover_configs
-                .as_ref()
-                .is_some_and(|v| !v.is_empty());
-        if !has_any {
+        if providers.len() == before {
             providers.push(ProviderEntry {
                 name: sanitize_name(&recv.name),
                 provider_type: "log".into(),
