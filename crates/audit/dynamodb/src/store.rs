@@ -236,10 +236,320 @@ impl DynamoDbAuditStore {
         }
         (Some(format!("({})", terms.join(" OR "))), values, names)
     }
+
+    /// Soft cap on how many `DynamoDB` pages a single `query` chases once at
+    /// least one matching record has been found to anchor a continuation cursor.
+    const MAX_QUERY_PAGES: usize = 32;
+
+    /// Choose the GSI and key condition expression for a tenant-pinned query.
+    fn build_gsi_key_condition(
+        ns_tenant: &str,
+        query: &AuditQuery,
+    ) -> (&'static str, String, HashMap<String, AttributeValue>) {
+        if query.sort_by_sequence_asc || query.sort_by_sequence_desc {
+            return (
+                "ns_tenant_sequence",
+                "ns_tenant = :ns_tenant".to_owned(),
+                HashMap::from([(
+                    ":ns_tenant".to_owned(),
+                    AttributeValue::S(ns_tenant.to_owned()),
+                )]),
+            );
+        }
+
+        let mut kc = "ns_tenant = :ns_tenant".to_owned();
+        let mut ev = HashMap::from([(
+            ":ns_tenant".to_owned(),
+            AttributeValue::S(ns_tenant.to_owned()),
+        )]);
+        if let Some(ref from) = query.from {
+            kc.push_str(" AND dispatched_at_ms >= :from_ms");
+            ev.insert(
+                ":from_ms".to_owned(),
+                AttributeValue::N(from.timestamp_millis().to_string()),
+            );
+        }
+        if let Some(ref to) = query.to {
+            if query.from.is_some() {
+                kc = kc.replace(
+                    " AND dispatched_at_ms >= :from_ms",
+                    " AND dispatched_at_ms BETWEEN :from_ms AND :to_ms",
+                );
+            } else {
+                kc.push_str(" AND dispatched_at_ms <= :to_ms");
+            }
+            ev.insert(
+                ":to_ms".to_owned(),
+                AttributeValue::N(to.timestamp_millis().to_string()),
+            );
+        }
+        ("ns_tenant_dispatched", kc, ev)
+    }
+
+    /// Build the `DynamoDB` `ExclusiveStartKey` from an opaque [`AuditCursor`].
+    fn build_gsi_exclusive_start_key(
+        ns_tenant: &str,
+        query: &AuditQuery,
+        cursor: Option<&AuditCursor>,
+    ) -> Result<Option<HashMap<String, AttributeValue>>, AuditError> {
+        let Some(cursor) = cursor else {
+            return Ok(None);
+        };
+        let mut start = HashMap::new();
+        start.insert(
+            "ns_tenant".to_owned(),
+            AttributeValue::S(ns_tenant.to_owned()),
+        );
+        start.insert(
+            "id".to_owned(),
+            AttributeValue::S(cursor.id.clone().unwrap_or_default()),
+        );
+        match cursor.kind {
+            CursorKind::Ts => {
+                if query.sort_by_sequence_asc {
+                    return Err(AuditError::Serialization(
+                        "cursor kind 'ts' does not match sort_by_sequence_asc=true".into(),
+                    ));
+                }
+                start.insert(
+                    "dispatched_at_ms".to_owned(),
+                    AttributeValue::N(cursor.dispatched_at_ms.unwrap_or(0).to_string()),
+                );
+            }
+            CursorKind::Seq => {
+                if !query.sort_by_sequence_asc {
+                    return Err(AuditError::Serialization(
+                        "cursor kind 'seq' requires sort_by_sequence_asc=true".into(),
+                    ));
+                }
+                start.insert(
+                    "sequence_number".to_owned(),
+                    AttributeValue::N(cursor.sequence_number.unwrap_or(0).to_string()),
+                );
+            }
+        }
+        Ok(Some(start))
+    }
+
+    /// Execute a tenant-pinned audit query against the appropriate GSI.
+    #[allow(clippy::too_many_arguments)]
+    async fn query_via_gsi(
+        &self,
+        query: &AuditQuery,
+        ns: &str,
+        t: &str,
+        filter_parts: Vec<String>,
+        filter_values: HashMap<String, AttributeValue>,
+        filter_names: HashMap<String, String>,
+        cursor: Option<&AuditCursor>,
+        limit: u32,
+        probe_limit: i32,
+    ) -> Result<(Vec<HashMap<String, AttributeValue>>, bool), AuditError> {
+        let ns_tenant = Self::ns_tenant(ns, t);
+        let (index_name, key_condition, mut expr_values) =
+            Self::build_gsi_key_condition(&ns_tenant, query);
+        expr_values.extend(filter_values);
+
+        let filter_expression = (!filter_parts.is_empty()).then(|| filter_parts.join(" AND "));
+        let exclusive_start_key = Self::build_gsi_exclusive_start_key(&ns_tenant, query, cursor)?;
+
+        let scan_forward = query.sort_by_sequence_asc;
+        let target = limit as usize + 1;
+        let page_limit = if filter_expression.is_some() {
+            probe_limit.max(256)
+        } else {
+            probe_limit
+        };
+        let mut items: Vec<HashMap<String, AttributeValue>> = Vec::new();
+        let mut page_start = exclusive_start_key;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            let mut q = self
+                .client
+                .query()
+                .table_name(&self.table_name)
+                .index_name(index_name)
+                .key_condition_expression(&key_condition)
+                .scan_index_forward(scan_forward)
+                .limit(page_limit);
+
+            for (k, v) in &expr_values {
+                q = q.expression_attribute_values(k, v.clone());
+            }
+            for (k, v) in &filter_names {
+                q = q.expression_attribute_names(k, v);
+            }
+            if let Some(ref fe) = filter_expression {
+                q = q.filter_expression(fe);
+            }
+            if let Some(key) = page_start.take() {
+                q = q.set_exclusive_start_key(Some(key));
+            }
+
+            let resp = q
+                .send()
+                .await
+                .map_err(|e| AuditError::Storage(e.to_string()))?;
+            items.extend(resp.items().iter().cloned());
+            page_start = resp.last_evaluated_key().cloned();
+
+            let cap_reached = pages >= Self::MAX_QUERY_PAGES && !items.is_empty();
+            if items.len() >= target || page_start.is_none() || cap_reached {
+                if cap_reached && page_start.is_some() {
+                    tracing::debug!(
+                        pages,
+                        "DynamoDB audit GSI query hit the page cap; returning a \
+                         resumable partial page (caller continues via next_cursor)"
+                    );
+                }
+                break;
+            }
+        }
+        Ok((items, page_start.is_some()))
+    }
+
+    /// Execute a cross-tenant or hierarchical-scope audit query via a table Scan.
+    #[allow(clippy::too_many_arguments)]
+    async fn query_via_scan(
+        &self,
+        query: &AuditQuery,
+        mut scan_parts: Vec<String>,
+        mut scan_values: HashMap<String, AttributeValue>,
+        mut scan_names: HashMap<String, String>,
+        cursor: Option<&AuditCursor>,
+        limit: u32,
+        probe_limit: i32,
+    ) -> Result<(Vec<HashMap<String, AttributeValue>>, bool), AuditError> {
+        tracing::warn!(
+            signer_id = ?query.signer_id,
+            kid = ?query.kid,
+            scope_patterns = query.tenant_scope.len(),
+            "performing cross-tenant DynamoDB scan for audit records"
+        );
+
+        if let Some(ref ns) = query.namespace {
+            scan_parts.push("#namespace = :ns".to_owned());
+            scan_values.insert(":ns".to_owned(), AttributeValue::S(ns.clone()));
+            scan_names.insert("#namespace".to_owned(), "namespace".to_owned());
+        }
+
+        let (scope_group, scope_values, scope_names) =
+            Self::build_scope_filter(&query.tenant_scope);
+        if let Some(group) = scope_group {
+            scan_parts.push(group);
+            scan_values.extend(scope_values);
+            scan_names.extend(scope_names);
+        }
+
+        let filter_expression = (!scan_parts.is_empty()).then(|| scan_parts.join(" AND "));
+        let target = limit as usize + 1;
+        let initial_start: Option<HashMap<String, AttributeValue>> = cursor.map(|c| {
+            HashMap::from([(
+                "id".to_owned(),
+                AttributeValue::S(c.id.clone().unwrap_or_default()),
+            )])
+        });
+        let page_limit = probe_limit.max(256);
+        let mut items: Vec<HashMap<String, AttributeValue>> = Vec::new();
+        let mut page_start = initial_start;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            let mut s = self
+                .client
+                .scan()
+                .table_name(&self.table_name)
+                .limit(page_limit);
+
+            for (k, v) in &scan_values {
+                s = s.expression_attribute_values(k, v.clone());
+            }
+            for (k, v) in &scan_names {
+                s = s.expression_attribute_names(k, v);
+            }
+            if let Some(ref fe) = filter_expression {
+                s = s.filter_expression(fe);
+            }
+            if let Some(key) = page_start.take() {
+                s = s.set_exclusive_start_key(Some(key));
+            }
+
+            let resp = s.send().await.map_err(|error| {
+                AuditError::Storage(format!("DynamoDB audit scan failed: {error:?}"))
+            })?;
+            items.extend(resp.items().iter().cloned());
+            page_start = resp.last_evaluated_key().cloned();
+
+            let cap_reached = pages >= Self::MAX_QUERY_PAGES && !items.is_empty();
+            if items.len() >= target || page_start.is_none() || cap_reached {
+                if cap_reached && page_start.is_some() {
+                    tracing::debug!(
+                        pages,
+                        "DynamoDB audit scan hit the page cap; returning a \
+                         resumable partial page (caller continues via next_cursor)"
+                    );
+                }
+                break;
+            }
+        }
+        Ok((items, page_start.is_some()))
+    }
+
+    /// Decode raw `DynamoDB` items into an [`AuditPage`] with an encoded
+    /// continuation cursor when more records remain.
+    fn build_audit_page(
+        query: &AuditQuery,
+        items: &[HashMap<String, AttributeValue>],
+        more_pages_exist: bool,
+        limit: u32,
+    ) -> Result<AuditPage, AuditError> {
+        let mut records: Vec<AuditRecord> = Vec::with_capacity(items.len());
+        for item in items {
+            match item_to_record(item) {
+                Ok(record) => records.push(record),
+                Err(e) => {
+                    tracing::warn!(error = %e, "skipping malformed audit record");
+                }
+            }
+        }
+
+        let overflowed = records.len() > limit as usize;
+        if overflowed {
+            records.truncate(limit as usize);
+        }
+        let has_more = overflowed || more_pages_exist;
+
+        let next_cursor = if has_more && !records.is_empty() {
+            records
+                .last()
+                .map(|rec| {
+                    if query.sort_by_sequence_asc {
+                        AuditCursor::from_sequence(rec.sequence_number.unwrap_or(0), rec.id.clone())
+                    } else {
+                        AuditCursor::from_timestamp(
+                            rec.dispatched_at.timestamp_millis(),
+                            rec.id.clone(),
+                        )
+                    }
+                })
+                .map(|c| c.encode())
+                .transpose()?
+        } else {
+            None
+        };
+
+        Ok(AuditPage {
+            records,
+            total: None,
+            limit,
+            offset: 0,
+            next_cursor,
+        })
+    }
 }
 
 #[async_trait]
-#[allow(clippy::too_many_lines)]
 impl AuditStore for DynamoDbAuditStore {
     async fn record(&self, entry: AuditRecord) -> Result<(), AuditError> {
         if let Some(seq) = entry.sequence_number {
@@ -303,36 +613,17 @@ impl AuditStore for DynamoDbAuditStore {
     }
 
     async fn query(&self, query: &AuditQuery) -> Result<AuditPage, AuditError> {
-        // A `FilterExpression` is applied AFTER DynamoDB's `Limit`, so a
-        // filtered page can return far fewer than `limit` matches even when
-        // more exist — we must follow `LastEvaluatedKey` across pages. This is
-        // a SOFT cap on how many pages we chase for one result page: it only
-        // takes effect once we have at least one matching record to anchor a
-        // continuation cursor on, so the page is always resumable. A query that
-        // has matched nothing keeps paging to true exhaustion (it can't return
-        // an empty, cursorless page that the caller would read as end-of-stream
-        // and silently undercount).
-        const MAX_QUERY_PAGES: usize = 32;
-
         let limit = query.effective_limit();
 
         // Require at least namespace + tenant for GSI queries, UNLESS
         // we're searching for specific signing data (IR use case) or a
-        // hierarchical tenant scope is in play. `ns_tenant` is a GSI partition
-        // key (exact match only), so a subtree scope (`acme` covering
-        // `acme.prod`, …) is NOT expressible as a key condition and must go
-        // through a Scan with a FilterExpression. This is a deliberate
-        // perf tradeoff (Scan vs GSI) for multi-tenant/subtree reads on
-        // DynamoDB. The server sets EITHER `tenant` (scope empty, GSI path) OR
-        // `tenant_scope` (tenant None, scan path), never both.
+        // hierarchical tenant scope is in play.
         let is_signer_query = query.signer_id.is_some() || query.kid.is_some();
         let is_scope_query = !query.tenant_scope.is_empty();
         let (namespace, tenant) = match (&query.namespace, &query.tenant) {
             (Some(ns), Some(t)) => (Some(ns.clone()), Some(t.clone())),
             _ if is_signer_query || is_scope_query => (None, None),
             _ => {
-                // Without namespace+tenant we cannot use the GSI efficiently.
-                // Return empty for now (a full table scan would be expensive).
                 return Ok(AuditPage {
                     records: Vec::new(),
                     total: Some(0),
@@ -344,368 +635,42 @@ impl AuditStore for DynamoDbAuditStore {
         };
 
         let (filter_parts, filter_values, filter_names) = Self::build_filters(query);
-
         let cursor = query
             .cursor
             .as_deref()
             .map(AuditCursor::decode)
             .transpose()?;
 
-        // If we have namespace+tenant, use the GSI. Otherwise, fall back to a
-        // Scan (IR mode). Both branches normalise to a common
-        // `(items, total)` shape so the downstream record-building code
-        // stays untouched — `QueryOutput` and `ScanOutput` are distinct
-        // SDK types and can't be merged at the if-expression level.
         // Over-fetch one matching record so a non-final page is detectable.
         let probe_limit = i32::try_from(limit).unwrap_or(50).saturating_add(1);
 
-        // `more_pages_exist` carries out of the branch whether the last page
-        // had a `LastEvaluatedKey` — i.e. more matching records may remain. It
-        // makes the result page advertise `has_more` (and a continuation
-        // cursor) even when this call stopped at the page cap, so a selective
-        // filter never silently drops the tail.
-        let (items, more_pages_exist): (Vec<HashMap<String, AttributeValue>>, bool) =
-            if let (Some(ns), Some(t)) = (namespace, tenant) {
-                let ns_tenant = Self::ns_tenant(&ns, &t);
-
-                // Choose GSI based on sort order. Both the ascending (chain
-                // verification) and descending (hash-chain tip fetch) sequence
-                // orders use the sequence GSI; `scan_forward` below selects the
-                // direction (forward = asc, backward = desc/tip).
-                let (index_name, key_condition, mut expr_values) =
-                    if query.sort_by_sequence_asc || query.sort_by_sequence_desc {
-                        (
-                            "ns_tenant_sequence",
-                            "ns_tenant = :ns_tenant".to_owned(),
-                            HashMap::from([(
-                                ":ns_tenant".to_owned(),
-                                AttributeValue::S(ns_tenant.clone()),
-                            )]),
-                        )
-                    } else {
-                        let mut kc = "ns_tenant = :ns_tenant".to_owned();
-                        let mut ev = HashMap::from([(
-                            ":ns_tenant".to_owned(),
-                            AttributeValue::S(ns_tenant.clone()),
-                        )]);
-
-                        // Add time range conditions on the SK.
-                        if let Some(ref from) = query.from {
-                            kc.push_str(" AND dispatched_at_ms >= :from_ms");
-                            ev.insert(
-                                ":from_ms".to_owned(),
-                                AttributeValue::N(from.timestamp_millis().to_string()),
-                            );
-                        }
-                        if let Some(ref to) = query.to {
-                            if query.from.is_some() {
-                                // Already have a range start, add end.
-                                kc = kc.replace(
-                                    " AND dispatched_at_ms >= :from_ms",
-                                    " AND dispatched_at_ms BETWEEN :from_ms AND :to_ms",
-                                );
-                            } else {
-                                kc.push_str(" AND dispatched_at_ms <= :to_ms");
-                            }
-                            ev.insert(
-                                ":to_ms".to_owned(),
-                                AttributeValue::N(to.timestamp_millis().to_string()),
-                            );
-                        }
-
-                        ("ns_tenant_dispatched", kc, ev)
-                    };
-
-                // Merge filter values.
-                expr_values.extend(filter_values);
-
-                let filter_expression = if filter_parts.is_empty() {
-                    None
-                } else {
-                    Some(filter_parts.join(" AND "))
-                };
-
-                // Build the ExclusiveStartKey from the cursor, if any. The
-                // cursor carries the sort key + record id; the ns_tenant comes
-                // from the query.
-                let exclusive_start_key: Option<HashMap<String, AttributeValue>> = match cursor
-                    .as_ref()
-                {
-                    None => None,
-                    Some(cursor) => {
-                        let mut start = HashMap::new();
-                        start.insert("ns_tenant".to_owned(), AttributeValue::S(ns_tenant.clone()));
-                        let id = cursor.id.clone().unwrap_or_default();
-                        start.insert("id".to_owned(), AttributeValue::S(id));
-                        match cursor.kind {
-                            CursorKind::Ts => {
-                                if query.sort_by_sequence_asc {
-                                    return Err(AuditError::Serialization(
-                                        "cursor kind 'ts' does not match sort_by_sequence_asc=true"
-                                            .into(),
-                                    ));
-                                }
-                                start.insert(
-                                    "dispatched_at_ms".to_owned(),
-                                    AttributeValue::N(
-                                        cursor.dispatched_at_ms.unwrap_or(0).to_string(),
-                                    ),
-                                );
-                            }
-                            CursorKind::Seq => {
-                                if !query.sort_by_sequence_asc {
-                                    return Err(AuditError::Serialization(
-                                        "cursor kind 'seq' requires sort_by_sequence_asc=true"
-                                            .into(),
-                                    ));
-                                }
-                                start.insert(
-                                    "sequence_number".to_owned(),
-                                    AttributeValue::N(
-                                        cursor.sequence_number.unwrap_or(0).to_string(),
-                                    ),
-                                );
-                            }
-                        }
-                        Some(start)
-                    }
-                };
-
-                // Skip the count entirely. The previous implementation walked
-                // every page just to compute `total` — that's an O(matching
-                // items) operation per query and was the main source of linear
-                // degradation. Cursor-based pagination treats `total` as
-                // best-effort and leaves it `None`; offset callers also pay no
-                // count here (the prior behaviour was already worse than useful
-                // on large tenants, and offset paging on DynamoDB GSIs is a
-                // bad pattern anyway).
-                let scan_forward = query.sort_by_sequence_asc;
-                // Collect until we have `limit + 1` MATCHING records (the extra
-                // one lets the caller detect a non-final page) or the index is
-                // exhausted, following `LastEvaluatedKey` across pages. A single
-                // page can be short of matches under a filter even when more
-                // exist, so stopping at the first page would silently drop
-                // records (undercounting analytics).
-                let target = limit as usize + 1;
-                // No filter: returned == evaluated, so one exact page suffices.
-                // Filter present: evaluate a larger batch per page to find
-                // matches in fewer round-trips.
-                let page_limit = if filter_expression.is_some() {
-                    probe_limit.max(256)
-                } else {
-                    probe_limit
-                };
-                let mut items: Vec<HashMap<String, AttributeValue>> = Vec::new();
-                let mut page_start = exclusive_start_key;
-                let mut pages = 0usize;
-                loop {
-                    pages += 1;
-                    let mut q = self
-                        .client
-                        .query()
-                        .table_name(&self.table_name)
-                        .index_name(index_name)
-                        .key_condition_expression(&key_condition)
-                        .scan_index_forward(scan_forward)
-                        .limit(page_limit);
-
-                    for (k, v) in &expr_values {
-                        q = q.expression_attribute_values(k, v.clone());
-                    }
-                    for (k, v) in &filter_names {
-                        q = q.expression_attribute_names(k, v);
-                    }
-                    if let Some(ref fe) = filter_expression {
-                        q = q.filter_expression(fe);
-                    }
-                    if let Some(key) = page_start.take() {
-                        q = q.set_exclusive_start_key(Some(key));
-                    }
-
-                    let resp = q
-                        .send()
-                        .await
-                        .map_err(|e| AuditError::Storage(e.to_string()))?;
-                    items.extend(resp.items().iter().cloned());
-                    page_start = resp.last_evaluated_key().cloned();
-
-                    // Honor the page cap only once we have at least one
-                    // matching record to anchor the continuation cursor on. A
-                    // still-empty result keeps paging to true exhaustion, so a
-                    // very selective filter can never return an empty page with
-                    // no cursor — which the analytics loop would treat as
-                    // end-of-stream and silently undercount.
-                    let cap_reached = pages >= MAX_QUERY_PAGES && !items.is_empty();
-                    if items.len() >= target || page_start.is_none() || cap_reached {
-                        if cap_reached && page_start.is_some() {
-                            tracing::debug!(
-                                pages,
-                                "DynamoDB audit GSI query hit the page cap; returning a \
-                                 resumable partial page (caller continues via next_cursor)"
-                            );
-                        }
-                        break;
-                    }
-                }
-                let more = page_start.is_some();
-                (items, more)
-            } else {
-                // IR / SCOPE MODE: Perform a full table scan. This is expensive
-                // and is used for cross-tenant investigations by signer_id or
-                // kid, and for hierarchical tenant-scope (subtree) reads which
-                // the exact-match `ns_tenant` GSI key cannot express — a
-                // documented Scan-vs-GSI perf tradeoff.
-                tracing::warn!(
-                    signer_id = ?query.signer_id,
-                    kid = ?query.kid,
-                    scope_patterns = query.tenant_scope.len(),
-                    "performing cross-tenant DynamoDB scan for audit records"
-                );
-
-                // The scan has no key condition, so AND together: the existing
-                // build_filters() output (provider, fence exclusion, …), a
-                // namespace filter when the query pins a namespace, and the
-                // hierarchical tenant-scope OR-group.
-                let mut scan_parts = filter_parts;
-                let mut scan_values = filter_values;
-                let mut scan_names = filter_names;
-
-                if let Some(ref ns) = query.namespace {
-                    scan_parts.push("#namespace = :ns".to_owned());
-                    scan_values.insert(":ns".to_owned(), AttributeValue::S(ns.clone()));
-                    scan_names.insert("#namespace".to_owned(), "namespace".to_owned());
-                }
-
-                let (scope_group, scope_values, scope_names) =
-                    Self::build_scope_filter(&query.tenant_scope);
-                if let Some(group) = scope_group {
-                    scan_parts.push(group);
-                    scan_values.extend(scope_values);
-                    scan_names.extend(scope_names);
-                }
-
-                let filter_expression = if scan_parts.is_empty() {
-                    None
-                } else {
-                    Some(scan_parts.join(" AND "))
-                };
-
-                let target = limit as usize + 1;
-                let initial_start: Option<HashMap<String, AttributeValue>> =
-                    cursor.as_ref().map(|c| {
-                        let mut start = HashMap::new();
-                        start.insert(
-                            "id".to_owned(),
-                            AttributeValue::S(c.id.clone().unwrap_or_default()),
-                        );
-                        start
-                    });
-                // A scan always filters client-side, so evaluate a larger batch
-                // per page to reach `target` matches in fewer round-trips.
-                let page_limit = probe_limit.max(256);
-                let mut items: Vec<HashMap<String, AttributeValue>> = Vec::new();
-                let mut page_start = initial_start;
-                let mut pages = 0usize;
-                loop {
-                    pages += 1;
-                    let mut s = self
-                        .client
-                        .scan()
-                        .table_name(&self.table_name)
-                        .limit(page_limit);
-
-                    for (k, v) in &scan_values {
-                        s = s.expression_attribute_values(k, v.clone());
-                    }
-                    for (k, v) in &scan_names {
-                        s = s.expression_attribute_names(k, v);
-                    }
-                    if let Some(ref fe) = filter_expression {
-                        s = s.filter_expression(fe);
-                    }
-                    if let Some(key) = page_start.take() {
-                        s = s.set_exclusive_start_key(Some(key));
-                    }
-
-                    let resp = s.send().await.map_err(|error| {
-                        AuditError::Storage(format!("DynamoDB audit scan failed: {error:?}"))
-                    })?;
-                    items.extend(resp.items().iter().cloned());
-                    page_start = resp.last_evaluated_key().cloned();
-
-                    // See the GSI branch: cap only once we have an anchorable
-                    // record, so a selective filter never returns an empty,
-                    // cursorless (and thus non-resumable) page.
-                    let cap_reached = pages >= MAX_QUERY_PAGES && !items.is_empty();
-                    if items.len() >= target || page_start.is_none() || cap_reached {
-                        if cap_reached && page_start.is_some() {
-                            tracing::debug!(
-                                pages,
-                                "DynamoDB audit scan hit the page cap; returning a \
-                                 resumable partial page (caller continues via next_cursor)"
-                            );
-                        }
-                        break;
-                    }
-                }
-                let more = page_start.is_some();
-                (items, more)
-            };
-
-        // `total` is intentionally best-effort/None (counting every match is
-        // O(matching items) and was a source of linear degradation).
-        let total: Option<u64> = None;
-
-        let mut records: Vec<AuditRecord> = Vec::with_capacity(items.len());
-        for item in &items {
-            match item_to_record(item) {
-                Ok(record) => records.push(record),
-                Err(e) => {
-                    tracing::warn!(error = %e, "skipping malformed audit record");
-                }
-            }
-        }
-
-        // More records remain if we over-fetched past `limit`, OR the last
-        // page still had a `LastEvaluatedKey` (e.g. we stopped at the page cap
-        // under a selective filter). In the latter case we still hand back a
-        // continuation cursor so the caller resumes rather than treating a
-        // short page as the end.
-        let overflowed = records.len() > limit as usize;
-        if overflowed {
-            records.truncate(limit as usize);
-        }
-        let has_more = overflowed || more_pages_exist;
-
-        // Build next_cursor whenever more records remain (and we have a record
-        // to anchor it to). We re-encode it as our opaque AuditCursor so the
-        // wire format stays consistent across backends.
-        let next_cursor = if has_more && !records.is_empty() {
-            records
-                .last()
-                .map(|rec| {
-                    if query.sort_by_sequence_asc {
-                        AuditCursor::from_sequence(rec.sequence_number.unwrap_or(0), rec.id.clone())
-                    } else {
-                        AuditCursor::from_timestamp(
-                            rec.dispatched_at.timestamp_millis(),
-                            rec.id.clone(),
-                        )
-                    }
-                })
-                .map(|c| c.encode())
-                .transpose()?
+        let (items, more_pages_exist) = if let (Some(ns), Some(t)) = (namespace, tenant) {
+            self.query_via_gsi(
+                query,
+                &ns,
+                &t,
+                filter_parts,
+                filter_values,
+                filter_names,
+                cursor.as_ref(),
+                limit,
+                probe_limit,
+            )
+            .await?
         } else {
-            None
+            self.query_via_scan(
+                query,
+                filter_parts,
+                filter_values,
+                filter_names,
+                cursor.as_ref(),
+                limit,
+                probe_limit,
+            )
+            .await?
         };
 
-        Ok(AuditPage {
-            records,
-            total,
-            limit,
-            offset: 0,
-            next_cursor,
-        })
+        Self::build_audit_page(query, &items, more_pages_exist, limit)
     }
 
     async fn cleanup_expired(&self) -> Result<u64, AuditError> {
