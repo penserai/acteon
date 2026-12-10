@@ -831,6 +831,150 @@ pub async fn transition_conversation(
     }
 }
 
+/// Authorize conversation append and validate user-supplied headers.
+#[cfg(feature = "bus")]
+fn validate_append_headers_and_auth(
+    identity: &CallerIdentity,
+    namespace: &str,
+    tenant: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<(), axum::response::Response> {
+    authorize_bus_op(identity, tenant, namespace, BusOp::ConversationAccess)?;
+    authorize_bus_op(identity, tenant, namespace, BusOp::Publish)?;
+    validate_user_headers(headers)?;
+    if let Some(reserved) = headers.keys().find(|k| k.starts_with("acteon.")) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!(
+                    "header '{reserved}' uses the reserved 'acteon.' prefix; those are set by the server"
+                ),
+            }),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+/// Ensure the conversation accepts messages, resolve the grant-bound sender,
+/// and enforce any configured participant ACL.
+#[cfg(feature = "bus")]
+fn enforce_append_participant_acl(
+    conv: &acteon_core::Conversation,
+    identity: &CallerIdentity,
+    req_sender: Option<&str>,
+) -> Result<Option<String>, axum::response::Response> {
+    if !conv.accepts_messages() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!(
+                    "conversation {}.{}.{} is archived; reopen via /transition to post",
+                    conv.namespace, conv.tenant, conv.conversation_id
+                ),
+            }),
+        )
+            .into_response());
+    }
+    // Phase 10: stamp the grant-derived agent identity onto the
+    // request's `sender`. Caller-supplied `sender` must match the
+    // bound identity, otherwise reject. The participant-ACL check
+    // below then runs against the authenticated identity.
+    let mut sender = req_sender.map(str::to_owned);
+    override_envelope_sender(identity, &conv.namespace, &conv.tenant, &mut sender)?;
+    // Participant ACL: when participants is non-empty, the sender
+    // must be present and listed. With Phase 10's grant-derived
+    // sender, "absent" means the caller's grant binds no
+    // agent_id — which is a 403 on a private thread.
+    if !conv.participants.is_empty() {
+        match sender.as_deref() {
+            Some(s) if conv.participants.iter().any(|p| p == s) => {}
+            Some(s) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "sender '{s}' is not a participant of conversation {}",
+                            conv.conversation_id
+                        ),
+                    }),
+                )
+                    .into_response());
+            }
+            None => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "conversation {} has a participant ACL; the caller's grant for {}.{} must bind an agent_id on the participant list",
+                            conv.conversation_id, conv.namespace, conv.tenant
+                        ),
+                    }),
+                )
+                    .into_response());
+            }
+        }
+    }
+    Ok(sender)
+}
+
+/// Confirm the conversation's backing events topic is registered in state.
+#[cfg(feature = "bus")]
+async fn verify_events_topic_registered(
+    state: &AppState,
+    namespace: &str,
+    tenant: &str,
+    events_topic: &str,
+) -> Result<(), axum::response::Response> {
+    let topic_key = StateKey::new(namespace, tenant, KeyKind::BusTopic, events_topic);
+    match state.gateway.state_store().get(&topic_key).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!(
+                    "events topic {events_topic} is not registered; re-register the conversation or create the topic"
+                ),
+            }),
+        )
+            .into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()),
+    }
+}
+
+/// Best-effort CAS bump of `updated_at` so list APIs and UI sorts by activity
+/// reflect that the thread is alive.
+#[cfg(feature = "bus")]
+async fn bump_conversation_updated_at(
+    state: &AppState,
+    namespace: &str,
+    tenant: &str,
+    conv_id: &str,
+) {
+    let conv_key = StateKey::new(namespace, tenant, KeyKind::BusConversation, conv_id);
+    let bump =
+        cas_update::<acteon_core::Conversation, _>(state, &conv_key, "conversation gone", |c| {
+            c.updated_at = Utc::now();
+            Ok(())
+        })
+        .await;
+    if let Err(_resp) = bump {
+        // Fail-open: the message is already on Kafka so we don't fail the
+        // response, but the state row is now stale relative to thread
+        // activity. `warn!` so operators notice if this becomes chronic.
+        tracing::warn!(
+            conversation_id = %conv_id,
+            "conversation updated_at bump failed (CAS contention exhausted or backend error); message was produced successfully but list/sort will see a stale timestamp",
+        );
+    }
+}
+
 #[utoipa::path(
     post,
     path = "/v1/bus/conversations/{conversation_id}/messages",
@@ -846,7 +990,6 @@ pub async fn transition_conversation(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn append_conversation_message(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -859,117 +1002,25 @@ pub async fn append_conversation_message(
             return service_unavailable("bus feature not enabled");
         };
         if let Err(resp) =
-            authorize_bus_op(&identity, &tenant, &namespace, BusOp::ConversationAccess)
+            validate_append_headers_and_auth(&identity, &namespace, &tenant, &req.headers)
         {
             return resp;
-        }
-        if let Err(resp) = authorize_bus_op(&identity, &tenant, &namespace, BusOp::Publish) {
-            return resp;
-        }
-        if let Err(resp) = validate_user_headers(&req.headers) {
-            return resp;
-        }
-        if let Some(reserved) = req.headers.keys().find(|k| k.starts_with("acteon.")) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!(
-                        "header '{reserved}' uses the reserved 'acteon.' prefix; those are set by the server"
-                    ),
-                }),
-            )
-                .into_response();
         }
         let conv = match load_conversation(&state, &namespace, &tenant, &conversation_id).await {
             Ok(c) => c,
             Err(resp) => return resp,
         };
-        if !conv.accepts_messages() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!(
-                        "conversation {}.{}.{} is archived; reopen via /transition to post",
-                        conv.namespace, conv.tenant, conv.conversation_id
-                    ),
-                }),
-            )
-                .into_response();
-        }
-        // Phase 10: stamp the grant-derived agent identity onto the
-        // request's `sender`. Caller-supplied `sender` must match the
-        // bound identity, otherwise reject. The participant-ACL check
-        // below then runs against the authenticated identity.
-        let mut sender = req.sender.clone();
-        if let Err(resp) = override_envelope_sender(&identity, &namespace, &tenant, &mut sender) {
+        let sender = match enforce_append_participant_acl(&conv, &identity, req.sender.as_deref()) {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let events_topic = conv.effective_events_topic();
+        if let Err(resp) =
+            verify_events_topic_registered(&state, &namespace, &tenant, &events_topic).await
+        {
             return resp;
         }
-        // Participant ACL: when participants is non-empty, the sender
-        // must be present and listed. With Phase 10's grant-derived
-        // sender, "absent" means the caller's grant binds no
-        // agent_id — which is a 403 on a private thread.
-        if !conv.participants.is_empty() {
-            match sender.as_deref() {
-                Some(s) if conv.participants.iter().any(|p| p == s) => {}
-                Some(s) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "sender '{s}' is not a participant of conversation {}",
-                                conv.conversation_id
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-                None => {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "conversation {} has a participant ACL; the caller's grant for {}.{} must bind an agent_id on the participant list",
-                                conv.conversation_id, conv.namespace, conv.tenant
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
-        }
-        let events_topic = conv.effective_events_topic();
-        let topic_key = StateKey::new(
-            namespace.clone(),
-            tenant.clone(),
-            KeyKind::BusTopic,
-            &events_topic,
-        );
-        {
-            let gw = state.gateway.as_ref();
-            match gw.state_store().get(&topic_key).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "events topic {events_topic} is not registered; re-register the conversation or create the topic"
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            error: e.to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
-        }
+
         let mut msg = acteon_bus::BusMessage::new(events_topic.clone(), req.payload.clone())
             .with_key(&conv.conversation_id);
         for (k, v) in &req.headers {
@@ -985,43 +1036,8 @@ pub async fn append_conversation_message(
         }
         match backend.produce(msg).await {
             Ok(receipt) => {
-                // Bump `updated_at` so list APIs and UI sorts by
-                // activity reflect that the thread is alive. Uses CAS
-                // so a concurrent transition can't be silently dropped
-                // here. Best-effort: a CAS contention failure leaves
-                // the timestamp stale but the message itself is
-                // already on Kafka, so we don't fail the append.
                 let conv_id = conv.conversation_id.clone();
-                let conv_key = StateKey::new(
-                    namespace.clone(),
-                    tenant.clone(),
-                    KeyKind::BusConversation,
-                    &conv_id,
-                );
-                let bump = cas_update::<acteon_core::Conversation, _>(
-                    &state,
-                    &conv_key,
-                    "conversation gone",
-                    |c| {
-                        c.updated_at = Utc::now();
-                        Ok(())
-                    },
-                )
-                .await;
-                if let Err(_resp) = bump {
-                    // Fail-open: the message is already on Kafka so we
-                    // don't fail the response, but the state row is now
-                    // stale relative to thread activity (UI sort by
-                    // `updated_at` will misrank). `warn!` so operators
-                    // notice if this becomes chronic — it usually
-                    // means either the state store is unreachable or
-                    // a single conversation is taking sustained CAS
-                    // contention beyond `MAX_CAS_RETRY_ATTEMPTS`.
-                    tracing::warn!(
-                        conversation_id = %conv_id,
-                        "conversation updated_at bump failed (CAS contention exhausted or backend error); message was produced successfully but list/sort will see a stale timestamp",
-                    );
-                }
+                bump_conversation_updated_at(&state, &namespace, &tenant, &conv_id).await;
                 (
                     StatusCode::OK,
                     Json(AppendConversationMessageResponse {
