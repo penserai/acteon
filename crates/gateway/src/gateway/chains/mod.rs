@@ -114,7 +114,6 @@ fn chain_step_action_type(step: &ChainStepConfig) -> String {
 
 impl Gateway {
     /// Handle the chain verdict: create chain state and start async execution.
-    #[allow(clippy::too_many_lines)]
     #[instrument(name = "gateway.handle_chain", skip(self, action, execution_admission), fields(%chain_name))]
     pub(crate) async fn handle_chain(
         &self,
@@ -125,6 +124,115 @@ impl Gateway {
         execution_admission: Option<&dyn ProviderExecutionAdmission>,
     ) -> Result<ActionOutcome, GatewayError> {
         let governed = self.provider_execution.requires_authority();
+        let (origin_action, parent_chain_id, parent_step_index) =
+            Self::prepare_chain_origin(action, chain_name, governed)?;
+
+        let chain_config = match admitted {
+            Some(plan) => plan.config.clone(),
+            None => self.chain_domain.get(chain_name).ok_or_else(|| {
+                GatewayError::ChainError(format!("chain configuration not found: {chain_name}"))
+            })?,
+        };
+        if chain_config.steps.is_empty() {
+            return Err(GatewayError::ChainError(format!(
+                "chain '{chain_name}' has no steps"
+            )));
+        }
+
+        let chain_id = Self::resolve_chain_id(action, chain_name, admitted, governed);
+        if governed {
+            self.admit_and_verify_governed_chain(
+                action,
+                chain_name,
+                &chain_id,
+                &chain_config,
+                execution_admission,
+            )
+            .await?;
+        }
+
+        let now = self.clock.now();
+        let total_steps = chain_config.steps.len();
+        let first_step = chain_config.steps[0].name.clone();
+        #[allow(clippy::cast_possible_wrap)]
+        let expires_at = chain_config
+            .timeout_seconds
+            .map(|secs| now + chrono::Duration::seconds(secs as i64));
+
+        if chain_config.has_branches() {
+            let validation_errors = chain_config.validate();
+            if !validation_errors.is_empty() {
+                return Err(GatewayError::ChainError(format!(
+                    "invalid chain configuration '{}': {}",
+                    chain_name,
+                    validation_errors.join("; ")
+                )));
+            }
+        }
+
+        let mut chain_state = Self::build_initial_chain_state(
+            action,
+            origin_action,
+            chain_name,
+            &chain_id,
+            &chain_config,
+            &first_step,
+            now,
+            expires_at,
+            parent_chain_id,
+            parent_step_index,
+            caller,
+            admitted,
+        );
+
+        // Pin the definition before any state is persisted: an execution
+        // must never exist without its version being resolvable.
+        self.pin_chain_for_start(action, &chain_config, admitted.is_some())
+            .await?;
+
+        let chain_key = StateKey::new(
+            action.namespace.as_str(),
+            action.tenant.as_str(),
+            KeyKind::Chain,
+            &chain_id,
+        );
+        if let Err(error) = self
+            .persist_chain_state(&chain_key, &mut chain_state, None)
+            .await
+        {
+            if admitted.is_none() && !governed {
+                return Err(error);
+            }
+            return self
+                .recover_existing_admitted_chain(
+                    action,
+                    chain_name,
+                    chain_id,
+                    &chain_config,
+                    admitted,
+                    total_steps,
+                    first_step,
+                    error,
+                )
+                .await;
+        }
+
+        self.finalize_new_chain_start(action, &chain_state, &chain_config, admitted, now)
+            .await?;
+
+        Ok(ActionOutcome::ChainStarted {
+            chain_id,
+            chain_name: chain_name.to_owned(),
+            total_steps,
+            first_step,
+        })
+    }
+
+    fn prepare_chain_origin(
+        action: &Action,
+        chain_name: &str,
+        governed: bool,
+    ) -> Result<(Action, Option<String>, Option<usize>), GatewayError> {
         let mut ancestry = if governed {
             Vec::new()
         } else {
@@ -169,21 +277,16 @@ impl Gateway {
                 .entry(CHAIN_ROOT_ACTION_LABEL.to_owned())
                 .or_insert_with(|| action.id.to_string());
         }
+        Ok((origin_action, parent_chain_id, parent_step_index))
+    }
 
-        let chain_config = match admitted {
-            Some(plan) => plan.config.clone(),
-            None => self.chain_domain.get(chain_name).ok_or_else(|| {
-                GatewayError::ChainError(format!("chain configuration not found: {chain_name}"))
-            })?,
-        };
-
-        if chain_config.steps.is_empty() {
-            return Err(GatewayError::ChainError(format!(
-                "chain '{chain_name}' has no steps"
-            )));
-        }
-
-        let chain_id = admitted.map_or_else(
+    fn resolve_chain_id(
+        action: &Action,
+        chain_name: &str,
+        admitted: Option<&crate::admission::AdmittedChain>,
+        governed: bool,
+    ) -> String {
+        admitted.map_or_else(
             || {
                 if governed {
                     let identity = serde_json::to_vec(&(
@@ -199,65 +302,71 @@ impl Gateway {
                 }
             },
             |plan| plan.chain_id.clone(),
-        );
-        if governed {
-            let boundary = self.chain_execution.as_ref().ok_or_else(|| {
-                GatewayError::ChainError(
-                    "configured host has no durable chain execution boundary".into(),
-                )
-            })?;
-            let job_id = uuid::Uuid::parse_str(&chain_id)
-                .map_err(|_| GatewayError::ChainError("invalid admitted chain identity".into()))?;
-            if let Some(admission) = execution_admission {
-                let mut definitions = self.chain_domain.definitions();
-                definitions.insert(chain_name.to_owned(), chain_config.clone());
-                admission
-                    .admit_chain(job_id, action, chain_name, &definitions)
-                    .await
-                    .map_err(|_| {
-                        GatewayError::ChainError("complete chain plan admission refused".into())
-                    })?;
-            }
-            let job = boundary
-                .recover_job(action.namespace.as_str(), action.tenant.as_str(), job_id)
+        )
+    }
+
+    async fn admit_and_verify_governed_chain(
+        &self,
+        action: &Action,
+        chain_name: &str,
+        chain_id: &str,
+        chain_config: &ChainConfig,
+        execution_admission: Option<&dyn ProviderExecutionAdmission>,
+    ) -> Result<(), GatewayError> {
+        let boundary = self.chain_execution.as_ref().ok_or_else(|| {
+            GatewayError::ChainError(
+                "configured host has no durable chain execution boundary".into(),
+            )
+        })?;
+        let job_id = uuid::Uuid::parse_str(chain_id)
+            .map_err(|_| GatewayError::ChainError("invalid admitted chain identity".into()))?;
+        if let Some(admission) = execution_admission {
+            let mut definitions = self.chain_domain.definitions();
+            definitions.insert(chain_name.to_owned(), chain_config.clone());
+            admission
+                .admit_chain(job_id, action, chain_name, &definitions)
                 .await
                 .map_err(|_| {
-                    GatewayError::ChainError("chain lacks admitted durable provenance".into())
+                    GatewayError::ChainError("complete chain plan admission refused".into())
                 })?;
-            if job.root_definition().name != chain_name
-                || acteon_executor::governed::governed_provider_input_digest(job.origin()).ok()
-                    != acteon_executor::governed::governed_provider_input_digest(action).ok()
-            {
-                return Err(GatewayError::ChainError(
-                    "chain work differs from admitted provenance".into(),
-                ));
-            }
         }
-        let now = self.clock.now();
+        let job = boundary
+            .recover_job(action.namespace.as_str(), action.tenant.as_str(), job_id)
+            .await
+            .map_err(|_| {
+                GatewayError::ChainError("chain lacks admitted durable provenance".into())
+            })?;
+        if job.root_definition().name != chain_name
+            || acteon_executor::governed::governed_provider_input_digest(job.origin()).ok()
+                != acteon_executor::governed::governed_provider_input_digest(action).ok()
+        {
+            return Err(GatewayError::ChainError(
+                "chain work differs from admitted provenance".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_initial_chain_state(
+        action: &Action,
+        origin_action: Action,
+        chain_name: &str,
+        chain_id: &str,
+        chain_config: &ChainConfig,
+        first_step: &str,
+        now: chrono::DateTime<Utc>,
+        expires_at: Option<chrono::DateTime<Utc>>,
+        parent_chain_id: Option<String>,
+        parent_step_index: Option<usize>,
+        caller: Option<&Caller>,
+        admitted: Option<&crate::admission::AdmittedChain>,
+    ) -> ChainState {
         let total_steps = chain_config.steps.len();
-        let first_step = chain_config.steps[0].name.clone();
-
-        #[allow(clippy::cast_possible_wrap)]
-        let expires_at = chain_config
-            .timeout_seconds
-            .map(|secs| now + chrono::Duration::seconds(secs as i64));
-
-        // Validate chain configuration if it uses branching.
-        if chain_config.has_branches() {
-            let validation_errors = chain_config.validate();
-            if !validation_errors.is_empty() {
-                return Err(GatewayError::ChainError(format!(
-                    "invalid chain configuration '{}': {}",
-                    chain_name,
-                    validation_errors.join("; ")
-                )));
-            }
-        }
-
-        let mut chain_state = ChainState {
+        ChainState {
             state_version: None,
             history_retention: None,
-            chain_id: chain_id.clone(),
+            chain_id: chain_id.to_owned(),
             chain_name: chain_name.to_owned(),
             origin_action,
             current_step: 0,
@@ -273,7 +382,7 @@ impl Gateway {
             cancel_reason: None,
             cancelled_by: None,
             cancellation_handoff: None,
-            execution_path: vec![first_step.clone()],
+            execution_path: vec![first_step.to_owned()],
             parent_chain_id,
             parent_step_index,
             child_chain_ids: Vec::new(),
@@ -284,9 +393,6 @@ impl Gateway {
             step_history: vec![Vec::new(); total_steps],
             caller: caller.cloned(),
             chain_version: chain_config.version,
-            // Pinned definitions live in the shared store (written once
-            // per version below) — embedding them per execution multiplied
-            // every chain-state persist by the definition size.
             config_snapshot: None,
             dispatch_receipt_id: admitted.map(|plan| plan.receipt_id.clone()),
             search_attributes: action
@@ -296,83 +402,75 @@ impl Gateway {
                 .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
                 .collect(),
             wait_state: None,
-        };
-
-        // Pin the definition before any state is persisted: an execution
-        // must never exist without its version being resolvable.
-        if admitted.is_some() {
-            self.pin_admitted_chain_definition(action, &chain_config)
-                .await?;
-        } else {
-            self.pin_chain_definition(
-                action.namespace.as_str(),
-                action.tenant.as_str(),
-                &chain_config,
-            )
-            .await?;
         }
+    }
 
-        // Persist chain state.
-        let chain_key = StateKey::new(
-            action.namespace.as_str(),
-            action.tenant.as_str(),
-            KeyKind::Chain,
-            &chain_id,
-        );
-        if let Err(error) = self
-            .persist_chain_state(&chain_key, &mut chain_state, None)
-            .await
+    #[allow(clippy::too_many_arguments)]
+    async fn recover_existing_admitted_chain(
+        &self,
+        action: &Action,
+        chain_name: &str,
+        chain_id: String,
+        chain_config: &ChainConfig,
+        admitted: Option<&crate::admission::AdmittedChain>,
+        total_steps: usize,
+        first_step: String,
+        error: GatewayError,
+    ) -> Result<ActionOutcome, GatewayError> {
+        let existing = self
+            .get_chain_status(action.namespace.as_str(), action.tenant.as_str(), &chain_id)
+            .await?
+            .ok_or(error)?;
+        if existing.chain_name != chain_name
+            || existing.origin_action.id != action.id
+            || existing.chain_version != chain_config.version
         {
-            if admitted.is_none() && !governed {
-                return Err(error);
-            }
-            let existing = self
-                .get_chain_status(action.namespace.as_str(), action.tenant.as_str(), &chain_id)
-                .await?
-                .ok_or(error)?;
-            if existing.chain_name != chain_name
-                || existing.origin_action.id != action.id
-                || existing.chain_version != chain_config.version
-            {
-                return Err(GatewayError::ChainError(
-                    "admitted chain identity mismatch".into(),
-                ));
-            }
-            if existing.dispatch_receipt_id.as_deref()
-                != admitted.map(|plan| plan.receipt_id.as_str())
-            {
-                return Err(GatewayError::ChainError(
-                    "admitted chain receipt mismatch".into(),
-                ));
-            }
-            self.append_admitted_chain_start_history(&existing).await?;
-            if existing.status.is_active() {
-                self.repair_chain_discovery(&existing).await?;
-            }
-            return Ok(ActionOutcome::ChainStarted {
-                chain_id,
-                chain_name: chain_name.to_owned(),
-                total_steps,
-                first_step,
-            });
+            return Err(GatewayError::ChainError(
+                "admitted chain identity mismatch".into(),
+            ));
         }
+        if existing.dispatch_receipt_id.as_deref() != admitted.map(|plan| plan.receipt_id.as_str())
+        {
+            return Err(GatewayError::ChainError(
+                "admitted chain receipt mismatch".into(),
+            ));
+        }
+        self.append_admitted_chain_start_history(&existing).await?;
+        if existing.status.is_active() {
+            self.repair_chain_discovery(&existing).await?;
+        }
+        Ok(ActionOutcome::ChainStarted {
+            chain_id,
+            chain_name: chain_name.to_owned(),
+            total_steps,
+            first_step,
+        })
+    }
 
+    async fn finalize_new_chain_start(
+        &self,
+        action: &Action,
+        chain_state: &ChainState,
+        chain_config: &ChainConfig,
+        admitted: Option<&crate::admission::AdmittedChain>,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<(), GatewayError> {
         self.initialize_execution_history(
             action.namespace.as_str(),
             action.tenant.as_str(),
-            &chain_id,
+            &chain_state.chain_id,
         )
         .await?;
         if admitted.is_some() {
-            self.append_admitted_chain_start_history(&chain_state)
+            self.append_admitted_chain_start_history(chain_state)
                 .await?;
         } else {
             self.append_execution_history(
                 action.namespace.as_str(),
                 action.tenant.as_str(),
-                &chain_id,
+                &chain_state.chain_id,
                 ExecutionEventType::ExecutionStarted {
-                    name: chain_name.to_owned(),
+                    name: chain_state.chain_name.clone(),
                     version: chain_config.version,
                     input: action.payload.clone(),
                 },
@@ -381,16 +479,15 @@ impl Gateway {
             .await;
         }
 
-        // Add to pending chains index.
         let pending_key = StateKey::new(
             action.namespace.as_str(),
             action.tenant.as_str(),
             KeyKind::PendingChains,
-            &chain_id,
+            &chain_state.chain_id,
         );
         let pending_val = serde_json::json!({
-            "chain_id": &chain_id,
-            "chain_name": chain_name,
+            "chain_id": &chain_state.chain_id,
+            "chain_name": &chain_state.chain_name,
             "started_at": now.to_rfc3339(),
         });
         self.state
@@ -402,20 +499,32 @@ impl Gateway {
         self.state.index_chain_ready(&pending_key, ready_at).await?;
 
         self.metrics.increment_chains_started();
-
         info!(
-            chain_id = %chain_id,
-            chain_name = %chain_name,
-            total_steps = total_steps,
+            chain_id = %chain_state.chain_id,
+            chain_name = %chain_state.chain_name,
+            total_steps = chain_state.total_steps,
             "chain execution started"
         );
+        Ok(())
+    }
 
-        Ok(ActionOutcome::ChainStarted {
-            chain_id,
-            chain_name: chain_name.to_owned(),
-            total_steps,
-            first_step,
-        })
+    async fn pin_chain_for_start(
+        &self,
+        action: &Action,
+        chain_config: &ChainConfig,
+        admitted: bool,
+    ) -> Result<(), GatewayError> {
+        if admitted {
+            self.pin_admitted_chain_definition(action, chain_config)
+                .await
+        } else {
+            self.pin_chain_definition(
+                action.namespace.as_str(),
+                action.tenant.as_str(),
+                chain_config,
+            )
+            .await
+        }
     }
 
     /// Earliest wake deadline for a parked chain: the step's own deadline
