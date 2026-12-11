@@ -185,7 +185,7 @@ impl AuthorityCoordinator {
         .await
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     async fn change_federation_trust(
         &self,
         change_id: &str,
@@ -235,26 +235,7 @@ impl AuthorityCoordinator {
             {
                 return Err(CoordinationError::Conflict);
             }
-            if let Some(trust) = proposed {
-                if !ceiling.approved.contains(trust)
-                    || trust.deadline_ms <= now_ms
-                    || current.is_some_and(|record| {
-                        record.trust.foreign_domain != trust.foreign_domain
-                            || record.trust.local_audience != trust.local_audience
-                    })
-                    || trust.approved.iter().any(|shape| {
-                        self.validate_resource_scope(&shape.agent_resource).is_err()
-                            || std::iter::once(&shape.ingress_effect)
-                                .chain(&shape.effects)
-                                .flat_map(|effect| &effect.resources)
-                                .any(|resource| self.validate_resource_scope(resource).is_err())
-                    })
-                {
-                    return Err(CoordinationError::Restricted);
-                }
-            } else if !current.is_some_and(|record| ceiling.approved.contains(&record.trust)) {
-                return Err(CoordinationError::Restricted);
-            }
+            self.validate_federation_trust_change(proposed, current, ceiling, now_ms)?;
             let reserve_records = if proposed.is_some() {
                 CONTROL_RECORD_RESERVE
             } else {
@@ -306,6 +287,36 @@ impl AuthorityCoordinator {
             }
         }
         Err(CoordinationError::Contention)
+    }
+
+    fn validate_federation_trust_change(
+        &self,
+        proposed: Option<&super::FederationTrust>,
+        current: Option<&FederationTrustRecord>,
+        ceiling: &FederationTrustIssuanceCeiling,
+        now_ms: i64,
+    ) -> Result<(), CoordinationError> {
+        if let Some(trust) = proposed {
+            if !ceiling.approved.contains(trust)
+                || trust.deadline_ms <= now_ms
+                || current.is_some_and(|record| {
+                    record.trust.foreign_domain != trust.foreign_domain
+                        || record.trust.local_audience != trust.local_audience
+                })
+                || trust.approved.iter().any(|shape| {
+                    self.validate_resource_scope(&shape.agent_resource).is_err()
+                        || std::iter::once(&shape.ingress_effect)
+                            .chain(&shape.effects)
+                            .flat_map(|effect| &effect.resources)
+                            .any(|resource| self.validate_resource_scope(resource).is_err())
+                })
+            {
+                return Err(CoordinationError::Restricted);
+            }
+        } else if !current.is_some_and(|record| ceiling.approved.contains(&record.trust)) {
+            return Err(CoordinationError::Restricted);
+        }
+        Ok(())
     }
 
     /// Verify and durably import one assertion. Replay observes the same record;

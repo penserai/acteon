@@ -286,7 +286,6 @@ pub struct BackfillResponse {
         (status = 404, description = "Recurring action not found", body = ErrorResponse),
     )
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn backfill_recurring(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -343,50 +342,13 @@ pub async fn backfill_recurring(
     let mut dispatched = 0usize;
 
     for occurrence in &occurrences {
-        let mut payload = recurring.action_template.payload.clone();
-        if let Some(obj) = payload.as_object_mut() {
-            // Mark like a normal recurring re-dispatch (quota exemption) and
-            // stamp the occurrence so providers can distinguish backfills.
-            obj.insert(
-                "_recurring_dispatch".to_owned(),
-                serde_json::Value::Bool(true),
-            );
-            obj.insert(
-                "_backfill_occurrence".to_owned(),
-                serde_json::Value::String(occurrence.to_rfc3339()),
-            );
+        let (ok, result) =
+            dispatch_backfill_occurrence(gw, &req.namespace, &req.tenant, &recurring, *occurrence)
+                .await;
+        if ok {
+            dispatched += 1;
         }
-        let mut action = acteon_core::Action::new(
-            req.namespace.as_str(),
-            req.tenant.as_str(),
-            recurring.action_template.provider.as_str(),
-            recurring.action_template.action_type.as_str(),
-            payload,
-        );
-        // The shared dedup-key resolver makes the backfill idempotent per
-        // occurrence — including against occurrences the live scheduler
-        // already fired with the same key.
-        action.dedup_key = recurring
-            .action_template
-            .resolve_dedup_key(&recurring.id, occurrence);
-
-        match gw.dispatch(action, None).await {
-            Ok(outcome) => {
-                dispatched += 1;
-                results.push(BackfillOccurrenceResult {
-                    occurrence: *occurrence,
-                    outcome: outcome_category(&outcome).to_owned(),
-                    error: None,
-                });
-            }
-            Err(e) => {
-                results.push(BackfillOccurrenceResult {
-                    occurrence: *occurrence,
-                    outcome: "failed".to_owned(),
-                    error: Some(e.public_message()),
-                });
-            }
-        }
+        results.push(result);
     }
 
     // Count backfilled occurrences as executions.
@@ -409,6 +371,60 @@ pub async fn backfill_recurring(
         })),
     )
         .into_response()
+}
+
+async fn dispatch_backfill_occurrence(
+    gw: &acteon_gateway::Gateway,
+    namespace: &str,
+    tenant: &str,
+    recurring: &acteon_core::RecurringAction,
+    occurrence: chrono::DateTime<Utc>,
+) -> (bool, BackfillOccurrenceResult) {
+    let mut payload = recurring.action_template.payload.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        // Mark like a normal recurring re-dispatch (quota exemption) and
+        // stamp the occurrence so providers can distinguish backfills.
+        obj.insert(
+            "_recurring_dispatch".to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        obj.insert(
+            "_backfill_occurrence".to_owned(),
+            serde_json::Value::String(occurrence.to_rfc3339()),
+        );
+    }
+    let mut action = acteon_core::Action::new(
+        namespace,
+        tenant,
+        recurring.action_template.provider.as_str(),
+        recurring.action_template.action_type.as_str(),
+        payload,
+    );
+    // The shared dedup-key resolver makes the backfill idempotent per
+    // occurrence — including against occurrences the live scheduler
+    // already fired with the same key.
+    action.dedup_key = recurring
+        .action_template
+        .resolve_dedup_key(&recurring.id, &occurrence);
+
+    match gw.dispatch(action, None).await {
+        Ok(outcome) => (
+            true,
+            BackfillOccurrenceResult {
+                occurrence,
+                outcome: outcome_category(&outcome).to_owned(),
+                error: None,
+            },
+        ),
+        Err(e) => (
+            false,
+            BackfillOccurrenceResult {
+                occurrence,
+                outcome: "failed".to_owned(),
+                error: Some(e.public_message()),
+            },
+        ),
+    }
 }
 
 crate::auth::context::scoped_body!(
