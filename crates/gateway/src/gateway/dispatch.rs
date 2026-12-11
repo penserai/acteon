@@ -15,6 +15,13 @@ use super::chains::{
 };
 use super::{DispatchLockGuard, DispatchOrigin, Gateway};
 
+struct DispatchTelemetry<'a> {
+    event_id: String,
+    dispatched_at: chrono::DateTime<chrono::Utc>,
+    start: Duration,
+    caller: Option<&'a Caller>,
+}
+
 impl Gateway {
     /// Dispatch a single action through the full gateway pipeline.
     ///
@@ -87,7 +94,6 @@ impl Gateway {
     }
 
     /// Inner dispatch implementation shared by normal and dry-run modes.
-    #[allow(clippy::too_many_lines)]
     #[instrument(
         name = "gateway.dispatch",
         skip(self, action, caller),
@@ -135,7 +141,152 @@ impl Gateway {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn strip_external_chain_labels(action: &mut Action) {
+        // Chain causality labels are gateway-owned. Strip caller-supplied
+        // values at the public boundary so an action cannot forge a parent
+        // relationship or bypass ancestry/depth checks. Trusted redispatches
+        // (chain and scheduled actions) retain the labels stamped internally.
+        for key in [
+            CHAIN_ANCESTRY_LABEL,
+            CHAIN_PARENT_ID_LABEL,
+            CHAIN_PARENT_STEP_LABEL,
+            CHAIN_ROOT_ACTION_LABEL,
+        ] {
+            action.metadata.labels.remove(key);
+        }
+    }
+
+    async fn acquire_dispatch_lock(
+        &self,
+        action: &Action,
+        dry_run: bool,
+    ) -> Result<DispatchLockGuard, GatewayError> {
+        if dry_run {
+            return Ok(DispatchLockGuard(None));
+        }
+        let lock_name = format!(
+            "dispatch:{}:{}:{}",
+            action.namespace, action.tenant, action.id
+        );
+        let guard = self
+            .lock
+            .acquire(&lock_name, Duration::from_secs(30), Duration::from_secs(5))
+            .await
+            .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
+        info!("distributed lock acquired");
+        Ok(DispatchLockGuard(Some(guard)))
+    }
+
+    fn build_dry_run_outcome(action: &Action, verdict: &RuleVerdict) -> ActionOutcome {
+        let would_be_provider = match verdict {
+            RuleVerdict::Reroute {
+                target_provider, ..
+            } => target_provider.clone(),
+            _ => action.provider.to_string(),
+        };
+        ActionOutcome::DryRun {
+            verdict: verdict.as_tag().to_owned(),
+            matched_rule: matched_rule_name(verdict),
+            would_be_provider,
+        }
+    }
+
+    fn check_post_rule_suppression(
+        &self,
+        engine: &RuleEngine,
+        action: &Action,
+        verdict: &RuleVerdict,
+    ) -> Option<(&'static str, ActionOutcome)> {
+        // 3d. Silence check — short-circuit before verdict execution.
+        if let Some(silence_id) = self.check_silence(action) {
+            self.metrics.increment_silenced();
+            return Some((
+                "dispatch complete (silenced)",
+                ActionOutcome::Silenced {
+                    silence_id,
+                    matched_rule: matched_rule_name(verdict),
+                },
+            ));
+        }
+        // 3e. Time interval gating — short-circuit to `Muted` when inactive.
+        let ti_decision = self.check_time_intervals_with_rules(
+            engine,
+            action.namespace.as_str(),
+            action.tenant.as_str(),
+            crate::audit_helpers::rule_name_for_lookup(verdict).as_deref(),
+            self.clock.now(),
+        );
+        ti_decision.interval_name().map(|interval_name| {
+            self.metrics.increment_muted();
+            (
+                "dispatch complete (muted by time interval)",
+                ActionOutcome::Muted {
+                    interval: interval_name.to_owned(),
+                    reason: ti_decision.reason().to_owned(),
+                    matched_rule: matched_rule_name(verdict),
+                },
+            )
+        })
+    }
+
+    async fn check_dispatch_quota_short_circuit(
+        &self,
+        action: &mut Action,
+        dry_run: bool,
+        origin: DispatchOrigin,
+        telemetry: &DispatchTelemetry<'_>,
+        guard: &mut DispatchLockGuard,
+    ) -> Result<Option<ActionOutcome>, GatewayError> {
+        if dry_run || !matches!(origin, DispatchOrigin::External | DispatchOrigin::Chain) {
+            return Ok(None);
+        }
+        let Some(outcome) = self
+            .enforce_dispatch_quota(action, telemetry.caller)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let dummy_verdict = RuleVerdict::Allow(None);
+        self.emit_dispatch_audit_and_stream(
+            telemetry.event_id.clone(),
+            action,
+            &dummy_verdict,
+            &outcome,
+            telemetry.dispatched_at,
+            telemetry.start,
+            telemetry.caller,
+        )
+        .await;
+        if let Some(g) = guard.take() {
+            let _ = g.release().await;
+        }
+        Ok(Some(outcome))
+    }
+
+    async fn finalize_dispatch_outcome(
+        &self,
+        telemetry: DispatchTelemetry<'_>,
+        action: &Action,
+        verdict: &RuleVerdict,
+        outcome: ActionOutcome,
+        guard: &mut DispatchLockGuard,
+        log_message: &str,
+    ) -> Result<ActionOutcome, GatewayError> {
+        self.emit_dispatch_audit_and_stream(
+            telemetry.event_id,
+            action,
+            verdict,
+            &outcome,
+            telemetry.dispatched_at,
+            telemetry.start,
+            telemetry.caller,
+        )
+        .await;
+        Self::release_dispatch_guard(guard).await?;
+        info!(?outcome, "{log_message}");
+        Ok(outcome)
+    }
+
     async fn dispatch_pipeline_inner(
         &self,
         mut action: Action,
@@ -155,64 +306,32 @@ impl Gateway {
                 attempts: 0,
             }));
         }
-        // Chain causality labels are gateway-owned. Strip caller-supplied
-        // values at the public boundary so an action cannot forge a parent
-        // relationship or bypass ancestry/depth checks. Trusted redispatches
-        // (chain and scheduled actions) retain the labels stamped internally.
         if origin == DispatchOrigin::External {
-            for key in [
-                CHAIN_ANCESTRY_LABEL,
-                CHAIN_PARENT_ID_LABEL,
-                CHAIN_PARENT_STEP_LABEL,
-                CHAIN_ROOT_ACTION_LABEL,
-            ] {
-                action.metadata.labels.remove(key);
-            }
+            Self::strip_external_chain_labels(&mut action);
         }
 
         self.metrics.increment_dispatched();
-        let start = self.clock.monotonic();
-        let dispatched_at = self.clock.now();
-        let event_id = uuid::Uuid::now_v7().to_string();
+        let telemetry = DispatchTelemetry {
+            start: self.clock.monotonic(),
+            dispatched_at: self.clock.now(),
+            event_id: uuid::Uuid::now_v7().to_string(),
+            caller,
+        };
 
         // 1-2. Acquire the distributed lock (skipped in dry-run mode).
-        let lock_name = format!(
-            "dispatch:{}:{}:{}",
-            action.namespace, action.tenant, action.id
-        );
-        let mut guard = DispatchLockGuard(if dry_run {
-            None
-        } else {
-            Some(
-                self.lock
-                    .acquire(&lock_name, Duration::from_secs(30), Duration::from_secs(5))
-                    .await
-                    .map_err(|e| GatewayError::LockFailed(e.to_string()))?,
-            )
-        });
-        if !dry_run {
-            info!("distributed lock acquired");
-        }
+        let mut guard = self.acquire_dispatch_lock(&action, dry_run).await?;
 
         // 2b. Quota check (skip in dry-run mode).
-        if !dry_run
-            && matches!(origin, DispatchOrigin::External | DispatchOrigin::Chain)
-            && let Some(outcome) = self.enforce_dispatch_quota(&mut action, caller).await?
-        {
-            let dummy_verdict = RuleVerdict::Allow(None);
-            self.emit_dispatch_audit_and_stream(
-                event_id,
-                &action,
-                &dummy_verdict,
-                &outcome,
-                dispatched_at,
-                start,
-                caller,
+        if let Some(outcome) = self
+            .check_dispatch_quota_short_circuit(
+                &mut action,
+                dry_run,
+                origin,
+                &telemetry,
+                &mut guard,
             )
-            .await;
-            if let Some(g) = guard.take() {
-                let _ = g.release().await;
-            }
+            .await?
+        {
             return Ok(outcome);
         }
 
@@ -234,77 +353,26 @@ impl Gateway {
 
         // 3c. In dry-run mode, return early with the verdict without executing.
         if dry_run {
-            let would_be_provider = match &verdict {
-                RuleVerdict::Reroute {
-                    target_provider, ..
-                } => target_provider.clone(),
-                _ => action.provider.to_string(),
-            };
-            return Ok(ActionOutcome::DryRun {
-                verdict: verdict.as_tag().to_owned(),
-                matched_rule: matched_rule_name(&verdict),
-                would_be_provider,
-            });
+            return Ok(Self::build_dry_run_outcome(&action, &verdict));
         }
 
-        // 3d. Silence check — short-circuit before verdict execution.
-        if let Some(silence_id) = self.check_silence(&action) {
-            self.metrics.increment_silenced();
-            let outcome = ActionOutcome::Silenced {
-                silence_id,
-                matched_rule: matched_rule_name(&verdict),
-            };
-            self.emit_dispatch_audit_and_stream(
-                event_id,
-                &action,
-                &verdict,
-                &outcome,
-                dispatched_at,
-                start,
-                caller,
-            )
-            .await;
-            Self::release_dispatch_guard(&mut guard).await?;
-            info!(?outcome, "dispatch complete (silenced)");
-            return Ok(outcome);
-        }
-
-        // 3e. Time interval gating — short-circuit to `Muted` when inactive.
-        let ti_decision = self.check_time_intervals_with_rules(
-            &engine,
-            action.namespace.as_str(),
-            action.tenant.as_str(),
-            crate::audit_helpers::rule_name_for_lookup(&verdict).as_deref(),
-            self.clock.now(),
-        );
-        if let Some(interval_name) = ti_decision.interval_name() {
-            self.metrics.increment_muted();
-            let outcome = ActionOutcome::Muted {
-                interval: interval_name.to_owned(),
-                reason: ti_decision.reason().to_owned(),
-                matched_rule: matched_rule_name(&verdict),
-            };
-            self.emit_dispatch_audit_and_stream(
-                event_id,
-                &action,
-                &verdict,
-                &outcome,
-                dispatched_at,
-                start,
-                caller,
-            )
-            .await;
-            Self::release_dispatch_guard(&mut guard).await?;
-            info!(?outcome, "dispatch complete (muted by time interval)");
-            return Ok(outcome);
+        // 3d-3e. Silence and time-interval gating before verdict execution.
+        if let Some((message, outcome)) =
+            self.check_post_rule_suppression(&engine, &action, &verdict)
+        {
+            return self
+                .finalize_dispatch_outcome(
+                    telemetry, &action, &verdict, outcome, &mut guard, message,
+                )
+                .await;
         }
 
         // 3f. Compliance fail-closed pre-execution intent record.
         self.record_dispatch_intent(
-            &event_id,
+            &telemetry.event_id,
             &action,
             &verdict,
-            dispatched_at,
+            telemetry.dispatched_at,
             caller,
             &mut guard,
         )
@@ -327,22 +395,16 @@ impl Gateway {
             )
             .await?;
 
-        // 5-6. Emit audit record and SSE stream event.
-        self.emit_dispatch_audit_and_stream(
-            event_id,
+        // 5-7. Emit audit/stream events and release the distributed lock.
+        self.finalize_dispatch_outcome(
+            telemetry,
             &action,
             &verdict,
-            &outcome,
-            dispatched_at,
-            start,
-            caller,
+            outcome,
+            &mut guard,
+            "dispatch complete",
         )
-        .await;
-
-        // 7. Release the lock explicitly.
-        Self::release_dispatch_guard(&mut guard).await?;
-        info!(?outcome, "dispatch complete");
-        Ok(outcome)
+        .await
     }
 
     /// Enforce tenant/provider quotas, following `degrade:<fallback>` hops up
