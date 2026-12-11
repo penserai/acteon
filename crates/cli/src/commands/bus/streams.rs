@@ -88,77 +88,10 @@ impl From<StreamEndStatusKind> for BusStreamEndStatus {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn run(ops: &OpsClient, args: &StreamsArgs, format: &OutputFormat) -> anyhow::Result<()> {
     match &args.command {
-        StreamsCommand::Chunk {
-            conversation_id,
-            stream_id,
-            chunk_seq,
-            body,
-            sender,
-            metadata,
-        } => {
-            let body = body
-                .as_deref()
-                .map(parse_json_arg)
-                .transpose()?
-                .unwrap_or(serde_json::Value::Null);
-            let req = PostBusStreamChunk {
-                stream_id: stream_id.clone(),
-                chunk_seq: *chunk_seq,
-                body,
-                sender: sender.clone(),
-                metadata: metadata.iter().cloned().collect::<HashMap<_, _>>(),
-            };
-            let receipt = ops
-                .client()
-                .post_bus_stream_chunk(conversation_id, &req)
-                .await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&receipt)?),
-                OutputFormat::Text => info!(
-                    stream_id = %receipt.stream_id,
-                    chunk_seq = receipt.chunk_seq,
-                    partition = receipt.partition,
-                    offset = receipt.offset,
-                    cursor = %receipt.cursor,
-                    "Stream chunk produced"
-                ),
-            }
-        }
-        StreamsCommand::End {
-            conversation_id,
-            stream_id,
-            chunk_seq,
-            status,
-            error_message,
-            sender,
-            metadata,
-        } => {
-            let req = PostBusStreamEnd {
-                stream_id: stream_id.clone(),
-                chunk_seq: *chunk_seq,
-                status: BusStreamEndStatus::from(status.clone()),
-                error_message: error_message.clone(),
-                sender: sender.clone(),
-                metadata: metadata.iter().cloned().collect::<HashMap<_, _>>(),
-            };
-            let receipt = ops
-                .client()
-                .post_bus_stream_end(conversation_id, &req)
-                .await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&receipt)?),
-                OutputFormat::Text => info!(
-                    stream_id = %receipt.stream_id,
-                    chunk_seq = receipt.chunk_seq,
-                    partition = receipt.partition,
-                    offset = receipt.offset,
-                    "Stream end produced"
-                ),
-            }
-        }
+        StreamsCommand::Chunk { .. } => run_chunk(ops, &args.command, format).await,
+        StreamsCommand::End { .. } => run_end(ops, &args.command, format).await,
         StreamsCommand::ConsumeUrl {
             conversation_id,
             stream_id,
@@ -169,6 +102,7 @@ pub async fn run(ops: &OpsClient, args: &StreamsArgs, format: &OutputFormat) -> 
             // Print the URL to stdout so it can be piped without log
             // formatting noise.
             println!("{url}");
+            Ok(())
         }
         StreamsCommand::Tail {
             conversation_id,
@@ -197,7 +131,95 @@ pub async fn run(ops: &OpsClient, args: &StreamsArgs, format: &OutputFormat) -> 
             // Suppress unused-variable warning when the format flag is
             // unused — the tail loop emits to stdout regardless of mode.
             let _ = format;
+            Ok(())
         }
+    }
+}
+
+async fn run_chunk(
+    ops: &OpsClient,
+    command: &StreamsCommand,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let StreamsCommand::Chunk {
+        conversation_id,
+        stream_id,
+        chunk_seq,
+        body,
+        sender,
+        metadata,
+    } = command
+    else {
+        unreachable!();
+    };
+    let body = body
+        .as_deref()
+        .map(parse_json_arg)
+        .transpose()?
+        .unwrap_or(serde_json::Value::Null);
+    let req = PostBusStreamChunk {
+        stream_id: stream_id.clone(),
+        chunk_seq: *chunk_seq,
+        body,
+        sender: sender.clone(),
+        metadata: metadata.iter().cloned().collect::<HashMap<_, _>>(),
+    };
+    let receipt = ops
+        .client()
+        .post_bus_stream_chunk(conversation_id, &req)
+        .await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&receipt)?),
+        OutputFormat::Text => info!(
+            stream_id = %receipt.stream_id,
+            chunk_seq = receipt.chunk_seq,
+            partition = receipt.partition,
+            offset = receipt.offset,
+            cursor = %receipt.cursor,
+            "Stream chunk produced"
+        ),
+    }
+    Ok(())
+}
+
+async fn run_end(
+    ops: &OpsClient,
+    command: &StreamsCommand,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let StreamsCommand::End {
+        conversation_id,
+        stream_id,
+        chunk_seq,
+        status,
+        error_message,
+        sender,
+        metadata,
+    } = command
+    else {
+        unreachable!();
+    };
+    let req = PostBusStreamEnd {
+        stream_id: stream_id.clone(),
+        chunk_seq: *chunk_seq,
+        status: BusStreamEndStatus::from(status.clone()),
+        error_message: error_message.clone(),
+        sender: sender.clone(),
+        metadata: metadata.iter().cloned().collect::<HashMap<_, _>>(),
+    };
+    let receipt = ops
+        .client()
+        .post_bus_stream_end(conversation_id, &req)
+        .await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&receipt)?),
+        OutputFormat::Text => info!(
+            stream_id = %receipt.stream_id,
+            chunk_seq = receipt.chunk_seq,
+            partition = receipt.partition,
+            offset = receipt.offset,
+            "Stream end produced"
+        ),
     }
     Ok(())
 }
