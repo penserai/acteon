@@ -103,6 +103,160 @@ fn stamp_stream_envelope_headers(
         .insert("acteon.stream.seq".into(), chunk_seq.to_string());
 }
 
+/// Load the target conversation, resolve the grant-derived sender, and enforce
+/// any configured participant ACL.
+#[cfg(feature = "bus")]
+#[allow(clippy::too_many_arguments)]
+async fn admit_stream_envelope(
+    state: &AppState,
+    identity: &CallerIdentity,
+    namespace: &str,
+    tenant: &str,
+    conversation_id: &str,
+    sender: &mut Option<String>,
+    archived_noun: &str,
+    sender_label: &str,
+) -> Result<acteon_core::Conversation, axum::response::Response> {
+    let conv = load_conversation(state, namespace, tenant, conversation_id).await?;
+    if !conv.accepts_messages() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!(
+                    "conversation {} is archived; reopen via /transition before posting {archived_noun}",
+                    conv.conversation_id
+                ),
+            }),
+        )
+            .into_response());
+    }
+    // Phase 10: stamp grant-derived agent identity onto sender.
+    override_envelope_sender(identity, namespace, tenant, sender)?;
+    if !conv.participants.is_empty() {
+        match sender.as_deref() {
+            Some(s) if conv.participants.iter().any(|p| p == s) => {}
+            Some(s) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "sender '{s}' is not a participant of conversation {}",
+                            conv.conversation_id
+                        ),
+                    }),
+                )
+                    .into_response());
+            }
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "conversation {} has a participant ACL; {sender_label} sender is required",
+                            conv.conversation_id
+                        ),
+                    }),
+                )
+                    .into_response());
+            }
+        }
+    }
+    Ok(conv)
+}
+
+/// Validate the serialized stream envelope against the conversation's events
+/// topic schema, produce it onto the bus, and best-effort bump `updated_at`.
+#[cfg(feature = "bus")]
+#[allow(clippy::too_many_arguments)]
+async fn produce_stream_envelope(
+    state: &AppState,
+    backend: &dyn acteon_bus::BusBackend,
+    conv: acteon_core::Conversation,
+    namespace: String,
+    tenant: String,
+    envelope_kind: &'static str,
+    sender_label: &str,
+    stream_id: String,
+    chunk_seq: i64,
+    sender: Option<&str>,
+    payload: serde_json::Value,
+) -> axum::response::Response {
+    let events_topic = conv.effective_events_topic();
+    if let Err(resp) = validate_payload_against_topic_schema(
+        state,
+        &conv.namespace,
+        &conv.tenant,
+        &events_topic,
+        &payload,
+    )
+    .await
+    {
+        return resp;
+    }
+    let mut msg =
+        acteon_bus::BusMessage::new(events_topic, payload).with_key(&conv.conversation_id);
+    msg.headers.insert(
+        "acteon.conversation.id".into(),
+        conv.conversation_id.clone(),
+    );
+    if let Some(s) = sender {
+        msg.headers
+            .insert("acteon.conversation.sender".into(), s.to_owned());
+    }
+    stamp_stream_envelope_headers(&mut msg, envelope_kind, &stream_id, chunk_seq);
+    match backend.produce(msg).await {
+        Ok(receipt) => {
+            let mut cursor_map = std::collections::BTreeMap::new();
+            cursor_map.insert(receipt.partition, receipt.offset);
+            let cursor = encode_replay_cursor(&cursor_map);
+            let conv_id_for_bump = conv.conversation_id.clone();
+            let resp = (
+                StatusCode::OK,
+                Json(StreamEnvelopeReceipt {
+                    events_topic: receipt.topic,
+                    conversation_id: conv.conversation_id,
+                    stream_id,
+                    chunk_seq,
+                    partition: receipt.partition,
+                    offset: receipt.offset,
+                    produced_at: receipt.timestamp,
+                    cursor,
+                }),
+            );
+            let bump_key = StateKey::new(
+                namespace,
+                tenant,
+                KeyKind::BusConversation,
+                &conv_id_for_bump,
+            );
+            let bump = cas_update::<acteon_core::Conversation, _>(
+                state,
+                &bump_key,
+                "conversation gone",
+                |c| {
+                    c.updated_at = Utc::now();
+                    Ok(())
+                },
+            )
+            .await;
+            if bump.is_err() {
+                tracing::warn!(
+                    conversation_id = %conv_id_for_bump,
+                    "{sender_label} produced but conversation updated_at bump failed",
+                );
+            }
+            resp.into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
 #[utoipa::path(
     post,
     path = "/v1/bus/conversations/{conversation_id}/stream-chunks",
@@ -118,7 +272,6 @@ fn stamp_stream_envelope_headers(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn post_stream_chunk(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -154,57 +307,21 @@ pub async fn post_stream_chunk(
         if let Err(resp) = validate_user_labels(&envelope.metadata) {
             return resp;
         }
-        let conv = match load_conversation(&state, &namespace, &tenant, &conversation_id).await {
+        let conv = match admit_stream_envelope(
+            &state,
+            &identity,
+            &namespace,
+            &tenant,
+            &conversation_id,
+            &mut envelope.sender,
+            "stream chunks",
+            "stream-chunk",
+        )
+        .await
+        {
             Ok(c) => c,
             Err(resp) => return resp,
         };
-        if !conv.accepts_messages() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!(
-                        "conversation {} is archived; reopen via /transition before posting stream chunks",
-                        conv.conversation_id
-                    ),
-                }),
-            )
-                .into_response();
-        }
-        // Phase 10: stamp grant-derived agent identity onto sender.
-        if let Err(resp) =
-            override_envelope_sender(&identity, &namespace, &tenant, &mut envelope.sender)
-        {
-            return resp;
-        }
-        if !conv.participants.is_empty() {
-            match envelope.sender.as_deref() {
-                Some(s) if conv.participants.iter().any(|p| p == s) => {}
-                Some(s) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "sender '{s}' is not a participant of conversation {}",
-                                conv.conversation_id
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-                None => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "conversation {} has a participant ACL; stream-chunk sender is required",
-                                conv.conversation_id
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
-        }
         let payload = match serde_json::to_value(&envelope) {
             Ok(v) => v,
             Err(e) => {
@@ -217,85 +334,20 @@ pub async fn post_stream_chunk(
                     .into_response();
             }
         };
-        let events_topic = conv.effective_events_topic();
-        if let Err(resp) = validate_payload_against_topic_schema(
+        produce_stream_envelope(
             &state,
-            &conv.namespace,
-            &conv.tenant,
-            &events_topic,
-            &payload,
+            backend.as_ref(),
+            conv,
+            namespace,
+            tenant,
+            ENVELOPE_KIND_STREAM_CHUNK,
+            "stream-chunk",
+            envelope.stream_id,
+            envelope.chunk_seq,
+            envelope.sender.as_deref(),
+            payload,
         )
         .await
-        {
-            return resp;
-        }
-        let mut msg = acteon_bus::BusMessage::new(events_topic.clone(), payload)
-            .with_key(&conv.conversation_id);
-        msg.headers.insert(
-            "acteon.conversation.id".into(),
-            conv.conversation_id.clone(),
-        );
-        if let Some(s) = &envelope.sender {
-            msg.headers
-                .insert("acteon.conversation.sender".into(), s.clone());
-        }
-        stamp_stream_envelope_headers(
-            &mut msg,
-            ENVELOPE_KIND_STREAM_CHUNK,
-            &envelope.stream_id,
-            envelope.chunk_seq,
-        );
-        match backend.produce(msg).await {
-            Ok(receipt) => {
-                let mut cursor_map = std::collections::BTreeMap::new();
-                cursor_map.insert(receipt.partition, receipt.offset);
-                let cursor = encode_replay_cursor(&cursor_map);
-                let conv_id_for_bump = conv.conversation_id.clone();
-                let resp = (
-                    StatusCode::OK,
-                    Json(StreamEnvelopeReceipt {
-                        events_topic: receipt.topic,
-                        conversation_id: conv.conversation_id,
-                        stream_id: envelope.stream_id,
-                        chunk_seq: envelope.chunk_seq,
-                        partition: receipt.partition,
-                        offset: receipt.offset,
-                        produced_at: receipt.timestamp,
-                        cursor,
-                    }),
-                );
-                let bump_key = StateKey::new(
-                    namespace.clone(),
-                    tenant.clone(),
-                    KeyKind::BusConversation,
-                    &conv_id_for_bump,
-                );
-                let bump = cas_update::<acteon_core::Conversation, _>(
-                    &state,
-                    &bump_key,
-                    "conversation gone",
-                    |c| {
-                        c.updated_at = Utc::now();
-                        Ok(())
-                    },
-                )
-                .await;
-                if bump.is_err() {
-                    tracing::warn!(
-                        conversation_id = %conv_id_for_bump,
-                        "stream-chunk produced but conversation updated_at bump failed",
-                    );
-                }
-                resp.into_response()
-            }
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response(),
-        }
     }
     #[cfg(not(feature = "bus"))]
     {
@@ -319,7 +371,6 @@ pub async fn post_stream_chunk(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn post_stream_end(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -360,57 +411,21 @@ pub async fn post_stream_end(
         if let Err(resp) = validate_user_labels(&envelope.metadata) {
             return resp;
         }
-        let conv = match load_conversation(&state, &namespace, &tenant, &conversation_id).await {
+        let conv = match admit_stream_envelope(
+            &state,
+            &identity,
+            &namespace,
+            &tenant,
+            &conversation_id,
+            &mut envelope.sender,
+            "stream-end",
+            "stream-end",
+        )
+        .await
+        {
             Ok(c) => c,
             Err(resp) => return resp,
         };
-        if !conv.accepts_messages() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!(
-                        "conversation {} is archived; reopen via /transition before posting stream-end",
-                        conv.conversation_id
-                    ),
-                }),
-            )
-                .into_response();
-        }
-        // Phase 10: stamp grant-derived agent identity onto sender.
-        if let Err(resp) =
-            override_envelope_sender(&identity, &namespace, &tenant, &mut envelope.sender)
-        {
-            return resp;
-        }
-        if !conv.participants.is_empty() {
-            match envelope.sender.as_deref() {
-                Some(s) if conv.participants.iter().any(|p| p == s) => {}
-                Some(s) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "sender '{s}' is not a participant of conversation {}",
-                                conv.conversation_id
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-                None => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "conversation {} has a participant ACL; stream-end sender is required",
-                                conv.conversation_id
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
-        }
         let payload = match serde_json::to_value(&envelope) {
             Ok(v) => v,
             Err(e) => {
@@ -423,85 +438,20 @@ pub async fn post_stream_end(
                     .into_response();
             }
         };
-        let events_topic = conv.effective_events_topic();
-        if let Err(resp) = validate_payload_against_topic_schema(
+        produce_stream_envelope(
             &state,
-            &conv.namespace,
-            &conv.tenant,
-            &events_topic,
-            &payload,
+            backend.as_ref(),
+            conv,
+            namespace,
+            tenant,
+            ENVELOPE_KIND_STREAM_END,
+            "stream-end",
+            envelope.stream_id,
+            envelope.chunk_seq,
+            envelope.sender.as_deref(),
+            payload,
         )
         .await
-        {
-            return resp;
-        }
-        let mut msg = acteon_bus::BusMessage::new(events_topic.clone(), payload)
-            .with_key(&conv.conversation_id);
-        msg.headers.insert(
-            "acteon.conversation.id".into(),
-            conv.conversation_id.clone(),
-        );
-        if let Some(s) = &envelope.sender {
-            msg.headers
-                .insert("acteon.conversation.sender".into(), s.clone());
-        }
-        stamp_stream_envelope_headers(
-            &mut msg,
-            ENVELOPE_KIND_STREAM_END,
-            &envelope.stream_id,
-            envelope.chunk_seq,
-        );
-        match backend.produce(msg).await {
-            Ok(receipt) => {
-                let mut cursor_map = std::collections::BTreeMap::new();
-                cursor_map.insert(receipt.partition, receipt.offset);
-                let cursor = encode_replay_cursor(&cursor_map);
-                let conv_id_for_bump = conv.conversation_id.clone();
-                let resp = (
-                    StatusCode::OK,
-                    Json(StreamEnvelopeReceipt {
-                        events_topic: receipt.topic,
-                        conversation_id: conv.conversation_id,
-                        stream_id: envelope.stream_id,
-                        chunk_seq: envelope.chunk_seq,
-                        partition: receipt.partition,
-                        offset: receipt.offset,
-                        produced_at: receipt.timestamp,
-                        cursor,
-                    }),
-                );
-                let bump_key = StateKey::new(
-                    namespace.clone(),
-                    tenant.clone(),
-                    KeyKind::BusConversation,
-                    &conv_id_for_bump,
-                );
-                let bump = cas_update::<acteon_core::Conversation, _>(
-                    &state,
-                    &bump_key,
-                    "conversation gone",
-                    |c| {
-                        c.updated_at = Utc::now();
-                        Ok(())
-                    },
-                )
-                .await;
-                if bump.is_err() {
-                    tracing::warn!(
-                        conversation_id = %conv_id_for_bump,
-                        "stream-end produced but conversation updated_at bump failed",
-                    );
-                }
-                resp.into_response()
-            }
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response(),
-        }
     }
     #[cfg(not(feature = "bus"))]
     {

@@ -253,6 +253,159 @@ pub(super) fn delivery_validation_response(
     }
 }
 
+/// Authorize schema creation, validate labels and identifier fragments, and
+/// pre-compile the schema body so invalid schemas fail fast with HTTP 400.
+#[cfg(feature = "bus")]
+fn validate_create_schema_request(
+    identity: &CallerIdentity,
+    req: &CreateSchemaRequest,
+) -> Result<(), axum::response::Response> {
+    authorize_bus_op(identity, &req.tenant, &req.namespace, BusOp::ManageSchema)?;
+    validate_user_labels(&req.labels)?;
+    if let Err(e) = acteon_core::Schema::validate_subject(&req.subject) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response());
+    }
+    if let Err(e) = acteon_core::Schema::validate_fragment(&req.namespace) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!("invalid namespace: {e}"),
+            }),
+        )
+            .into_response());
+    }
+    if let Err(e) = acteon_core::Schema::validate_fragment(&req.tenant) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!("invalid tenant: {e}"),
+            }),
+        )
+            .into_response());
+    }
+    if let Err(e) = acteon_bus::SchemaValidator::new().register(
+        &req.namespace,
+        &req.tenant,
+        &req.subject,
+        1,
+        &req.body,
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!("schema body invalid: {e}"),
+            }),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+/// Reserve the next monotonic version for `req.subject` using a scan-and-CAS
+/// retry loop bounded by [`MAX_VERSION_ALLOC_ATTEMPTS`].
+#[cfg(feature = "bus")]
+async fn allocate_next_schema_version(
+    state: &AppState,
+    req: &CreateSchemaRequest,
+) -> Result<acteon_core::Schema, axum::response::Response> {
+    let gw = state.gateway.as_ref();
+    let prefix = format!("{}:", req.subject);
+    for _ in 0..MAX_VERSION_ALLOC_ATTEMPTS {
+        let next_version: i32 = match bus_bounded_collect_scoped(
+            gw.state_store().as_ref(),
+            &req.namespace,
+            &req.tenant,
+            KeyKind::BusSchema,
+            Some(&prefix),
+            10,
+        )
+        .await
+        {
+            Ok(rows) => rows
+                .iter()
+                .filter_map(|(_, v)| serde_json::from_str::<acteon_core::Schema>(v).ok())
+                .filter(|s| s.subject == req.subject)
+                .map(|s| s.version)
+                .max()
+                .map_or(1, |m| m + 1),
+            Err(e) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: e.to_string(),
+                    }),
+                )
+                    .into_response());
+            }
+        };
+        // Stamp `created_at` per attempt so the persisted timestamp reflects
+        // when the version was actually claimed, not when the handler started.
+        let candidate = acteon_core::Schema {
+            subject: req.subject.clone(),
+            version: next_version,
+            namespace: req.namespace.clone(),
+            tenant: req.tenant.clone(),
+            format: acteon_core::SchemaFormat::default(),
+            body: req.body.clone(),
+            labels: req.labels.clone(),
+            created_at: Utc::now(),
+        };
+        if let Err(e) = candidate.validate() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: e.to_string(),
+                }),
+            )
+                .into_response());
+        }
+        let key = StateKey::new(
+            candidate.namespace.clone(),
+            candidate.tenant.clone(),
+            KeyKind::BusSchema,
+            candidate.id(),
+        );
+        let payload = serde_json::to_string(&candidate).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: e.to_string(),
+                }),
+            )
+                .into_response()
+        })?;
+        match gw.state_store().check_and_set(&key, &payload, None).await {
+            Ok(true) => return Ok(candidate),
+            Ok(false) => {}
+            Err(e) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: e.to_string(),
+                    }),
+                )
+                    .into_response());
+            }
+        }
+    }
+    Err((
+        StatusCode::CONFLICT,
+        Json(ErrorResponse {
+            error: format!(
+                "schema '{}' could not allocate a unique version after {MAX_VERSION_ALLOC_ATTEMPTS} attempts; retry or coordinate writers",
+                req.subject
+            ),
+        }),
+    )
+        .into_response())
+}
+
 #[utoipa::path(
     post,
     path = "/v1/bus/schemas",
@@ -264,7 +417,6 @@ pub(super) fn delivery_validation_response(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn create_schema(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -275,171 +427,16 @@ pub async fn create_schema(
         if state.bus_backend.is_none() {
             return service_unavailable("bus feature not enabled");
         }
-        if let Err(resp) =
-            authorize_bus_op(&identity, &req.tenant, &req.namespace, BusOp::ManageSchema)
-        {
+        if let Err(resp) = validate_create_schema_request(&identity, &req) {
             return resp;
         }
-        if let Err(resp) = validate_user_labels(&req.labels) {
-            return resp;
-        }
-        if let Err(e) = acteon_core::Schema::validate_subject(&req.subject) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response();
-        }
-        if let Err(e) = acteon_core::Schema::validate_fragment(&req.namespace) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!("invalid namespace: {e}"),
-                }),
-            )
-                .into_response();
-        }
-        if let Err(e) = acteon_core::Schema::validate_fragment(&req.tenant) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!("invalid tenant: {e}"),
-                }),
-            )
-                .into_response();
-        }
-        // Compile the body first — a bad body should fail fast with a
-        // 400 rather than land in state and cause 500s on publish later.
-        if let Err(e) = acteon_bus::SchemaValidator::new().register(
-            &req.namespace,
-            &req.tenant,
-            &req.subject,
-            1,
-            &req.body,
-        ) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!("schema body invalid: {e}"),
-                }),
-            )
-                .into_response();
-        }
-        // Reserving the next monotonic version requires a scan-then-
-        // claim pattern. Two concurrent posts can compute the same
-        // `next_version`; the atomic `check_and_set` below detects
-        // this and we retry up to MAX_VERSION_ALLOC_ATTEMPTS. With N
-        // concurrent posts the loop is N attempts at worst, which is
-        // fine — V1 throughput on a single subject is operator-driven.
-        let gw = state.gateway.as_ref();
-        let prefix = format!("{}:", req.subject);
-        let mut allocated: Option<acteon_core::Schema> = None;
-        for _ in 0..MAX_VERSION_ALLOC_ATTEMPTS {
-            let next_version: i32 = match bus_bounded_collect_scoped(
-                gw.state_store().as_ref(),
-                &req.namespace,
-                &req.tenant,
-                KeyKind::BusSchema,
-                Some(&prefix),
-                10,
-            )
-            .await
-            {
-                Ok(rows) => rows
-                    .iter()
-                    .filter_map(|(_, v)| serde_json::from_str::<acteon_core::Schema>(v).ok())
-                    .filter(|s| s.subject == req.subject)
-                    .map(|s| s.version)
-                    .max()
-                    .map_or(1, |m| m + 1),
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            error: e.to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
-            };
-            // Stamp `created_at` per attempt so the persisted timestamp
-            // reflects when the version was actually claimed, not when
-            // the handler started. Version is the canonical ordering
-            // signal; this just keeps timestamps honest under retry.
-            let candidate = acteon_core::Schema {
-                subject: req.subject.clone(),
-                version: next_version,
-                namespace: req.namespace.clone(),
-                tenant: req.tenant.clone(),
-                format: acteon_core::SchemaFormat::default(),
-                body: req.body.clone(),
-                labels: req.labels.clone(),
-                created_at: Utc::now(),
-            };
-            if let Err(e) = candidate.validate() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
-            let key = StateKey::new(
-                candidate.namespace.clone(),
-                candidate.tenant.clone(),
-                KeyKind::BusSchema,
-                candidate.id(),
-            );
-            let payload = match serde_json::to_string(&candidate) {
-                Ok(s) => s,
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            error: e.to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
-            };
-            match gw.state_store().check_and_set(&key, &payload, None).await {
-                Ok(true) => {
-                    allocated = Some(candidate);
-                    break;
-                }
-                // Lost the race against another concurrent registration
-                // for this subject — rescan and retry on next loop
-                // iteration.
-                Ok(false) => {}
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            error: e.to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
-        }
-        let Some(schema) = allocated else {
-            return (
-                StatusCode::CONFLICT,
-                Json(ErrorResponse {
-                    error: format!(
-                        "schema '{}' could not allocate a unique version after {MAX_VERSION_ALLOC_ATTEMPTS} attempts; retry or coordinate writers",
-                        req.subject
-                    ),
-                }),
-            )
-                .into_response();
+        let schema = match allocate_next_schema_version(&state, &req).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
         };
 
-        // Eagerly register with the compiled-validator cache so the
-        // next publish is a warm hit.
+        // Eagerly register with the compiled-validator cache so the next
+        // publish is a warm hit.
         let _ = state.bus_schema_validator.register(
             &schema.namespace,
             &schema.tenant,
