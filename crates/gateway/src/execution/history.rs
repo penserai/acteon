@@ -47,7 +47,6 @@ impl Gateway {
     /// Ensure the terminal history event for this durable chain revision is
     /// present. The receipt owns the allocated event ID and payload, allowing
     /// recovery to finish an interrupted append without allocating a duplicate.
-    #[allow(clippy::too_many_lines, clippy::single_match_else)]
     pub(crate) async fn append_chain_terminal_history(
         &self,
         chain_state: &ChainState,
@@ -121,7 +120,54 @@ impl Gateway {
         .await
     }
 
-    #[allow(clippy::too_many_lines, clippy::single_match_else)]
+    fn deserialize_history_receipt(&self, raw: &str) -> Result<HistoryEventReceipt, GatewayError> {
+        let json = self.decrypt_state_value(raw)?;
+        serde_json::from_str(&json).map_err(|error| {
+            GatewayError::ChainError(format!(
+                "failed to deserialize chain history receipt: {error}"
+            ))
+        })
+    }
+
+    async fn load_or_allocate_history_receipt(
+        &self,
+        chain_state: &ChainState,
+        receipt_key: &StateKey,
+        event: ExecutionEventType,
+        event_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<HistoryEventReceipt, GatewayError> {
+        if let Some(raw) = self.state.get(receipt_key).await? {
+            return self.deserialize_history_receipt(&raw);
+        }
+        let counter_key = StateKey::new(
+            chain_state.namespace.as_str(),
+            chain_state.tenant.as_str(),
+            KeyKind::Custom(EXEC_HISTORY_SEQ_KIND.into()),
+            &chain_state.chain_id,
+        );
+        let event_id = sequence::allocate(self.state.as_ref(), &counter_key).await?;
+        let receipt = HistoryEventReceipt {
+            event: acteon_core::ExecutionEvent {
+                event_id,
+                timestamp: event_at,
+                event,
+            },
+        };
+        let json = serde_json::to_string(&receipt).map_err(|error| {
+            GatewayError::ChainError(format!(
+                "failed to serialize chain history receipt: {error}"
+            ))
+        })?;
+        let stored = self.encrypt_state_value(&json)?;
+        if self.state.check_and_set(receipt_key, &stored, None).await? {
+            return Ok(receipt);
+        }
+        let raw = self.state.get(receipt_key).await?.ok_or_else(|| {
+            GatewayError::ChainError("chain history receipt disappeared during append".to_owned())
+        })?;
+        self.deserialize_history_receipt(&raw)
+    }
+
     async fn append_chain_history_once(
         &self,
         chain_state: &ChainState,
@@ -137,57 +183,9 @@ impl Gateway {
             KeyKind::Custom(receipt_kind.into()),
             format!("{}:{revision}", chain_state.chain_id),
         );
-        let receipt = match self.state.get(&receipt_key).await? {
-            Some(raw) => {
-                let json = self.decrypt_state_value(&raw)?;
-                serde_json::from_str(&json).map_err(|error| {
-                    GatewayError::ChainError(format!(
-                        "failed to deserialize chain history receipt: {error}"
-                    ))
-                })?
-            }
-            None => {
-                let counter_key = StateKey::new(
-                    chain_state.namespace.as_str(),
-                    chain_state.tenant.as_str(),
-                    KeyKind::Custom(EXEC_HISTORY_SEQ_KIND.into()),
-                    &chain_state.chain_id,
-                );
-                let event_id = sequence::allocate(self.state.as_ref(), &counter_key).await?;
-                let receipt = HistoryEventReceipt {
-                    event: acteon_core::ExecutionEvent {
-                        event_id,
-                        timestamp: event_at,
-                        event,
-                    },
-                };
-                let json = serde_json::to_string(&receipt).map_err(|error| {
-                    GatewayError::ChainError(format!(
-                        "failed to serialize chain history receipt: {error}"
-                    ))
-                })?;
-                let stored = self.encrypt_state_value(&json)?;
-                if self
-                    .state
-                    .check_and_set(&receipt_key, &stored, None)
-                    .await?
-                {
-                    receipt
-                } else {
-                    let raw = self.state.get(&receipt_key).await?.ok_or_else(|| {
-                        GatewayError::ChainError(
-                            "chain history receipt disappeared during append".to_owned(),
-                        )
-                    })?;
-                    let json = self.decrypt_state_value(&raw)?;
-                    serde_json::from_str(&json).map_err(|error| {
-                        GatewayError::ChainError(format!(
-                            "failed to deserialize chain history receipt: {error}"
-                        ))
-                    })?
-                }
-            }
-        };
+        let receipt = self
+            .load_or_allocate_history_receipt(chain_state, &receipt_key, event, event_at)
+            .await?;
         let event_key = StateKey::new(
             chain_state.namespace.as_str(),
             chain_state.tenant.as_str(),

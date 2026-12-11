@@ -649,7 +649,6 @@ async fn load_approval(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn approve_bus_approval(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -692,62 +691,72 @@ pub async fn approve_bus_approval(
             tracing::info!(approval_id = %claim.approval.approval_id,
                 "approve called on Approving row; treating as retry");
         }
-        let delivery = match approvals
+        match approvals
             .deliver(&namespace, &tenant, &approval_id, true)
             .await
         {
-            Ok(delivery) => delivery,
-            Err(crate::bus_delivery::ApprovalDeliveryError::Validation(error)) => {
-                return delivery_validation_response(error);
-            }
-            Err(error) => {
-                let status = match &error {
-                    crate::bus_delivery::ApprovalDeliveryError::Conflict => StatusCode::CONFLICT,
-                    crate::bus_delivery::ApprovalDeliveryError::Transport(_) => {
-                        StatusCode::SERVICE_UNAVAILABLE
-                    }
-                    _ => StatusCode::INTERNAL_SERVER_ERROR,
-                };
-                return (
-                    status,
-                    Json(ErrorResponse {
-                        error: error.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
-        };
-        let approval_view = approval_to_view(&delivery.approval);
-        let receipt = delivery.receipt;
-        let mut cursor_map = std::collections::BTreeMap::new();
-        cursor_map.insert(receipt.partition, receipt.offset);
-        let cursor = encode_replay_cursor(&cursor_map);
-        (
-            if delivery.finalized {
-                StatusCode::OK
-            } else {
-                StatusCode::ACCEPTED
-            },
-            Json(BusApprovalDecisionResponse {
-                approval: approval_view,
-                receipt: Some(ToolEnvelopeReceipt {
-                    events_topic: receipt.topic,
-                    conversation_id: delivery.conversation_id,
-                    call_id: delivery.call_id,
-                    partition: receipt.partition,
-                    offset: receipt.offset,
-                    produced_at: receipt.timestamp,
-                    cursor,
-                }),
-            }),
-        )
-            .into_response()
+            Ok(delivery) => bus_approval_delivery_response(delivery),
+            Err(error) => approval_delivery_error_response(error),
+        }
     }
     #[cfg(not(feature = "bus"))]
     {
         let _ = (state, namespace, tenant, approval_id, req);
         service_unavailable("bus feature not compiled")
     }
+}
+
+#[cfg(feature = "bus")]
+fn approval_delivery_error_response(
+    error: crate::bus_delivery::ApprovalDeliveryError,
+) -> axum::response::Response {
+    if let crate::bus_delivery::ApprovalDeliveryError::Validation(validation) = error {
+        return delivery_validation_response(validation);
+    }
+    let status = match &error {
+        crate::bus_delivery::ApprovalDeliveryError::Conflict => StatusCode::CONFLICT,
+        crate::bus_delivery::ApprovalDeliveryError::Transport(_) => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(ErrorResponse {
+            error: error.to_string(),
+        }),
+    )
+        .into_response()
+}
+
+#[cfg(feature = "bus")]
+fn bus_approval_delivery_response(
+    delivery: crate::bus_delivery::ApprovalDelivery,
+) -> axum::response::Response {
+    let approval_view = approval_to_view(&delivery.approval);
+    let receipt = delivery.receipt;
+    let mut cursor_map = std::collections::BTreeMap::new();
+    cursor_map.insert(receipt.partition, receipt.offset);
+    let cursor = encode_replay_cursor(&cursor_map);
+    let status = if delivery.finalized {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    (
+        status,
+        Json(BusApprovalDecisionResponse {
+            approval: approval_view,
+            receipt: Some(ToolEnvelopeReceipt {
+                events_topic: receipt.topic,
+                conversation_id: delivery.conversation_id,
+                call_id: delivery.call_id,
+                partition: receipt.partition,
+                offset: receipt.offset,
+                produced_at: receipt.timestamp,
+                cursor,
+            }),
+        }),
+    )
+        .into_response()
 }
 
 #[utoipa::path(
