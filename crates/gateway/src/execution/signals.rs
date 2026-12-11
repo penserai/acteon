@@ -442,11 +442,91 @@ impl Gateway {
     /// worker task is cancelled best-effort). Step results from the reset
     /// point onward are discarded; results of steps executed *before* the
     /// target step on the recorded execution path are preserved, so
+    /// Rewind `chain_state` in-place to `target_step` (`target_idx`), keeping
+    /// only step results strictly prior to the first occurrence of `target_step`.
+    fn rewind_chain_state_to_step(
+        chain_state: &mut ChainState,
+        chain_config: &acteon_core::ChainConfig,
+        target_step: &str,
+        target_idx: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let cut = chain_state
+            .execution_path
+            .iter()
+            .position(|n| n == target_step)
+            .unwrap_or(chain_state.execution_path.len());
+        chain_state.execution_path.truncate(cut);
+        let kept: std::collections::HashSet<&str> = chain_state
+            .execution_path
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for (i, step) in chain_config.steps.iter().enumerate() {
+            if kept.contains(step.name.as_str()) {
+                continue;
+            }
+            if let Some(slot) = chain_state.step_results.get_mut(i) {
+                *slot = None;
+            }
+            if let Some(attempts) = chain_state.step_attempts.get_mut(i) {
+                *attempts = 0;
+            }
+            if let Some(history) = chain_state.step_history.get_mut(i) {
+                history.clear();
+            }
+        }
+
+        chain_state.execution_path.push(target_step.to_owned());
+        chain_state.current_step = target_idx;
+        chain_state.status = ChainStatus::Running;
+        chain_state.terminal_outcome = None;
+        chain_state.cancel_reason = None;
+        chain_state.cancelled_by = None;
+        chain_state.updated_at = now;
+        // An already-expired deadline would immediately time the execution out
+        // again; restart the timeout window instead.
+        #[allow(clippy::cast_possible_wrap)]
+        if let (Some(expires_at), Some(timeout)) =
+            (chain_state.expires_at, chain_config.timeout_seconds)
+            && expires_at <= now
+        {
+            chain_state.expires_at = Some(now + chrono::Duration::seconds(timeout as i64));
+        }
+    }
+
+    /// Re-register a reset chain in `PendingChains` and index its readiness
+    /// timestamp honoring any configured step delay.
+    async fn requeue_reset_chain(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_state: &ChainState,
+        delay_seconds: Option<u64>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), GatewayError> {
+        let pending_key = StateKey::new(namespace, tenant, KeyKind::PendingChains, chain_id);
+        let pending_val = serde_json::json!({
+            "chain_id": chain_id,
+            "chain_name": chain_state.chain_name,
+            "started_at": chain_state.started_at.to_rfc3339(),
+        });
+        self.state
+            .set(&pending_key, &pending_val.to_string(), None)
+            .await?;
+        #[allow(clippy::cast_possible_wrap)]
+        let ready_at = delay_seconds.map_or(now.timestamp_millis(), |d| {
+            now.timestamp_millis() + (d as i64) * 1000
+        });
+        self.state.index_chain_ready(&pending_key, ready_at).await?;
+        Ok(())
+    }
+
     /// `{{steps.NAME.*}}` templates keep resolving.
     ///
     /// The target step must exist in the execution's pinned definition and
     /// must have been reached by the original run.
-    #[allow(clippy::too_many_lines)]
     pub async fn reset_execution(
         &self,
         namespace: &str,
@@ -486,97 +566,39 @@ impl Gateway {
                     ))
                 })?;
 
-            // The path records every visited step (linear and branched), so
-            // membership is the single correct reached-check; an index
-            // comparison would wrongly admit branch-skipped steps and leave
-            // stale post-reset results behind.
-            let reached = chain_state.execution_path.iter().any(|n| n == target_step);
-            if !reached {
+            if !chain_state.execution_path.iter().any(|n| n == target_step) {
                 return Err(GatewayError::ChainError(format!(
                     "cannot reset to step `{target_step}`: the execution never reached it"
                 )));
             }
 
-            // Abandon any in-flight wait. A pending worker task is cancelled
-            // so a late completion can't race the reset (the resume hook
-            // also checks the wait state, so this is belt-and-braces).
             if let Some(WaitState::Worker { task_id, .. }) = &chain_state.wait_state {
                 let task_id = task_id.clone();
                 let _ = self.cancel_worker_task(namespace, tenant, &task_id).await;
             }
             chain_state.wait_state = None;
 
-            // Keep only the part of the execution path strictly before the
-            // first occurrence of the target step; results of those steps
-            // are preserved, everything else is cleared for re-execution.
-            let cut = chain_state
-                .execution_path
-                .iter()
-                .position(|n| n == target_step)
-                .unwrap_or(chain_state.execution_path.len());
-            chain_state.execution_path.truncate(cut);
-            let kept: std::collections::HashSet<&str> = chain_state
-                .execution_path
-                .iter()
-                .map(String::as_str)
-                .collect();
-            for (i, step) in chain_config.steps.iter().enumerate() {
-                if kept.contains(step.name.as_str()) {
-                    continue;
-                }
-                if let Some(slot) = chain_state.step_results.get_mut(i) {
-                    *slot = None;
-                }
-                if let Some(attempts) = chain_state.step_attempts.get_mut(i) {
-                    *attempts = 0;
-                }
-                if let Some(history) = chain_state.step_history.get_mut(i) {
-                    history.clear();
-                }
-            }
-
             let now = self.clock.now();
-            chain_state.execution_path.push(target_step.to_owned());
-            chain_state.current_step = target_idx;
-            chain_state.status = ChainStatus::Running;
-            chain_state.terminal_outcome = None;
-            chain_state.cancel_reason = None;
-            chain_state.cancelled_by = None;
-            chain_state.updated_at = now;
-            // An already-expired deadline would immediately time the
-            // execution out again; restart the timeout window instead.
-            #[allow(clippy::cast_possible_wrap)]
-            if let (Some(expires_at), Some(timeout)) =
-                (chain_state.expires_at, chain_config.timeout_seconds)
-                && expires_at <= now
-            {
-                chain_state.expires_at = Some(now + chrono::Duration::seconds(timeout as i64));
-            }
+            Self::rewind_chain_state_to_step(
+                &mut chain_state,
+                &chain_config,
+                target_step,
+                target_idx,
+                now,
+            );
 
             let chain_key = StateKey::new(namespace, tenant, KeyKind::Chain, chain_id);
             self.persist_chain_state(&chain_key, &mut chain_state, None)
                 .await?;
-
-            // Terminal executions were removed from the pending index;
-            // re-register so the background advancer drives the re-run.
-            let pending_key = StateKey::new(namespace, tenant, KeyKind::PendingChains, chain_id);
-            let pending_val = serde_json::json!({
-                "chain_id": chain_id,
-                "chain_name": chain_state.chain_name,
-                "started_at": chain_state.started_at.to_rfc3339(),
-            });
-            self.state
-                .set(&pending_key, &pending_val.to_string(), None)
-                .await?;
-            // Honor the target step's configured delay, as a normal
-            // advancement would.
-            #[allow(clippy::cast_possible_wrap)]
-            let ready_at = chain_config.steps[target_idx]
-                .delay_seconds
-                .map_or(now.timestamp_millis(), |d| {
-                    now.timestamp_millis() + (d as i64) * 1000
-                });
-            self.state.index_chain_ready(&pending_key, ready_at).await?;
+            self.requeue_reset_chain(
+                namespace,
+                tenant,
+                chain_id,
+                &chain_state,
+                chain_config.steps[target_idx].delay_seconds,
+                now,
+            )
+            .await?;
 
             self.append_execution_history(
                 namespace,

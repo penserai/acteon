@@ -156,9 +156,94 @@ struct CoverageRow {
     cnt: u64,
 }
 
+/// Convert raw `ClickHouse` `BucketRow` aggregates into [`AnalyticsBucket`]s
+/// and return the summed `total_count`.
+#[allow(clippy::cast_precision_loss)]
+fn convert_bucket_rows(
+    rows: Vec<BucketRow>,
+    metric: AnalyticsMetric,
+) -> (Vec<AnalyticsBucket>, u64) {
+    let mut total_count = 0u64;
+    let buckets = rows
+        .into_iter()
+        .map(|row| {
+            total_count += row.cnt;
+            let ts = DateTime::from_timestamp_millis(row.bucket).unwrap_or_default();
+            let group = if row.group_label.is_empty() {
+                None
+            } else {
+                Some(row.group_label)
+            };
+
+            let error_rate = if metric == AnalyticsMetric::ErrorRate {
+                if row.cnt > 0 {
+                    Some(row.failed_cnt as f64 / row.cnt as f64)
+                } else {
+                    Some(0.0)
+                }
+            } else {
+                None
+            };
+
+            let is_latency = metric == AnalyticsMetric::Latency;
+            AnalyticsBucket {
+                timestamp: ts,
+                count: row.cnt,
+                group,
+                avg_duration_ms: is_latency.then_some(row.avg_dur),
+                p50_duration_ms: is_latency.then_some(row.p50_dur),
+                p95_duration_ms: is_latency.then_some(row.p95_dur),
+                p99_duration_ms: is_latency.then_some(row.p99_dur),
+                error_rate,
+            }
+        })
+        .collect();
+    (buckets, total_count)
+}
+
+/// Run the Top-N `action_type` aggregation for [`AnalyticsMetric::TopActionTypes`].
+#[allow(clippy::cast_precision_loss)]
+async fn query_top_action_types(
+    client: &clickhouse::Client,
+    table: &str,
+    where_clause: &str,
+    binds: &[BindValue],
+    top_n: usize,
+    total_count: u64,
+) -> Result<Vec<AnalyticsTopEntry>, AuditError> {
+    let top_sql = format!(
+        "SELECT action_type AS label, count() AS cnt \
+         FROM {table} {where_clause} \
+         GROUP BY action_type \
+         ORDER BY cnt DESC \
+         LIMIT {top_n}"
+    );
+
+    let tq = apply_binds(client.query(&top_sql), binds);
+    let top_rows: Vec<TopRow> = tq
+        .fetch_all::<TopRow>()
+        .await
+        .map_err(|e| AuditError::Storage(e.to_string()))?;
+
+    Ok(top_rows
+        .into_iter()
+        .map(|row| {
+            let pct = if total_count > 0 {
+                (row.cnt as f64 / total_count as f64) * 100.0
+            } else {
+                0.0
+            };
+            AnalyticsTopEntry {
+                label: row.label,
+                count: row.cnt,
+                percentage: pct,
+            }
+        })
+        .collect())
+}
+
 #[async_trait]
 impl AnalyticsStore for ClickHouseAnalyticsStore {
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     async fn query_analytics(
         &self,
         query: &AnalyticsQuery,
@@ -173,8 +258,6 @@ impl AnalyticsStore for ClickHouseAnalyticsStore {
 
         let (where_clause, binds) = build_analytics_where(query, from, to);
 
-        // ClickHouse stores dispatched_at as Int64 (millis).
-        // Convert to DateTime64 for truncation.
         let bucket_expr =
             format!("toUnixTimestamp64Milli({trunc_fn}(fromUnixTimestamp64Milli(dispatched_at)))");
 
@@ -182,7 +265,6 @@ impl AnalyticsStore for ClickHouseAnalyticsStore {
             "provider" | "action_type" | "outcome" | "namespace" | "tenant" => Some(dim),
             _ => None,
         });
-
         let (group_select, group_by_extra) = if let Some(col) = group_col {
             (format!(", {col} AS group_label"), format!(", {col}"))
         } else {
@@ -190,19 +272,18 @@ impl AnalyticsStore for ClickHouseAnalyticsStore {
         };
 
         let extra_selects = match query.metric {
-            AnalyticsMetric::Latency => ", avg(duration_ms) AS avg_dur, \
+            AnalyticsMetric::Latency => {
+                ", avg(duration_ms) AS avg_dur, \
                  quantile(0.5)(duration_ms) AS p50_dur, \
                  quantile(0.95)(duration_ms) AS p95_dur, \
                  quantile(0.99)(duration_ms) AS p99_dur, \
                  0 AS failed_cnt"
-                .to_string(),
+            }
             AnalyticsMetric::ErrorRate => {
                 ", 0 AS avg_dur, 0 AS p50_dur, 0 AS p95_dur, 0 AS p99_dur, \
                  countIf(outcome = 'failed') AS failed_cnt"
-                    .to_string()
             }
-            _ => ", 0 AS avg_dur, 0 AS p50_dur, 0 AS p95_dur, 0 AS p99_dur, 0 AS failed_cnt"
-                .to_string(),
+            _ => ", 0 AS avg_dur, 0 AS p50_dur, 0 AS p95_dur, 0 AS p99_dur, 0 AS failed_cnt",
         };
 
         let sql = format!(
@@ -220,89 +301,18 @@ impl AnalyticsStore for ClickHouseAnalyticsStore {
             .await
             .map_err(|e| AuditError::Storage(e.to_string()))?;
 
-        let mut total_count = 0u64;
-        let buckets: Vec<AnalyticsBucket> = rows
-            .into_iter()
-            .map(|row| {
-                total_count += row.cnt;
-                let ts = DateTime::from_timestamp_millis(row.bucket).unwrap_or_default();
-                let group = if row.group_label.is_empty() {
-                    None
-                } else {
-                    Some(row.group_label)
-                };
+        let (buckets, total_count) = convert_bucket_rows(rows, query.metric);
 
-                let error_rate = if query.metric == AnalyticsMetric::ErrorRate {
-                    if row.cnt > 0 {
-                        Some(row.failed_cnt as f64 / row.cnt as f64)
-                    } else {
-                        Some(0.0)
-                    }
-                } else {
-                    None
-                };
-
-                AnalyticsBucket {
-                    timestamp: ts,
-                    count: row.cnt,
-                    group,
-                    avg_duration_ms: if query.metric == AnalyticsMetric::Latency {
-                        Some(row.avg_dur)
-                    } else {
-                        None
-                    },
-                    p50_duration_ms: if query.metric == AnalyticsMetric::Latency {
-                        Some(row.p50_dur)
-                    } else {
-                        None
-                    },
-                    p95_duration_ms: if query.metric == AnalyticsMetric::Latency {
-                        Some(row.p95_dur)
-                    } else {
-                        None
-                    },
-                    p99_duration_ms: if query.metric == AnalyticsMetric::Latency {
-                        Some(row.p99_dur)
-                    } else {
-                        None
-                    },
-                    error_rate,
-                }
-            })
-            .collect();
-
-        // Top-N query.
         let top_entries = if query.metric == AnalyticsMetric::TopActionTypes {
-            let top_sql = format!(
-                "SELECT action_type AS label, count() AS cnt \
-                 FROM {table} {where_clause} \
-                 GROUP BY action_type \
-                 ORDER BY cnt DESC \
-                 LIMIT {top_n}",
-                table = self.table_name(),
-            );
-
-            let tq = apply_binds(self.client().query(&top_sql), &binds);
-            let top_rows: Vec<TopRow> = tq
-                .fetch_all::<TopRow>()
-                .await
-                .map_err(|e| AuditError::Storage(e.to_string()))?;
-
-            top_rows
-                .into_iter()
-                .map(|row| {
-                    let pct = if total_count > 0 {
-                        (row.cnt as f64 / total_count as f64) * 100.0
-                    } else {
-                        0.0
-                    };
-                    AnalyticsTopEntry {
-                        label: row.label,
-                        count: row.cnt,
-                        percentage: pct,
-                    }
-                })
-                .collect()
+            query_top_action_types(
+                self.client(),
+                self.table_name(),
+                &where_clause,
+                &binds,
+                top_n,
+                total_count,
+            )
+            .await?
         } else {
             Vec::new()
         };
