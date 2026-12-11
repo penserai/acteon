@@ -47,19 +47,10 @@ pub(crate) struct WiredGatewayExtensions {
     pub embedding_bridge: Option<Arc<acteon_embedding::EmbeddingBridge>>,
 }
 
-/// Wire approval keys, LLM guardrail, embedding provider, WASM runtime,
-/// compliance, task chains, audit store, and circuit breakers onto `builder`.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn wire_gateway_extensions<F>(
+fn wire_approval_keys(
     mut builder: GatewayBuilder,
     config: &ActeonConfig,
-    master_key: Option<&MasterKey>,
-    audit_store: Option<&Arc<dyn AuditStore>>,
-    http_builder: &F,
-) -> Result<WiredGatewayExtensions, Box<dyn std::error::Error>>
-where
-    F: Fn() -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError>,
-{
+) -> Result<GatewayBuilder, Box<dyn std::error::Error>> {
     if let Some(ref key_configs) = config.server.approval_keys {
         let keys: Vec<acteon_gateway::ApprovalKey> = key_configs
             .iter()
@@ -72,156 +63,197 @@ where
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let keyset = acteon_gateway::ApprovalKeySet::new(keys);
-        builder = builder.approval_keys(keyset);
+        builder = builder.approval_keys(acteon_gateway::ApprovalKeySet::new(keys));
     } else if let Some(ref secret_hex) = config.server.approval_secret {
         let secret =
             hex::decode(secret_hex).map_err(|e| format!("invalid approval_secret hex: {e}"))?;
         builder = builder.approval_secret(secret);
     }
+    Ok(builder)
+}
 
-    // Wire LLM guardrail if enabled.
-    if config.llm_guardrail.enabled {
-        let api_key = require_decrypt(&config.llm_guardrail.api_key, master_key)?;
-
-        let mut llm_config = acteon_llm::LlmGuardrailConfig::new(
-            &config.llm_guardrail.endpoint,
-            &config.llm_guardrail.model,
-            api_key,
-        );
-        if let Some(timeout) = config.llm_guardrail.timeout_seconds {
-            llm_config = llm_config.with_timeout(timeout);
-        }
-        if let Some(temp) = config.llm_guardrail.temperature {
-            llm_config = llm_config.with_temperature(temp);
-        }
-        if let Some(max) = config.llm_guardrail.max_tokens {
-            llm_config = llm_config.with_max_tokens(max);
-        }
-        let llm_client = http_builder()?
-            .timeout(Duration::from_secs(llm_config.timeout_seconds))
-            .build()
-            .map_err(|e| format!("failed to create LLM HTTP client: {e}"))?;
-        let evaluator = acteon_llm::HttpLlmEvaluator::with_client(llm_config, llm_client);
-        builder = builder
-            .llm_evaluator(Arc::new(evaluator))
-            .llm_policy(&config.llm_guardrail.policy)
-            .llm_policies(config.llm_guardrail.policies.clone())
-            .llm_fail_open(config.llm_guardrail.fail_open);
-        info!(
-            model = %config.llm_guardrail.model,
-            fail_open = config.llm_guardrail.fail_open,
-            "LLM guardrail enabled"
-        );
+fn wire_llm_guardrail<F>(
+    mut builder: GatewayBuilder,
+    config: &ActeonConfig,
+    master_key: Option<&MasterKey>,
+    http_builder: &F,
+) -> Result<GatewayBuilder, Box<dyn std::error::Error>>
+where
+    F: Fn() -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError>,
+{
+    if !config.llm_guardrail.enabled {
+        return Ok(builder);
     }
-
-    // Wire embedding provider for semantic routing if enabled.
-    let embedding_bridge: Option<Arc<acteon_embedding::EmbeddingBridge>> =
-        if config.embedding.enabled {
-            let api_key = require_decrypt(&config.embedding.api_key, master_key)?;
-
-            let embedding_config = acteon_embedding::EmbeddingConfig {
-                endpoint: config.embedding.endpoint.clone(),
-                model: config.embedding.model.clone(),
-                api_key,
-                timeout_seconds: config.embedding.timeout_seconds,
-            };
-            let embedding_client = http_builder()?
-                .timeout(Duration::from_secs(embedding_config.timeout_seconds))
-                .build()
-                .map_err(|e| format!("failed to create embedding HTTP client: {e}"))?;
-            let provider = acteon_embedding::HttpEmbeddingProvider::with_client(
-                embedding_config,
-                embedding_client,
-            );
-            let bridge_config = acteon_embedding::EmbeddingBridgeConfig {
-                topic_cache_capacity: config.embedding.topic_cache_capacity,
-                topic_cache_ttl_seconds: config.embedding.topic_cache_ttl_seconds,
-                text_cache_capacity: config.embedding.text_cache_capacity,
-                text_cache_ttl_seconds: config.embedding.text_cache_ttl_seconds,
-                fail_open: config.embedding.fail_open,
-            };
-            let bridge = Arc::new(acteon_embedding::EmbeddingBridge::new(
-                Arc::new(provider),
-                bridge_config,
-            ));
-            builder = builder.embedding_support(
-                Arc::clone(&bridge) as Arc<dyn acteon_rules::EmbeddingEvalSupport>
-            );
-            info!(
-                model = %config.embedding.model,
-                fail_open = config.embedding.fail_open,
-                "embedding provider enabled for semantic routing"
-            );
-            Some(bridge)
-        } else {
-            None
-        };
-
-    // Wire WASM plugin runtime if enabled.
-    if config.wasm.enabled {
-        let wasm_runtime_config = acteon_wasm_runtime::config::WasmRuntimeConfig {
-            enabled: true,
-            plugin_dir: config.wasm.plugin_dir.clone(),
-            default_memory_limit_bytes: config.wasm.default_memory_limit_bytes,
-            default_timeout_ms: config.wasm.default_timeout_ms,
-        };
-        let registry = acteon_wasm_runtime::WasmPluginRegistry::new(wasm_runtime_config)
-            .map_err(|e| format!("failed to create WASM runtime: {e}"))?;
-
-        // Load plugins from the configured directory.
-        let loaded = registry
-            .load_plugin_dir()
-            .map_err(|e| format!("failed to load WASM plugins: {e}"))?;
-
-        let shared = acteon_wasm_runtime::SharedWasmRegistry::new(registry);
-        builder = builder.wasm_runtime(Arc::new(shared));
-        info!(
-            count = loaded,
-            dir = config.wasm.plugin_dir.as_deref().unwrap_or("(none)"),
-            "WASM plugin runtime enabled"
-        );
+    let api_key = require_decrypt(&config.llm_guardrail.api_key, master_key)?;
+    let mut llm_config = acteon_llm::LlmGuardrailConfig::new(
+        &config.llm_guardrail.endpoint,
+        &config.llm_guardrail.model,
+        api_key,
+    );
+    if let Some(timeout) = config.llm_guardrail.timeout_seconds {
+        llm_config = llm_config.with_timeout(timeout);
     }
+    if let Some(temp) = config.llm_guardrail.temperature {
+        llm_config = llm_config.with_temperature(temp);
+    }
+    if let Some(max) = config.llm_guardrail.max_tokens {
+        llm_config = llm_config.with_max_tokens(max);
+    }
+    let llm_client = http_builder()?
+        .timeout(Duration::from_secs(llm_config.timeout_seconds))
+        .build()
+        .map_err(|e| format!("failed to create LLM HTTP client: {e}"))?;
+    let evaluator = acteon_llm::HttpLlmEvaluator::with_client(llm_config, llm_client);
+    builder = builder
+        .llm_evaluator(Arc::new(evaluator))
+        .llm_policy(&config.llm_guardrail.policy)
+        .llm_policies(config.llm_guardrail.policies.clone())
+        .llm_fail_open(config.llm_guardrail.fail_open);
+    info!(
+        model = %config.llm_guardrail.model,
+        fail_open = config.llm_guardrail.fail_open,
+        "LLM guardrail enabled"
+    );
+    Ok(builder)
+}
 
-    // Wire compliance configuration.
-    if config.compliance.is_active() {
-        let compliance = config.compliance.to_compliance_config();
+fn wire_embedding_provider<F>(
+    mut builder: GatewayBuilder,
+    config: &ActeonConfig,
+    master_key: Option<&MasterKey>,
+    http_builder: &F,
+) -> Result<WiredGatewayExtensions, Box<dyn std::error::Error>>
+where
+    F: Fn() -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError>,
+{
+    if !config.embedding.enabled {
+        return Ok(WiredGatewayExtensions {
+            builder,
+            embedding_bridge: None,
+        });
+    }
+    let api_key = require_decrypt(&config.embedding.api_key, master_key)?;
+    let embedding_config = acteon_embedding::EmbeddingConfig {
+        endpoint: config.embedding.endpoint.clone(),
+        model: config.embedding.model.clone(),
+        api_key,
+        timeout_seconds: config.embedding.timeout_seconds,
+    };
+    let embedding_client = http_builder()?
+        .timeout(Duration::from_secs(embedding_config.timeout_seconds))
+        .build()
+        .map_err(|e| format!("failed to create embedding HTTP client: {e}"))?;
+    let provider =
+        acteon_embedding::HttpEmbeddingProvider::with_client(embedding_config, embedding_client);
+    let bridge_config = acteon_embedding::EmbeddingBridgeConfig {
+        topic_cache_capacity: config.embedding.topic_cache_capacity,
+        topic_cache_ttl_seconds: config.embedding.topic_cache_ttl_seconds,
+        text_cache_capacity: config.embedding.text_cache_capacity,
+        text_cache_ttl_seconds: config.embedding.text_cache_ttl_seconds,
+        fail_open: config.embedding.fail_open,
+    };
+    let bridge = Arc::new(acteon_embedding::EmbeddingBridge::new(
+        Arc::new(provider),
+        bridge_config,
+    ));
+    builder = builder
+        .embedding_support(Arc::clone(&bridge) as Arc<dyn acteon_rules::EmbeddingEvalSupport>);
+    info!(
+        model = %config.embedding.model,
+        fail_open = config.embedding.fail_open,
+        "embedding provider enabled for semantic routing"
+    );
+    Ok(WiredGatewayExtensions {
+        builder,
+        embedding_bridge: Some(bridge),
+    })
+}
 
-        // Validate backend compatibility: hash chaining requires a backend
-        // that supports atomic sequence number uniqueness for optimistic
-        // concurrency in multi-replica deployments. Postgres (UNIQUE
-        // constraint), DynamoDB (conditional writes), and memory (dev/test)
-        // are supported; ClickHouse and Elasticsearch lack synchronous
-        // unique constraints.
-        if compliance.hash_chain {
-            let backend = config.audit.backend.as_str();
-            match backend {
-                "postgres" | "memory" | "dynamodb" => {}
-                other => {
-                    return Err(format!(
-                        "compliance hash_chain requires the 'postgres' or 'dynamodb' \
-                         audit backend for multi-replica correctness, but the \
-                         configured backend is '{other}'. ClickHouse and Elasticsearch \
-                         do not support synchronous unique constraints needed for \
-                         hash chain integrity. Either switch to 'postgres'/'dynamodb' \
-                         or disable hash_chain in [compliance]."
-                    )
-                    .into());
-                }
+fn wire_wasm_runtime(
+    mut builder: GatewayBuilder,
+    config: &ActeonConfig,
+) -> Result<GatewayBuilder, Box<dyn std::error::Error>> {
+    if !config.wasm.enabled {
+        return Ok(builder);
+    }
+    let wasm_runtime_config = acteon_wasm_runtime::config::WasmRuntimeConfig {
+        enabled: true,
+        plugin_dir: config.wasm.plugin_dir.clone(),
+        default_memory_limit_bytes: config.wasm.default_memory_limit_bytes,
+        default_timeout_ms: config.wasm.default_timeout_ms,
+    };
+    let registry = acteon_wasm_runtime::WasmPluginRegistry::new(wasm_runtime_config)
+        .map_err(|e| format!("failed to create WASM runtime: {e}"))?;
+    let loaded = registry
+        .load_plugin_dir()
+        .map_err(|e| format!("failed to load WASM plugins: {e}"))?;
+    let shared = acteon_wasm_runtime::SharedWasmRegistry::new(registry);
+    builder = builder.wasm_runtime(Arc::new(shared));
+    info!(
+        count = loaded,
+        dir = config.wasm.plugin_dir.as_deref().unwrap_or("(none)"),
+        "WASM plugin runtime enabled"
+    );
+    Ok(builder)
+}
+
+fn wire_compliance(
+    mut builder: GatewayBuilder,
+    config: &ActeonConfig,
+) -> Result<GatewayBuilder, Box<dyn std::error::Error>> {
+    if !config.compliance.is_active() {
+        return Ok(builder);
+    }
+    let compliance = config.compliance.to_compliance_config();
+    if compliance.hash_chain {
+        let backend = config.audit.backend.as_str();
+        match backend {
+            "postgres" | "memory" | "dynamodb" => {}
+            other => {
+                return Err(format!(
+                    "compliance hash_chain requires the 'postgres' or 'dynamodb' \
+                     audit backend for multi-replica correctness, but the \
+                     configured backend is '{other}'. ClickHouse and Elasticsearch \
+                     do not support synchronous unique constraints needed for \
+                     hash chain integrity. Either switch to 'postgres'/'dynamodb' \
+                     or disable hash_chain in [compliance]."
+                )
+                .into());
             }
         }
-
-        info!(
-            mode = %compliance.mode,
-            sync_audit_writes = compliance.sync_audit_writes,
-            immutable_audit = compliance.immutable_audit,
-            hash_chain = compliance.hash_chain,
-            "compliance mode enabled"
-        );
-        builder = builder.compliance_config(compliance);
     }
+    info!(
+        mode = %compliance.mode,
+        sync_audit_writes = compliance.sync_audit_writes,
+        immutable_audit = compliance.immutable_audit,
+        hash_chain = compliance.hash_chain,
+        "compliance mode enabled"
+    );
+    builder = builder.compliance_config(compliance);
+    Ok(builder)
+}
 
-    builder = wire_chain_definitions(builder, config)?;
+/// Wire approval keys, LLM guardrail, embedding provider, WASM runtime,
+/// compliance, task chains, audit store, and circuit breakers onto `builder`.
+pub(crate) fn wire_gateway_extensions<F>(
+    builder: GatewayBuilder,
+    config: &ActeonConfig,
+    master_key: Option<&MasterKey>,
+    audit_store: Option<&Arc<dyn AuditStore>>,
+    http_builder: &F,
+) -> Result<WiredGatewayExtensions, Box<dyn std::error::Error>>
+where
+    F: Fn() -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError>,
+{
+    let builder = wire_approval_keys(builder, config)?;
+    let builder = wire_llm_guardrail(builder, config, master_key, http_builder)?;
+    let WiredGatewayExtensions {
+        builder,
+        embedding_bridge,
+    } = wire_embedding_provider(builder, config, master_key, http_builder)?;
+    let builder = wire_wasm_runtime(builder, config)?;
+    let builder = wire_compliance(builder, config)?;
+    let mut builder = wire_chain_definitions(builder, config)?;
 
     if let Some(audit) = audit_store {
         builder = builder
