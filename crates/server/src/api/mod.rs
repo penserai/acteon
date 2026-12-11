@@ -155,7 +155,6 @@ pub struct AppState {
 }
 
 /// Build the Axum router with all API routes, middleware, and Swagger UI.
-#[allow(clippy::too_many_lines)]
 pub fn router(state: AppState) -> Router {
     let public = routes::public_router();
     let protected = routes::protected_router()

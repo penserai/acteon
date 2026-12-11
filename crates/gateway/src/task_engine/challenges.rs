@@ -51,7 +51,6 @@ impl TaskEngine {
     ///
     /// `ttl` defaults to [`DEFAULT_APPROVAL_TTL_MS`] and is clamped to
     /// [`MAX_APPROVAL_TTL_MS`].
-    #[allow(clippy::too_many_lines)]
     pub async fn pause_for_human(
         &self,
         scope: &TaskScope,
@@ -558,7 +557,51 @@ impl TaskEngine {
             && left.subject == right.subject
     }
 
-    #[allow(clippy::too_many_lines)]
+    async fn cas_approval_update(
+        &self,
+        key: &StateKey,
+        version: u64,
+        approval: &BusApproval,
+    ) -> Result<bool, TaskEngineError> {
+        approval.validate()?;
+        let payload = serde_json::to_string(approval)?;
+        Ok(matches!(
+            self.state
+                .compare_and_swap(key, version, &payload, None)
+                .await?,
+            CasResult::Ok
+        ))
+    }
+
+    async fn claim_pending_authorization(
+        &self,
+        scope: &TaskScope,
+        key: &StateKey,
+        approval_id: &str,
+        version: u64,
+        mut approval: BusApproval,
+        resolution: &TaskAuthorizationResolution,
+    ) -> Result<Option<BusApproval>, TaskEngineError> {
+        let now = self.clock.now();
+        if now >= approval.expires_at {
+            approval.status = BusApprovalStatus::Expired;
+            approval.decided_at = Some(now);
+            if self.cas_approval_update(key, version, &approval).await? {
+                self.remove_pending_challenge(scope, approval_id).await;
+                return Err(TaskEngineError::ChallengeExpired(approval_id.to_string()));
+            }
+            return Ok(None);
+        }
+        approval.status = BusApprovalStatus::Approving;
+        approval.authorization_resolution = Some(resolution.clone());
+        approval.decided_by = Some(resolution.subject.id().to_string());
+        approval.decided_at = Some(now);
+        if self.cas_approval_update(key, version, &approval).await? {
+            return Ok(Some(approval));
+        }
+        Ok(None)
+    }
+
     async fn claim_authorization_resolution(
         &self,
         scope: &TaskScope,
@@ -580,36 +623,18 @@ impl TaskEngine {
             Self::validate_authorization_approval(scope, task_id, approval_id, &approval)?;
             match approval.status {
                 BusApprovalStatus::Pending => {
-                    let now = self.clock.now();
-                    if now >= approval.expires_at {
-                        approval.status = BusApprovalStatus::Expired;
-                        approval.decided_at = Some(now);
-                        approval.validate()?;
-                        let payload = serde_json::to_string(&approval)?;
-                        if matches!(
-                            self.state
-                                .compare_and_swap(&key, version, &payload, None)
-                                .await?,
-                            CasResult::Ok
-                        ) {
-                            self.remove_pending_challenge(scope, approval_id).await;
-                            return Err(TaskEngineError::ChallengeExpired(approval_id.to_string()));
-                        }
-                        continue;
-                    }
-                    approval.status = BusApprovalStatus::Approving;
-                    approval.authorization_resolution = Some(resolution.clone());
-                    approval.decided_by = Some(resolution.subject.id().to_string());
-                    approval.decided_at = Some(now);
-                    approval.validate()?;
-                    let payload = serde_json::to_string(&approval)?;
-                    if matches!(
-                        self.state
-                            .compare_and_swap(&key, version, &payload, None)
-                            .await?,
-                        CasResult::Ok
-                    ) {
-                        return Ok(approval);
+                    if let Some(claimed) = self
+                        .claim_pending_authorization(
+                            scope,
+                            &key,
+                            approval_id,
+                            version,
+                            approval,
+                            resolution,
+                        )
+                        .await?
+                    {
+                        return Ok(claimed);
                     }
                 }
                 BusApprovalStatus::Approving | BusApprovalStatus::Approved => {
@@ -623,25 +648,15 @@ impl TaskEngine {
                             approval_id.to_string(),
                         ));
                     }
-                    if approval.status == BusApprovalStatus::Approving {
-                        let now = self.clock.now();
+                    if approval.status == BusApprovalStatus::Approving && claimed != resolution {
                         // The stable decision identity stays fixed, while a
                         // fresh verifier call may update its validity window.
-                        if claimed != resolution {
-                            approval.authorization_resolution = Some(resolution.clone());
-                            approval.decided_at = Some(now);
-                            approval.validate()?;
-                            let payload = serde_json::to_string(&approval)?;
-                            if matches!(
-                                self.state
-                                    .compare_and_swap(&key, version, &payload, None)
-                                    .await?,
-                                CasResult::Ok
-                            ) {
-                                return Ok(approval);
-                            }
-                            continue;
+                        approval.authorization_resolution = Some(resolution.clone());
+                        approval.decided_at = Some(self.clock.now());
+                        if self.cas_approval_update(&key, version, &approval).await? {
+                            return Ok(approval);
                         }
+                        continue;
                     }
                     return Ok(approval);
                 }
