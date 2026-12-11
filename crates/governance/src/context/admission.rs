@@ -92,10 +92,6 @@ impl TrustedContextStore {
         self.capture_idempotent_inner(request, Some(representation), Vec::new())
             .await
     }
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one recoverable immutable root acceptance protocol"
-    )]
     pub(super) async fn capture_idempotent_inner(
         &self,
         request: IdempotentRootAdmission<'_>,
@@ -138,27 +134,14 @@ impl TrustedContextStore {
         let stored = if let Some(value) = self.store.get(&key).await? {
             value
         } else {
-            super::delegated::validate_grants(
-                &state,
-                &admission.binding.principal,
-                &admission.accepted_effects,
-                &proposed.context.delegation_grants,
-                None,
-                now_ms,
-            )?;
-            crate::permit::validate_root_admission_represented(
+            validate_root_admission_checks(
                 &state,
                 &admission,
                 permits,
-                &proposed.limits,
-                now_ms,
-                proposed.context.representation.as_ref(),
-            )?;
-            crate::credential::validate_root(
-                &state,
-                &admission,
                 &credential,
                 &proposed.limits,
+                proposed.context.representation.as_ref(),
+                &proposed.context.delegation_grants,
                 now_ms,
             )?;
             if self.store.check_and_set(&key, &encoded, None).await? {
@@ -180,27 +163,14 @@ impl TrustedContextStore {
         admission.handle = record.handle.clone();
         admission.binding.execution_id = record.execution_id;
         admission.deadline_ms = record.deadline_ms;
-        crate::permit::validate_root_admission_represented(
+        validate_root_admission_checks(
             &state,
             &admission,
             permits,
-            &original.limits,
-            now_ms,
-            original.context.representation.as_ref(),
-        )?;
-        crate::credential::validate_root(
-            &state,
-            &admission,
             &credential,
             &original.limits,
-            now_ms,
-        )?;
-        super::delegated::validate_grants(
-            &state,
-            &record.principal,
-            &record.accepted_effects,
+            original.context.representation.as_ref(),
             &record.delegation_grants,
-            None,
             now_ms,
         )?;
         self.restore_admitted_context(admission, record, credential, original.limits, clock)
@@ -391,4 +361,35 @@ impl TrustedContextStore {
         }
         Ok(record)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_root_admission_checks(
+    state: &crate::CoordinatorSnapshot,
+    admission: &RootContextAdmission,
+    permits: &[PermitReference],
+    credential: &CredentialReference,
+    limits: &RootBudgetLimits,
+    representation: Option<&crate::workforce::RepresentationBinding>,
+    delegation_grants: &[crate::delegation_policy::DelegationGrantReference],
+    now_ms: i64,
+) -> Result<(), ContextError> {
+    super::delegated::validate_grants(
+        state,
+        &admission.binding.principal,
+        &admission.accepted_effects,
+        delegation_grants,
+        None,
+        now_ms,
+    )?;
+    crate::permit::validate_root_admission_represented(
+        state,
+        admission,
+        permits,
+        limits,
+        now_ms,
+        representation,
+    )?;
+    crate::credential::validate_root(state, admission, credential, limits, now_ms)?;
+    Ok(())
 }

@@ -114,11 +114,24 @@ impl Gateway {
         );
 
         if let Some(next_idx) = next_step_idx {
-            self.advance_to_next_step(ctx, chain_state, &step_result, next_idx)
-                .await
+            self.advance_to_next_step(
+                ctx,
+                chain_state,
+                &step_result,
+                next_idx,
+                "chain_step_completed",
+                true,
+            )
+            .await
         } else {
-            self.complete_chain_after_step(ctx, chain_state, &step_result)
-                .await
+            self.complete_chain_after_step(
+                ctx,
+                chain_state,
+                &step_result,
+                "chain_step_completed",
+                true,
+            )
+            .await
         }
     }
 
@@ -128,6 +141,8 @@ impl Gateway {
         chain_state: &mut ChainState,
         step_result: &StepResult,
         next_idx: usize,
+        audit_outcome: &str,
+        step_success: bool,
     ) -> Result<(), GatewayError> {
         // Advance to the next step (may be non-sequential for branching).
         chain_state.current_step = next_idx;
@@ -143,12 +158,11 @@ impl Gateway {
         self.state
             .index_chain_ready(ctx.pending_key, ready_at)
             .await?;
-        // step success, more steps
         self.emit_chain_step_audit(
             chain_state,
             ctx.step_config,
             ctx.step_idx,
-            "chain_step_completed",
+            audit_outcome,
             step_result,
             ctx.step_duration,
             Some(ctx.step_payload),
@@ -161,7 +175,7 @@ impl Gateway {
                 chain_id: ctx.chain_id.to_string(),
                 step_name: ctx.step_config.name.clone(),
                 step_index: ctx.step_idx,
-                success: true,
+                success: step_success,
                 next_step: Some(ctx.chain_config.steps[next_idx].name.clone()),
             },
             namespace: ctx.namespace.to_string(),
@@ -177,6 +191,8 @@ impl Gateway {
         ctx: &StepOutcomeContext<'_>,
         chain_state: &mut ChainState,
         step_result: &StepResult,
+        audit_outcome: &str,
+        step_success: bool,
     ) -> Result<(), GatewayError> {
         // Chain completed successfully.
         chain_state.status = ChainStatus::Completed;
@@ -186,12 +202,11 @@ impl Gateway {
         self.cleanup_pending_chain(ctx.namespace, ctx.tenant, ctx.chain_id)
             .await?;
         self.metrics.increment_chains_completed();
-        // step success, chain completed
         self.emit_chain_step_audit(
             chain_state,
             ctx.step_config,
             ctx.step_idx,
-            "chain_step_completed",
+            audit_outcome,
             step_result,
             ctx.step_duration,
             Some(ctx.step_payload),
@@ -206,7 +221,7 @@ impl Gateway {
                 chain_id: ctx.chain_id.to_string(),
                 step_name: ctx.step_config.name.clone(),
                 step_index: ctx.step_idx,
-                success: true,
+                success: step_success,
                 next_step: None,
             },
             namespace: ctx.namespace.to_string(),
@@ -227,7 +242,9 @@ impl Gateway {
             action_type: Some(chain_state.chain_name.clone()),
             action_id: Some(chain_state.origin_action.id.to_string()),
         });
-        info!(chain_id = %ctx.chain_id, "chain completed successfully");
+        if step_success {
+            info!(chain_id = %ctx.chain_id, "chain completed successfully");
+        }
         Ok(())
     }
 
@@ -420,7 +437,6 @@ impl Gateway {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn handle_step_failed_skip(
         &self,
         ctx: &StepOutcomeContext<'_>,
@@ -440,96 +456,25 @@ impl Gateway {
         );
 
         if let Some(next_idx) = next_step_idx {
-            chain_state.current_step = next_idx;
-            chain_state.updated_at = ctx.now;
-            chain_state
-                .execution_path
-                .push(ctx.chain_config.steps[next_idx].name.clone());
-            self.persist_chain_state(ctx.chain_key, chain_state, None)
-                .await?;
-            let ready_at = ctx.chain_config.steps[next_idx]
-                .delay_seconds
-                .map_or(0, |d| ctx.now.timestamp_millis() + (d.cast_signed() * 1000));
-            self.state
-                .index_chain_ready(ctx.pending_key, ready_at)
-                .await?;
-            // step failed, Skip, more steps
-            self.emit_chain_step_audit(
+            self.advance_to_next_step(
+                ctx,
                 chain_state,
-                ctx.step_config,
-                ctx.step_idx,
-                "chain_step_skipped",
                 &skip_result,
-                ctx.step_duration,
-                Some(ctx.step_payload),
+                next_idx,
+                "chain_step_skipped",
+                false,
             )
-            .await;
-            self.emit_stream_event(StreamEvent {
-                id: uuid::Uuid::now_v7().to_string(),
-                timestamp: self.clock.now(),
-                event_type: StreamEventType::ChainStepCompleted {
-                    chain_id: ctx.chain_id.to_string(),
-                    step_name: ctx.step_config.name.clone(),
-                    step_index: ctx.step_idx,
-                    success: false,
-                    next_step: Some(ctx.chain_config.steps[next_idx].name.clone()),
-                },
-                namespace: ctx.namespace.to_string(),
-                tenant: ctx.tenant.to_string(),
-                action_type: Some(chain_step_action_type(ctx.step_config)),
-                action_id: Some(chain_state.origin_action.id.to_string()),
-            });
+            .await
         } else {
-            chain_state.status = ChainStatus::Completed;
-            chain_state.updated_at = ctx.now;
-            self.persist_chain_state(ctx.chain_key, chain_state, self.completed_chain_ttl)
-                .await?;
-            self.cleanup_pending_chain(ctx.namespace, ctx.tenant, ctx.chain_id)
-                .await?;
-            self.metrics.increment_chains_completed();
-            // step failed, Skip, chain completed
-            self.emit_chain_step_audit(
+            self.complete_chain_after_step(
+                ctx,
                 chain_state,
-                ctx.step_config,
-                ctx.step_idx,
-                "chain_step_skipped",
                 &skip_result,
-                ctx.step_duration,
-                Some(ctx.step_payload),
+                "chain_step_skipped",
+                false,
             )
-            .await;
-            self.emit_chain_terminal_audit(chain_state, "chain_completed")
-                .await;
-            self.emit_stream_event(StreamEvent {
-                id: uuid::Uuid::now_v7().to_string(),
-                timestamp: self.clock.now(),
-                event_type: StreamEventType::ChainStepCompleted {
-                    chain_id: ctx.chain_id.to_string(),
-                    step_name: ctx.step_config.name.clone(),
-                    step_index: ctx.step_idx,
-                    success: false,
-                    next_step: None,
-                },
-                namespace: ctx.namespace.to_string(),
-                tenant: ctx.tenant.to_string(),
-                action_type: Some(chain_step_action_type(ctx.step_config)),
-                action_id: Some(chain_state.origin_action.id.to_string()),
-            });
-            self.emit_stream_event(StreamEvent {
-                id: uuid::Uuid::now_v7().to_string(),
-                timestamp: self.clock.now(),
-                event_type: StreamEventType::ChainCompleted {
-                    chain_id: ctx.chain_id.to_string(),
-                    status: "completed".to_string(),
-                    execution_path: chain_state.execution_path.clone(),
-                },
-                namespace: ctx.namespace.to_string(),
-                tenant: ctx.tenant.to_string(),
-                action_type: Some(chain_state.chain_name.clone()),
-                action_id: Some(chain_state.origin_action.id.to_string()),
-            });
+            .await
         }
-        Ok(())
     }
 
     async fn handle_step_failed_dlq(
