@@ -362,7 +362,6 @@ impl AuditStore for ClickHouseAuditStore {
         Ok(rows.into_iter().next().map(Into::into))
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn query(&self, query: &AuditQuery) -> Result<AuditPage, AuditError> {
         let limit = query.effective_limit();
         let (mut where_clause, binds) = build_where_clause(query);
@@ -374,34 +373,11 @@ impl AuditStore for ClickHouseAuditStore {
             .transpose()?;
 
         if let Some(ref cursor) = cursor {
-            let prefix = if where_clause.is_empty() {
-                "WHERE"
-            } else {
-                "AND"
-            };
-            match cursor.kind {
-                CursorKind::Ts => {
-                    if query.sort_by_sequence_asc {
-                        return Err(AuditError::Serialization(
-                            "cursor kind 'ts' does not match sort_by_sequence_asc=true".into(),
-                        ));
-                    }
-                    let ts = cursor.dispatched_at_ms.unwrap_or(0);
-                    // For the cursor we still interpolate the numeric TS
-                    // but bind the ID.
-                    where_clause =
-                        format!("{where_clause} {prefix} (dispatched_at, id) < ({ts}, ?)");
-                }
-                CursorKind::Seq => {
-                    if !query.sort_by_sequence_asc {
-                        return Err(AuditError::Serialization(
-                            "cursor kind 'seq' requires sort_by_sequence_asc=true".into(),
-                        ));
-                    }
-                    let seq = cursor.sequence_number.unwrap_or(0);
-                    where_clause = format!("{where_clause} {prefix} sequence_number > {seq}");
-                }
-            }
+            append_clickhouse_cursor_predicate(
+                &mut where_clause,
+                cursor,
+                query.sort_by_sequence_asc,
+            )?;
         }
 
         // Count query — only on the offset path. Cursor pagination skips
@@ -464,20 +440,7 @@ impl AuditStore for ClickHouseAuditStore {
         }
 
         let next_cursor = if has_more {
-            records
-                .last()
-                .map(|rec| {
-                    if query.sort_by_sequence_asc {
-                        AuditCursor::from_sequence(rec.sequence_number.unwrap_or(0), rec.id.clone())
-                    } else {
-                        AuditCursor::from_timestamp(
-                            rec.dispatched_at.timestamp_millis(),
-                            rec.id.clone(),
-                        )
-                    }
-                })
-                .map(|c| c.encode())
-                .transpose()?
+            encode_clickhouse_next_cursor(&records, query.sort_by_sequence_asc)?
         } else {
             None
         };
@@ -532,6 +495,58 @@ impl AuditStore for ClickHouseAuditStore {
             self.table.clone(),
         )))
     }
+}
+
+fn append_clickhouse_cursor_predicate(
+    where_clause: &mut String,
+    cursor: &AuditCursor,
+    sort_by_sequence_asc: bool,
+) -> Result<(), AuditError> {
+    let prefix = if where_clause.is_empty() {
+        "WHERE"
+    } else {
+        "AND"
+    };
+    match cursor.kind {
+        CursorKind::Ts => {
+            if sort_by_sequence_asc {
+                return Err(AuditError::Serialization(
+                    "cursor kind 'ts' does not match sort_by_sequence_asc=true".into(),
+                ));
+            }
+            let ts = cursor.dispatched_at_ms.unwrap_or(0);
+            // For the cursor we still interpolate the numeric TS
+            // but bind the ID.
+            *where_clause = format!("{where_clause} {prefix} (dispatched_at, id) < ({ts}, ?)");
+        }
+        CursorKind::Seq => {
+            if !sort_by_sequence_asc {
+                return Err(AuditError::Serialization(
+                    "cursor kind 'seq' requires sort_by_sequence_asc=true".into(),
+                ));
+            }
+            let seq = cursor.sequence_number.unwrap_or(0);
+            *where_clause = format!("{where_clause} {prefix} sequence_number > {seq}");
+        }
+    }
+    Ok(())
+}
+
+fn encode_clickhouse_next_cursor(
+    records: &[AuditRecord],
+    sort_by_sequence_asc: bool,
+) -> Result<Option<String>, AuditError> {
+    records
+        .last()
+        .map(|rec| {
+            if sort_by_sequence_asc {
+                AuditCursor::from_sequence(rec.sequence_number.unwrap_or(0), rec.id.clone())
+            } else {
+                AuditCursor::from_timestamp(rec.dispatched_at.timestamp_millis(), rec.id.clone())
+            }
+        })
+        .map(|c| c.encode())
+        .transpose()
 }
 
 #[cfg(test)]

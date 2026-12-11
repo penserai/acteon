@@ -330,7 +330,6 @@ async fn ensure_conversation_events_topic(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn register_conversation(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -349,57 +348,10 @@ pub async fn register_conversation(
         ) {
             return resp;
         }
-        if let Err(resp) = validate_user_labels(&req.labels) {
-            return resp;
-        }
-        let mut conv =
-            acteon_core::Conversation::new(&req.conversation_id, &req.namespace, &req.tenant);
-        conv.title = req.title.clone();
-        conv.participants = req.participants.clone();
-        conv.events_topic = req.events_topic.clone();
-        conv.labels = req.labels.clone();
-        if let Err(e) = conv.validate() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response();
-        }
-        // Validate any caller-supplied `events_topic` override before
-        // we touch state or Kafka. Fail-closed: an unparseable name
-        // (zero or too many dots, no namespace.tenant prefix) MUST
-        // be rejected. The earlier `if let Ok(...) && ...` form
-        // silently *accepted* unparseable names, which let a tenant
-        // produce to arbitrary topics — fixed here.
-        if let Some(override_topic) = req.events_topic.as_deref() {
-            match parse_kafka_name(override_topic) {
-                Ok((topic_ns, topic_t, _)) => {
-                    if topic_ns != conv.namespace || topic_t != conv.tenant {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(ErrorResponse {
-                                error: format!(
-                                    "events topic {override_topic} crosses tenants: must be under {}.{}",
-                                    conv.namespace, conv.tenant
-                                ),
-                            }),
-                        )
-                            .into_response();
-                    }
-                }
-                Err(msg) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!("events topic '{override_topic}' is invalid: {msg}"),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
-        }
+        let conv = match build_and_validate_conversation(&req) {
+            Ok(conv) => conv,
+            Err(resp) => return resp,
+        };
         let events_topic = conv.effective_events_topic();
         if let Err(resp) =
             ensure_conversation_events_topic(&state, &conv.namespace, &conv.tenant, &events_topic)
@@ -407,48 +359,8 @@ pub async fn register_conversation(
         {
             return resp;
         }
-        let key = StateKey::new(
-            conv.namespace.clone(),
-            conv.tenant.clone(),
-            KeyKind::BusConversation,
-            conv.id(),
-        );
-        let payload = match serde_json::to_string(&conv) {
-            Ok(s) => s,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
-        };
-        let gw = state.gateway.as_ref();
-        match gw.state_store().check_and_set(&key, &payload, None).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        error: format!(
-                            "conversation {}.{}.{} already registered",
-                            conv.namespace, conv.tenant, conv.conversation_id
-                        ),
-                    }),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
+        if let Err(resp) = persist_registered_conversation(&state, &conv).await {
+            return resp;
         }
         (StatusCode::CREATED, Json(conversation_to_response(&conv))).into_response()
     }
@@ -456,6 +368,107 @@ pub async fn register_conversation(
     {
         let _ = (state, req);
         service_unavailable("bus feature not compiled")
+    }
+}
+
+#[cfg(feature = "bus")]
+fn build_and_validate_conversation(
+    req: &CreateConversationRequest,
+) -> Result<acteon_core::Conversation, axum::response::Response> {
+    validate_user_labels(&req.labels)?;
+    let mut conv =
+        acteon_core::Conversation::new(&req.conversation_id, &req.namespace, &req.tenant);
+    conv.title.clone_from(&req.title);
+    conv.participants.clone_from(&req.participants);
+    conv.events_topic.clone_from(&req.events_topic);
+    conv.labels.clone_from(&req.labels);
+    conv.validate().map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()
+    })?;
+    // Validate any caller-supplied `events_topic` override before
+    // we touch state or Kafka. Fail-closed: an unparseable name
+    // (zero or too many dots, no namespace.tenant prefix) MUST
+    // be rejected.
+    if let Some(override_topic) = req.events_topic.as_deref() {
+        match parse_kafka_name(override_topic) {
+            Ok((topic_ns, topic_t, _)) if topic_ns != conv.namespace || topic_t != conv.tenant => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "events topic {override_topic} crosses tenants: must be under {}.{}",
+                            conv.namespace, conv.tenant
+                        ),
+                    }),
+                )
+                    .into_response());
+            }
+            Ok(_) => {}
+            Err(msg) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!("events topic '{override_topic}' is invalid: {msg}"),
+                    }),
+                )
+                    .into_response());
+            }
+        }
+    }
+    Ok(conv)
+}
+
+#[cfg(feature = "bus")]
+async fn persist_registered_conversation(
+    state: &AppState,
+    conv: &acteon_core::Conversation,
+) -> Result<(), axum::response::Response> {
+    let key = StateKey::new(
+        conv.namespace.clone(),
+        conv.tenant.clone(),
+        KeyKind::BusConversation,
+        conv.id(),
+    );
+    let payload = serde_json::to_string(conv).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()
+    })?;
+    match state
+        .gateway
+        .as_ref()
+        .state_store()
+        .check_and_set(&key, &payload, None)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: format!(
+                    "conversation {}.{}.{} already registered",
+                    conv.namespace, conv.tenant, conv.conversation_id
+                ),
+            }),
+        )
+            .into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()),
     }
 }
 
