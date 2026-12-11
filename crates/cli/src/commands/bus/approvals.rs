@@ -67,7 +67,6 @@ impl From<ApprovalStatusKind> for BusApprovalStatus {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn run(
     ops: &OpsClient,
     args: &ApprovalsArgs,
@@ -77,31 +76,7 @@ pub async fn run(
         ApprovalsCommand::List {
             status,
             conversation_id,
-        } => {
-            let params = ListBusApprovalsParams {
-                status: status.clone().map(BusApprovalStatus::from),
-                conversation_id: conversation_id.clone(),
-            };
-            let resp = ops.client().list_bus_approvals(&params).await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
-                OutputFormat::Text => {
-                    info!(count = resp.count, "Bus approvals");
-                    for a in &resp.approvals {
-                        info!(
-                            approval_id = %a.approval_id,
-                            kind = ?a.kind,
-                            status = ?a.status,
-                            envelope_kind = %a.envelope_kind,
-                            conversation_id = a.conversation_id.as_deref().unwrap_or("-"),
-                            task_id = a.task_id.as_deref().unwrap_or("-"),
-                            expires_at = %a.expires_at,
-                            "Approval"
-                        );
-                    }
-                }
-            }
-        }
+        } => run_list(ops, status.clone(), conversation_id.as_deref(), format).await?,
         ApprovalsCommand::Get { approval_id } => {
             let a = ops.client().get_bus_approval(approval_id).await?;
             info!("{}", serde_json::to_string_pretty(&a)?);
@@ -111,29 +86,14 @@ pub async fn run(
             decided_by,
             decision_note,
         } => {
-            let req = BusApprovalDecisionRequest {
-                decided_by: decided_by.clone(),
-                decision_note: decision_note.clone(),
-            };
-            let resp = ops.client().approve_bus_approval(approval_id, &req).await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
-                OutputFormat::Text => {
-                    info!(
-                        approval_id = %resp.approval.approval_id,
-                        status = ?resp.approval.status,
-                        "Approval approved"
-                    );
-                    if let Some(receipt) = &resp.receipt {
-                        info!(
-                            call_id = %receipt.call_id,
-                            partition = receipt.partition,
-                            offset = receipt.offset,
-                            "Produced envelope"
-                        );
-                    }
-                }
-            }
+            run_approve(
+                ops,
+                approval_id,
+                decided_by,
+                decision_note.as_deref(),
+                format,
+            )
+            .await?;
         }
         ApprovalsCommand::Reject {
             approval_id,
@@ -152,6 +112,71 @@ pub async fn run(
                     status = ?resp.approval.status,
                     "Approval rejected"
                 ),
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_list(
+    ops: &OpsClient,
+    status: Option<ApprovalStatusKind>,
+    conversation_id: Option<&str>,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let params = ListBusApprovalsParams {
+        status: status.map(BusApprovalStatus::from),
+        conversation_id: conversation_id.map(str::to_owned),
+    };
+    let resp = ops.client().list_bus_approvals(&params).await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
+        OutputFormat::Text => {
+            info!(count = resp.count, "Bus approvals");
+            for a in &resp.approvals {
+                info!(
+                    approval_id = %a.approval_id,
+                    kind = ?a.kind,
+                    status = ?a.status,
+                    envelope_kind = %a.envelope_kind,
+                    conversation_id = a.conversation_id.as_deref().unwrap_or("-"),
+                    task_id = a.task_id.as_deref().unwrap_or("-"),
+                    expires_at = %a.expires_at,
+                    "Approval"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_approve(
+    ops: &OpsClient,
+    approval_id: &str,
+    decided_by: &str,
+    decision_note: Option<&str>,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let req = BusApprovalDecisionRequest {
+        decided_by: decided_by.to_owned(),
+        decision_note: decision_note.map(str::to_owned),
+    };
+    let resp = ops.client().approve_bus_approval(approval_id, &req).await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
+        OutputFormat::Text => {
+            info!(
+                approval_id = %resp.approval.approval_id,
+                status = ?resp.approval.status,
+                "Approval approved"
+            );
+            if let Some(receipt) = &resp.receipt {
+                info!(
+                    call_id = %receipt.call_id,
+                    partition = receipt.partition,
+                    offset = receipt.offset,
+                    "Produced envelope"
+                );
             }
         }
     }

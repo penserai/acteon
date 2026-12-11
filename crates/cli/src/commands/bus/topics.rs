@@ -60,33 +60,11 @@ pub enum TopicsCommand {
     },
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn run(ops: &OpsClient, args: &TopicsArgs, format: &OutputFormat) -> anyhow::Result<()> {
     match &args.command {
-        TopicsCommand::List {} => {
-            let filter = BusTopicFilter {};
-            let resp = ops.client().list_bus_topics(&filter).await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
-                OutputFormat::Text => {
-                    info!(count = resp.count, "Bus topics");
-                    for t in &resp.topics {
-                        info!(
-                            name = %t.name,
-                            namespace = %t.namespace,
-                            tenant = %t.tenant,
-                            kafka = %t.kafka_name,
-                            partitions = t.partitions,
-                            replication_factor = t.replication_factor,
-                            "Topic"
-                        );
-                    }
-                }
-            }
-        }
+        TopicsCommand::List {} => run_list(ops, format).await?,
         TopicsCommand::Create {
             name,
-
             partitions,
             replication_factor,
             retention_ms,
@@ -95,7 +73,6 @@ pub async fn run(ops: &OpsClient, args: &TopicsArgs, format: &OutputFormat) -> a
         } => {
             let req = CreateBusTopic {
                 name: name.clone(),
-
                 partitions: *partitions,
                 replication_factor: *replication_factor,
                 retention_ms: *retention_ms,
@@ -119,33 +96,76 @@ pub async fn run(ops: &OpsClient, args: &TopicsArgs, format: &OutputFormat) -> a
         }
         TopicsCommand::Publish {
             topic,
-
             name,
             key,
             payload,
             headers,
         } => {
-            let payload = parse_json_arg(payload)?;
-            let msg = PublishBusMessage {
-                topic: topic.clone(),
-
-                name: name.clone(),
-                key: key.clone(),
+            run_publish(
+                ops,
+                topic.as_deref(),
+                name.as_deref(),
+                key.as_deref(),
                 payload,
-                headers: headers.iter().cloned().collect(),
-            };
-            let receipt = ops.client().publish_message(&msg).await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&receipt)?),
-                OutputFormat::Text => info!(
-                    topic = %receipt.topic,
-                    partition = receipt.partition,
-                    offset = receipt.offset,
-                    produced_at = %receipt.produced_at,
-                    "Message published"
-                ),
+                headers,
+                format,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_list(ops: &OpsClient, format: &OutputFormat) -> anyhow::Result<()> {
+    let filter = BusTopicFilter {};
+    let resp = ops.client().list_bus_topics(&filter).await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
+        OutputFormat::Text => {
+            info!(count = resp.count, "Bus topics");
+            for t in &resp.topics {
+                info!(
+                    name = %t.name,
+                    namespace = %t.namespace,
+                    tenant = %t.tenant,
+                    kafka = %t.kafka_name,
+                    partitions = t.partitions,
+                    replication_factor = t.replication_factor,
+                    "Topic"
+                );
             }
         }
+    }
+    Ok(())
+}
+
+async fn run_publish(
+    ops: &OpsClient,
+    topic: Option<&str>,
+    name: Option<&str>,
+    key: Option<&str>,
+    payload: &str,
+    headers: &[(String, String)],
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let payload = parse_json_arg(payload)?;
+    let msg = PublishBusMessage {
+        topic: topic.map(str::to_owned),
+        name: name.map(str::to_owned),
+        key: key.map(str::to_owned),
+        payload,
+        headers: headers.iter().cloned().collect(),
+    };
+    let receipt = ops.client().publish_message(&msg).await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&receipt)?),
+        OutputFormat::Text => info!(
+            topic = %receipt.topic,
+            partition = receipt.partition,
+            offset = receipt.offset,
+            produced_at = %receipt.produced_at,
+            "Message published"
+        ),
     }
     Ok(())
 }
