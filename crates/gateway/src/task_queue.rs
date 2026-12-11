@@ -744,7 +744,128 @@ impl Gateway {
             .await
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Repair the ready-index entry for a chain that has already transitioned
+    /// back to `Running` (e.g. a prior worker handoff saved the next step but
+    /// failed before publishing its ready index).
+    async fn repair_running_chain_ready_index(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_state: &acteon_core::ChainState,
+    ) -> Result<(), GatewayError> {
+        let config = self.execution_config(chain_state).await?.ok_or_else(|| {
+            GatewayError::ChainError("chain configuration missing during handoff repair".into())
+        })?;
+        let step = config.steps.get(chain_state.current_step).ok_or_else(|| {
+            GatewayError::ChainError("invalid chain step during handoff repair".into())
+        })?;
+        let delay = i64::try_from(step.delay_seconds.unwrap_or(0))
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000);
+        let ready_at = chain_state
+            .updated_at
+            .timestamp_millis()
+            .saturating_add(delay);
+        let pending = StateKey::new(namespace, tenant, KeyKind::PendingChains, chain_id);
+        self.state.index_chain_ready(&pending, ready_at).await?;
+        Ok(())
+    }
+
+    /// Apply a settled worker task outcome to the waiting chain step, recording
+    /// execution history and advancing or failing the step.
+    async fn apply_worker_step_outcome(
+        &self,
+        task: &WorkerTask,
+        chain_id: &str,
+        step_idx: usize,
+        chain_config: &acteon_core::ChainConfig,
+        chain_state: &mut acteon_core::ChainState,
+        outcome: Result<serde_json::Value, String>,
+    ) -> Result<(), GatewayError> {
+        let namespace = task.namespace.as_str();
+        let tenant = task.tenant.as_str();
+        let step_config = chain_config.steps[step_idx].clone();
+        let step_index_map = chain_config.step_index_map();
+
+        chain_state.wait_state = None;
+        chain_state.status = ChainStatus::Running;
+
+        let chain_key = StateKey::new(namespace, tenant, KeyKind::Chain, chain_id);
+        let pending_key = StateKey::new(namespace, tenant, KeyKind::PendingChains, chain_id);
+        let now = self.clock.now();
+
+        match outcome {
+            Ok(result_value) => {
+                self.append_execution_history(
+                    namespace,
+                    tenant,
+                    chain_id,
+                    ExecutionEventType::TaskCompleted {
+                        step_name: step_config.name.clone(),
+                        task_id: task.task_id.clone(),
+                        attempt: task.attempt,
+                    },
+                    None,
+                )
+                .await;
+                let step_result = StepResult::new(
+                    step_config.name.clone(),
+                    true,
+                    Some(result_value),
+                    None,
+                    now,
+                );
+                self.complete_wait_step(
+                    namespace,
+                    tenant,
+                    chain_id,
+                    &chain_key,
+                    &pending_key,
+                    chain_config,
+                    chain_state,
+                    step_idx,
+                    &step_config,
+                    step_result,
+                    &step_index_map,
+                    "chain_step_completed",
+                )
+                .await
+            }
+            Err(error) => {
+                self.append_execution_history(
+                    namespace,
+                    tenant,
+                    chain_id,
+                    ExecutionEventType::TaskFailed {
+                        step_name: step_config.name.clone(),
+                        task_id: task.task_id.clone(),
+                        attempt: task.attempt,
+                        error: error.clone(),
+                    },
+                    None,
+                )
+                .await;
+                let step_result =
+                    StepResult::new(step_config.name.clone(), false, None, Some(error), now);
+                self.fail_wait_step(
+                    namespace,
+                    tenant,
+                    chain_id,
+                    &chain_key,
+                    &pending_key,
+                    chain_config,
+                    chain_state,
+                    step_idx,
+                    &step_config,
+                    step_result,
+                    &step_index_map,
+                )
+                .await
+            }
+        }
+    }
+
     async fn resume_chain_worker_step_inner(
         &self,
         task: &WorkerTask,
@@ -782,28 +903,14 @@ impl Gateway {
                     task_id = %task.task_id,
                     "chain no longer waiting on this task; skipping resume"
                 );
-                // The previous delivery may have saved the next step and then
-                // failed before publishing its ready index. Repair from the
-                // current receiver state without applying the old result again.
                 if chain_state.status == ChainStatus::Running {
-                    let config = self.execution_config(&chain_state).await?.ok_or_else(|| {
-                        GatewayError::ChainError(
-                            "chain configuration missing during handoff repair".into(),
-                        )
-                    })?;
-                    let step = config.steps.get(chain_state.current_step).ok_or_else(|| {
-                        GatewayError::ChainError("invalid chain step during handoff repair".into())
-                    })?;
-                    let delay = i64::try_from(step.delay_seconds.unwrap_or(0))
-                        .unwrap_or(i64::MAX)
-                        .saturating_mul(1000);
-                    let ready_at = chain_state
-                        .updated_at
-                        .timestamp_millis()
-                        .saturating_add(delay);
-                    let pending =
-                        StateKey::new(namespace, tenant, KeyKind::PendingChains, chain_id);
-                    self.state.index_chain_ready(&pending, ready_at).await?;
+                    self.repair_running_chain_ready_index(
+                        namespace,
+                        tenant,
+                        chain_id,
+                        &chain_state,
+                    )
+                    .await?;
                 }
                 return Ok(());
             }
@@ -819,85 +926,16 @@ impl Gateway {
                     "worker step is missing from chain configuration".into(),
                 ));
             }
-            let step_config = chain_config.steps[step_idx].clone();
-            let step_index_map = chain_config.step_index_map();
 
-            chain_state.wait_state = None;
-            chain_state.status = ChainStatus::Running;
-
-            let chain_key = StateKey::new(namespace, tenant, KeyKind::Chain, chain_id);
-            let pending_key = StateKey::new(namespace, tenant, KeyKind::PendingChains, chain_id);
-            let now = self.clock.now();
-
-            match outcome {
-                Ok(result_value) => {
-                    self.append_execution_history(
-                        namespace,
-                        tenant,
-                        chain_id,
-                        ExecutionEventType::TaskCompleted {
-                            step_name: step_config.name.clone(),
-                            task_id: task.task_id.clone(),
-                            attempt: task.attempt,
-                        },
-                        None,
-                    )
-                    .await;
-                    let step_result = StepResult::new(
-                        step_config.name.clone(),
-                        true,
-                        Some(result_value),
-                        None,
-                        now,
-                    );
-                    self.complete_wait_step(
-                        namespace,
-                        tenant,
-                        chain_id,
-                        &chain_key,
-                        &pending_key,
-                        &chain_config,
-                        &mut chain_state,
-                        step_idx,
-                        &step_config,
-                        step_result,
-                        &step_index_map,
-                        "chain_step_completed",
-                    )
-                    .await
-                }
-                Err(error) => {
-                    self.append_execution_history(
-                        namespace,
-                        tenant,
-                        chain_id,
-                        ExecutionEventType::TaskFailed {
-                            step_name: step_config.name.clone(),
-                            task_id: task.task_id.clone(),
-                            attempt: task.attempt,
-                            error: error.clone(),
-                        },
-                        None,
-                    )
-                    .await;
-                    let step_result =
-                        StepResult::new(step_config.name.clone(), false, None, Some(error), now);
-                    self.fail_wait_step(
-                        namespace,
-                        tenant,
-                        chain_id,
-                        &chain_key,
-                        &pending_key,
-                        &chain_config,
-                        &mut chain_state,
-                        step_idx,
-                        &step_config,
-                        step_result,
-                        &step_index_map,
-                    )
-                    .await
-                }
-            }
+            self.apply_worker_step_outcome(
+                task,
+                chain_id,
+                step_idx,
+                &chain_config,
+                &mut chain_state,
+                outcome,
+            )
+            .await
         }
         .await;
 
