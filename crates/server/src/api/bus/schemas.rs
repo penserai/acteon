@@ -463,7 +463,6 @@ pub async fn create_schema(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn list_schemas(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -527,7 +526,7 @@ pub async fn list_schemas(
                     .into_response();
             }
         };
-        let mut schemas: Vec<acteon_core::Schema> = page
+        let schemas: Vec<acteon_core::Schema> = page
             .entries
             .into_iter()
             .filter_map(|(_, v)| serde_json::from_str::<acteon_core::Schema>(&v).ok())
@@ -535,29 +534,7 @@ pub async fn list_schemas(
             .filter(|s| t_filter.is_none_or(|t| s.tenant == t))
             .filter(|s| params.subject.as_deref().is_none_or(|sub| s.subject == sub))
             .collect();
-        if params.latest_only {
-            let mut by_subject: std::collections::HashMap<
-                (String, String, String),
-                acteon_core::Schema,
-            > = std::collections::HashMap::new();
-            for s in schemas.drain(..) {
-                let key = (s.namespace.clone(), s.tenant.clone(), s.subject.clone());
-                match by_subject.get(&key) {
-                    Some(existing) if existing.version >= s.version => {}
-                    _ => {
-                        by_subject.insert(key, s);
-                    }
-                }
-            }
-            schemas = by_subject.into_values().collect();
-        }
-        schemas.sort_by(|a, b| {
-            a.namespace
-                .cmp(&b.namespace)
-                .then(a.tenant.cmp(&b.tenant))
-                .then(a.subject.cmp(&b.subject))
-                .then(a.version.cmp(&b.version))
-        });
+        let schemas = finalize_schema_list(schemas, params.latest_only);
         let responses: Vec<SchemaResponse> = schemas.iter().map(schema_to_response).collect();
         let count = responses.len();
         (
@@ -577,6 +554,37 @@ pub async fn list_schemas(
         let _ = (state, params);
         service_unavailable("bus feature not compiled")
     }
+}
+
+#[cfg(feature = "bus")]
+fn finalize_schema_list(
+    mut schemas: Vec<acteon_core::Schema>,
+    latest_only: bool,
+) -> Vec<acteon_core::Schema> {
+    if latest_only {
+        let mut by_subject: std::collections::HashMap<
+            (String, String, String),
+            acteon_core::Schema,
+        > = std::collections::HashMap::new();
+        for s in schemas.drain(..) {
+            let key = (s.namespace.clone(), s.tenant.clone(), s.subject.clone());
+            match by_subject.get(&key) {
+                Some(existing) if existing.version >= s.version => {}
+                _ => {
+                    by_subject.insert(key, s);
+                }
+            }
+        }
+        schemas = by_subject.into_values().collect();
+    }
+    schemas.sort_by(|a, b| {
+        a.namespace
+            .cmp(&b.namespace)
+            .then(a.tenant.cmp(&b.tenant))
+            .then(a.subject.cmp(&b.subject))
+            .then(a.version.cmp(&b.version))
+    });
+    schemas
 }
 
 #[utoipa::path(

@@ -151,7 +151,6 @@ impl StreamStageOperator {
     }
     /// Enqueue a repair once. Request IDs bind the actor, reason, input and payload.
     /// Audit history is never evicted automatically to accept another request.
-    #[allow(clippy::too_many_lines)] // Keep admission and idempotency binding in one CAS transition.
     pub async fn request_replay(
         &mut self,
         request_id: Uuid,
@@ -194,63 +193,9 @@ impl StreamStageOperator {
             {
                 return Err(StreamStageError::ReplayConflict);
             }
-            let original = m
-                .quarantine
-                .iter()
-                .find(|q| q.id == quarantine_id)
-                .ok_or(StreamStageError::ReplayConflict)?;
-            if serde_json::to_vec(&payload)
-                .map_err(StreamCheckpointError::from)?
-                .len()
-                > m.config.max_batch_bytes
-            {
-                return Err(StreamStageError::InvalidConfig(
-                    "repair exceeds input byte bound".into(),
-                ));
-            }
-            if let Some(contract) = m.config.input.contracts.get(&original.position.lane.source) {
-                let validator = contract
-                    .compile()
-                    .map_err(StreamStageError::InvalidConfig)?;
-                if !validator.is_valid(&payload) {
-                    return Err(StreamStageError::InvalidConfig(
-                        "repair violates pinned consume contract".into(),
-                    ));
-                }
-            }
-            let audit = StreamReplayAudit {
-                request_id,
-                quarantine_id: quarantine_id.into(),
-                actor: actor.into(),
-                reason: reason.into(),
-                requested_at: Utc::now(),
-                finished_at: None,
-                processor_version: m.processor_version.clone(),
-                position: original.position.clone(),
-                contract_sha256: original.contract_sha256.clone(),
-                original_payload_sha256: crate::ingestion::digest(&original.message.payload),
-                repaired_payload_sha256: crate::ingestion::digest(&payload),
-                status: StreamReplayStatus::Pending,
-                attempts: 0,
-                next_attempt_at: None,
-                last_error: None,
-                completed_generation: None,
-            };
-            let mut message = original.message.clone();
-            message.payload = payload.clone();
-            if serde_json::to_vec(&message)
-                .map_err(StreamCheckpointError::from)?
-                .len()
-                > m.config.max_batch_bytes
-            {
-                return Err(StreamStageError::InvalidConfig(
-                    "repair envelope exceeds input byte bound".into(),
-                ));
-            }
-            m.replays.push(ReplayJob {
-                audit: audit.clone(),
-                message,
-            });
+            let job = build_replay_job(m, request_id, quarantine_id, actor, reason, &payload)?;
+            let audit = job.audit.clone();
+            m.replays.push(job);
             if m.replays.len() > m.config.max_replay_requests
                 || reserved_bytes(&m.replays)? > m.config.max_replay_bytes
             {
@@ -266,6 +211,70 @@ impl StreamStageOperator {
         }
         Err(StreamStageError::Fenced)
     }
+}
+
+fn build_replay_job(
+    m: &crate::stage::ManagedStageState,
+    request_id: Uuid,
+    quarantine_id: &str,
+    actor: &str,
+    reason: &str,
+    payload: &serde_json::Value,
+) -> Result<ReplayJob, StreamStageError> {
+    let original = m
+        .quarantine
+        .iter()
+        .find(|q| q.id == quarantine_id)
+        .ok_or(StreamStageError::ReplayConflict)?;
+    if serde_json::to_vec(payload)
+        .map_err(StreamCheckpointError::from)?
+        .len()
+        > m.config.max_batch_bytes
+    {
+        return Err(StreamStageError::InvalidConfig(
+            "repair exceeds input byte bound".into(),
+        ));
+    }
+    if let Some(contract) = m.config.input.contracts.get(&original.position.lane.source) {
+        let validator = contract
+            .compile()
+            .map_err(StreamStageError::InvalidConfig)?;
+        if !validator.is_valid(payload) {
+            return Err(StreamStageError::InvalidConfig(
+                "repair violates pinned consume contract".into(),
+            ));
+        }
+    }
+    let audit = StreamReplayAudit {
+        request_id,
+        quarantine_id: quarantine_id.into(),
+        actor: actor.into(),
+        reason: reason.into(),
+        requested_at: Utc::now(),
+        finished_at: None,
+        processor_version: m.processor_version.clone(),
+        position: original.position.clone(),
+        contract_sha256: original.contract_sha256.clone(),
+        original_payload_sha256: crate::ingestion::digest(&original.message.payload),
+        repaired_payload_sha256: crate::ingestion::digest(payload),
+        status: StreamReplayStatus::Pending,
+        attempts: 0,
+        next_attempt_at: None,
+        last_error: None,
+        completed_generation: None,
+    };
+    let mut message = original.message.clone();
+    message.payload = payload.clone();
+    if serde_json::to_vec(&message)
+        .map_err(StreamCheckpointError::from)?
+        .len()
+        > m.config.max_batch_bytes
+    {
+        return Err(StreamStageError::InvalidConfig(
+            "repair envelope exceeds input byte bound".into(),
+        ));
+    }
+    Ok(ReplayJob { audit, message })
 }
 impl<S, O> ManagedStreamStage<S, O>
 where
@@ -298,7 +307,6 @@ where
         self.release(token).await?;
         Ok(StreamStageResult::Idle)
     }
-    #[allow(clippy::too_many_lines)] // Keep lease, attempt persistence and callback boundaries explicit.
     pub(super) async fn process_replay<I, P>(
         &mut self,
         token: Uuid,
@@ -327,35 +335,8 @@ where
                 .await
                 .map(Some);
         }
-        let mut started = false;
-        for _ in 0..CAS_RETRIES {
-            self.reload().await?;
-            self.owned(token)?;
-            let mut next = self.coordinator.snapshot.clone();
-            let a = &mut next
-                .processing
-                .as_mut()
-                .unwrap()
-                .replays
-                .iter_mut()
-                .find(|j| j.audit.request_id == job.audit.request_id)
-                .ok_or(StreamStageError::ReplayConflict)?
-                .audit;
-            a.attempts += 1;
-            a.status = StreamReplayStatus::Running;
-            a.next_attempt_at = None;
-            match self.persist(next).await {
-                Err(StreamStageError::Checkpoint(StreamCheckpointError::Conflict { .. })) => {}
-                r => {
-                    r?;
-                    started = true;
-                    break;
-                }
-            }
-        }
-        if !started {
-            return Err(StreamStageError::Fenced);
-        }
+        self.mark_replay_attempt_running(token, job.audit.request_id)
+            .await?;
         let decoded: Result<I, String> = if self
             .validators
             .get(&job.audit.position.lane.source)
@@ -381,6 +362,46 @@ where
                 }
             }
         };
+        let result = self.validate_replay_transition(result)?;
+        self.finish_replay(token, job.audit.request_id, result)
+            .await
+            .map(Some)
+    }
+
+    async fn mark_replay_attempt_running(
+        &mut self,
+        token: Uuid,
+        request_id: Uuid,
+    ) -> Result<(), StreamStageError> {
+        for _ in 0..CAS_RETRIES {
+            self.reload().await?;
+            self.owned(token)?;
+            let mut next = self.coordinator.snapshot.clone();
+            let a = &mut next
+                .processing
+                .as_mut()
+                .unwrap()
+                .replays
+                .iter_mut()
+                .find(|j| j.audit.request_id == request_id)
+                .ok_or(StreamStageError::ReplayConflict)?
+                .audit;
+            a.attempts += 1;
+            a.status = StreamReplayStatus::Running;
+            a.next_attempt_at = None;
+            match self.persist(next).await {
+                Err(StreamStageError::Checkpoint(StreamCheckpointError::Conflict { .. })) => {}
+                r => return r,
+            }
+        }
+        Err(StreamStageError::Fenced)
+    }
+
+    fn validate_replay_transition(
+        &self,
+        result: Result<StreamStageTransition<S, O>, StreamStageProcessError>,
+    ) -> Result<Result<StreamStageTransition<S, O>, StreamStageProcessError>, StreamStageError>
+    {
         let result = match result {
             Ok(t)
                 if t.outputs.len() > self.config.max_outputs_per_batch
@@ -395,7 +416,7 @@ where
             }
             r => r,
         };
-        let result = match result {
+        Ok(match result {
             Ok(t) => {
                 match self
                     .coordinator
@@ -408,10 +429,7 @@ where
                 }
             }
             r => r,
-        };
-        self.finish_replay(token, job.audit.request_id, result)
-            .await
-            .map(Some)
+        })
     }
     async fn finish_replay(
         &mut self,
