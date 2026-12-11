@@ -277,7 +277,6 @@ pub struct ReplayQuery {
         (status = 404, description = "Audit not enabled", body = ErrorResponse)
     )
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn replay_audit(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -346,43 +345,51 @@ pub async fn replay_audit(
             let state = &state;
             let caller = &caller;
             let identity = &identity;
-            async move {
-                if !identity.is_authorized(
-                    &record.tenant,
-                    &record.namespace,
-                    &record.provider,
-                    &record.action_type,
-                ) {
-                    return None; // skipped
-                }
-
-                let Some(action) = reconstruct_action(&record) else {
-                    return None; // skipped
-                };
-
-                let new_action_id = action.id.to_string();
-                let gw = state.gateway.as_ref();
-                let result = match gw.dispatch(action, Some(caller)).await {
-                    Ok(_) => ReplayResult {
-                        original_action_id: record.action_id.clone(),
-                        new_action_id,
-                        success: true,
-                        error: None,
-                    },
-                    Err(e) => ReplayResult {
-                        original_action_id: record.action_id.clone(),
-                        new_action_id,
-                        success: false,
-                        error: Some(e.to_string()),
-                    },
-                };
-                Some(result)
-            }
+            async move { replay_single_record(state, identity, caller, &record).await }
         })
         .buffer_unordered(REPLAY_CONCURRENCY)
         .collect()
         .await;
 
+    let summary = summarize_replay_results(results);
+    (StatusCode::OK, Json(serde_json::json!(summary)))
+}
+
+async fn replay_single_record(
+    state: &AppState,
+    identity: &CallerIdentity,
+    caller: &acteon_core::Caller,
+    record: &acteon_audit::AuditRecord,
+) -> Option<ReplayResult> {
+    if !identity.is_authorized(
+        &record.tenant,
+        &record.namespace,
+        &record.provider,
+        &record.action_type,
+    ) {
+        return None; // skipped
+    }
+
+    let action = reconstruct_action(record)?;
+    let new_action_id = action.id.to_string();
+    let result = match state.gateway.as_ref().dispatch(action, Some(caller)).await {
+        Ok(_) => ReplayResult {
+            original_action_id: record.action_id.clone(),
+            new_action_id,
+            success: true,
+            error: None,
+        },
+        Err(e) => ReplayResult {
+            original_action_id: record.action_id.clone(),
+            new_action_id,
+            success: false,
+            error: Some(e.to_string()),
+        },
+    };
+    Some(result)
+}
+
+fn summarize_replay_results(results: Vec<Option<ReplayResult>>) -> ReplaySummary {
     let mut replayed = 0usize;
     let mut failed = 0usize;
     let mut skipped = 0usize;
@@ -404,12 +411,10 @@ pub async fn replay_audit(
         }
     }
 
-    let summary = ReplaySummary {
+    ReplaySummary {
         replayed,
         failed,
         skipped,
         results: replay_results,
-    };
-
-    (StatusCode::OK, Json(serde_json::json!(summary)))
+    }
 }

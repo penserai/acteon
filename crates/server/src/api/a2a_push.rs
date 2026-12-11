@@ -616,79 +616,49 @@ fn dlq_key(scope: &TaskScope, task_id: &str, entry_id: &str) -> StateKey {
     )
 }
 
-/// List every Task-embedded dead letter under (`namespace`, `tenant`), plus
-/// legacy standalone rows that have not yet been drained. The cap is enforced
-/// after a newest-first sort.
-#[allow(clippy::too_many_lines)]
-async fn collect_dlq(
-    state: &AppState,
+async fn scan_dlq_kind(
+    store: &dyn acteon_state::StateStore,
     scope: &TaskScope,
-) -> Result<Vec<acteon_core::PushDeliveryDlqEntry>, PushConfigError> {
-    let (engine, store) = envelope_engine(state);
-    let mut task_entries = Vec::new();
+    kind: KeyKind,
+    err_msg: &'static str,
+) -> Result<Vec<(String, String)>, PushConfigError> {
+    let mut entries = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..5 {
         let page = store
             .scan_keys_page_bounded(
                 &scope.namespace,
                 &scope.tenant,
-                KeyKind::A2aTask,
+                kind.clone(),
                 None,
                 cursor.as_deref(),
                 100,
             )
             .await
             .map_err(|e| {
-                tracing::warn!(error = %e, "push-dlq: task scan failed");
+                tracing::warn!(error = %e, "{err_msg}");
                 PushConfigError::Internal
             })?;
-        task_entries.extend(page.entries);
+        entries.extend(page.entries);
         match page.next_cursor {
-            Some(next) if task_entries.len() < MAX_DLQ_LIST => cursor = Some(next),
+            Some(next) if entries.len() < MAX_DLQ_LIST => cursor = Some(next),
             _ => break,
         }
     }
-    let task_prefix = format!("{}:{}:{}:", scope.namespace, scope.tenant, KeyKind::A2aTask);
-    let mut out = Vec::new();
-    for (key, _) in task_entries {
-        let Some(task_id) = key.strip_prefix(&task_prefix) else {
-            tracing::warn!(%key, "push-dlq: task scan returned an invalid key");
-            return Err(PushConfigError::Internal);
-        };
-        let mut rows = engine
-            .list_push_dead_letters(scope, task_id)
-            .await
-            .map_err(|error| map_engine_error(error, task_id))?;
-        out.append(&mut rows);
-    }
+    Ok(entries)
+}
 
+async fn drain_legacy_dlq_rows(
+    engine: &acteon_gateway::TaskEngine,
+    store: &dyn acteon_state::StateStore,
+    scope: &TaskScope,
+) -> Result<Vec<acteon_core::PushDeliveryDlqEntry>, PushConfigError> {
     // Mixed-version upgrade compatibility: old workers may have written
     // standalone rows before the Task-envelope worker became authoritative.
-    let mut legacy_entries = Vec::new();
-    let mut legacy_cursor: Option<String> = None;
-    for _ in 0..5 {
-        let page = store
-            .scan_keys_page_bounded(
-                &scope.namespace,
-                &scope.tenant,
-                KeyKind::A2aPushDlq,
-                None,
-                legacy_cursor.as_deref(),
-                100,
-            )
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "push-dlq: scan failed");
-                PushConfigError::Internal
-            })?;
-        legacy_entries.extend(page.entries);
-        match page.next_cursor {
-            Some(next) if legacy_entries.len() < MAX_DLQ_LIST => legacy_cursor = Some(next),
-            _ => break,
-        }
-    }
+    let legacy_entries =
+        scan_dlq_kind(store, scope, KeyKind::A2aPushDlq, "push-dlq: scan failed").await?;
     if !legacy_entries.is_empty()
-        && crate::a2a_push_cutover::a2a_push_cutover_complete(store.as_ref())
+        && crate::a2a_push_cutover::a2a_push_cutover_complete(store)
             .await
             .map_err(|error| {
                 tracing::warn!(%error, "push-dlq: cutover marker check failed");
@@ -723,6 +693,7 @@ async fn collect_dlq(
             .or_default()
             .push(entry);
     }
+    let mut drained = Vec::new();
     for (task_id, entries) in legacy_by_task {
         engine
             .import_legacy_push_dead_letters(scope, &task_id, entries.clone())
@@ -734,8 +705,42 @@ async fn collect_dlq(
                 tracing::warn!(%error, task_id, entry_id = %entry.id, "push-dlq: legacy cleanup deferred");
             }
         }
-        out.extend(entries);
+        drained.extend(entries);
     }
+    Ok(drained)
+}
+
+/// List every Task-embedded dead letter under (`namespace`, `tenant`), plus
+/// legacy standalone rows that have not yet been drained. The cap is enforced
+/// after a newest-first sort.
+async fn collect_dlq(
+    state: &AppState,
+    scope: &TaskScope,
+) -> Result<Vec<acteon_core::PushDeliveryDlqEntry>, PushConfigError> {
+    let (engine, store) = envelope_engine(state);
+    let task_entries = scan_dlq_kind(
+        store.as_ref(),
+        scope,
+        KeyKind::A2aTask,
+        "push-dlq: task scan failed",
+    )
+    .await?;
+    let task_prefix = format!("{}:{}:{}:", scope.namespace, scope.tenant, KeyKind::A2aTask);
+    let mut out = Vec::new();
+    for (key, _) in task_entries {
+        let Some(task_id) = key.strip_prefix(&task_prefix) else {
+            tracing::warn!(%key, "push-dlq: task scan returned an invalid key");
+            return Err(PushConfigError::Internal);
+        };
+        let mut rows = engine
+            .list_push_dead_letters(scope, task_id)
+            .await
+            .map_err(|error| map_engine_error(error, task_id))?;
+        out.append(&mut rows);
+    }
+
+    out.extend(drain_legacy_dlq_rows(&engine, store.as_ref(), scope).await?);
+
     let mut unique = BTreeMap::<String, acteon_core::PushDeliveryDlqEntry>::new();
     for entry in out {
         match unique.entry(entry.id.clone()) {
