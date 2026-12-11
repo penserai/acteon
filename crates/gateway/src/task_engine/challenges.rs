@@ -89,7 +89,6 @@ impl TaskEngine {
         .await
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn pause_task(
         &self,
         scope: &TaskScope,
@@ -105,60 +104,18 @@ impl TaskEngine {
             return Err(TaskEngineError::InvalidPauseKind(kind));
         };
 
-        // Resolve + clamp the TTL, then build and validate the row.
-        let ttl_ms = ttl
-            .map_or(DEFAULT_APPROVAL_TTL_MS, |d| {
-                u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-            })
-            .min(MAX_APPROVAL_TTL_MS);
-        let now = self.clock.now();
-        let expires_at =
-            now + chrono::Duration::milliseconds(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
-        let approval_id = uuid::Uuid::now_v7().to_string();
         let challenge_reason = reason.clone();
-        let mut approval = BusApproval::new_task_pause(
-            &approval_id,
-            &scope.namespace,
-            &scope.tenant,
-            kind,
-            task_id,
-            reason,
-            now,
-            expires_at,
-        );
-        approval.authorization_requirement = authorization_requirement;
-        approval.validate()?;
-
-        // Write 1: persist the approval row. `check_and_set` so a
-        // (vanishingly unlikely) UUIDv7 collision fails loudly rather
-        // than clobbering an existing row.
-        let approval_key = StateKey::new(
-            scope.namespace.clone(),
-            scope.tenant.clone(),
-            KeyKind::BusApproval,
-            &approval_id,
-        );
-        let raw = serde_json::to_string(&approval)?;
-        if !self.state.check_and_set(&approval_key, &raw, None).await? {
-            return Err(TaskEngineError::ApprovalConflict(approval_id.clone()));
-        }
-        // Pending-approvals index: lets `status=pending` listings scan
-        // a smaller keyspace. Best-effort — a failed index write only
-        // costs this row its place in pending-filtered listings, which
-        // an unfiltered list still recovers.
-        let index_key = StateKey::new(
-            scope.namespace.clone(),
-            scope.tenant.clone(),
-            KeyKind::PendingBusApprovals,
-            &approval_id,
-        );
-        if let Err(e) = self.state.set(&index_key, "", None).await {
-            warn!(
-                approval_id = %approval_id,
-                error = %e,
-                "failed to write pending-approvals index entry for task pause",
-            );
-        }
+        let (approval, approval_key, index_key) = self
+            .create_task_pause_approval(
+                scope,
+                task_id,
+                kind,
+                reason,
+                ttl,
+                authorization_requirement,
+            )
+            .await?;
+        let approval_id = approval.approval_id.clone();
 
         // Write 2: transition the Task and stamp the approval id —
         // one CAS closure, so both land atomically on the task row.
@@ -182,29 +139,19 @@ impl TaskEngine {
 
         let (task, recovered) = match mutated {
             Ok(task) => (task, false),
-            Err(e) => match self.get_task(scope, task_id).await {
-                Ok(Some(task))
-                    if task.status.state == target_state
-                        && task.pending_approval_id.as_deref() == Some(approval_id.as_str()) =>
-                {
-                    (task, true)
-                }
-                Err(read_error) => {
-                    warn!(%task_id, %approval_id, %e, %read_error, "task pause outcome is uncertain; retaining approval gate");
-                    return Err(e);
-                }
-                Ok(_) => {
-                    if let Err(del) = self.state.delete(&approval_key).await {
-                        warn!(
-                            approval_id = %approval_id,
-                            error = %del,
-                            "failed to delete orphan approval row after task pause failed",
-                        );
-                    }
-                    let _ = self.state.delete(&index_key).await;
-                    return Err(e);
-                }
-            },
+            Err(e) => (
+                self.reconcile_failed_pause(
+                    scope,
+                    task_id,
+                    target_state,
+                    &approval_id,
+                    &approval_key,
+                    &index_key,
+                    e,
+                )
+                .await?,
+                true,
+            ),
         };
         if recovered {
             self.emit_audit(&task, "pause", Some(TaskState::Working))
@@ -229,6 +176,107 @@ impl TaskEngine {
             },
         );
         Ok((task, approval))
+    }
+
+    async fn create_task_pause_approval(
+        &self,
+        scope: &TaskScope,
+        task_id: &str,
+        kind: PauseKind,
+        reason: Option<String>,
+        ttl: Option<Duration>,
+        authorization_requirement: Option<TaskAuthorizationRequirement>,
+    ) -> Result<(BusApproval, StateKey, StateKey), TaskEngineError> {
+        // Resolve + clamp the TTL, then build and validate the row.
+        let ttl_ms = ttl
+            .map_or(DEFAULT_APPROVAL_TTL_MS, |d| {
+                u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+            })
+            .min(MAX_APPROVAL_TTL_MS);
+        let now = self.clock.now();
+        let expires_at =
+            now + chrono::Duration::milliseconds(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
+        let approval_id = uuid::Uuid::now_v7().to_string();
+        let mut approval = BusApproval::new_task_pause(
+            &approval_id,
+            &scope.namespace,
+            &scope.tenant,
+            kind,
+            task_id,
+            reason,
+            now,
+            expires_at,
+        );
+        approval.authorization_requirement = authorization_requirement;
+        approval.validate()?;
+
+        // Write 1: persist the approval row. `check_and_set` so a
+        // (vanishingly unlikely) UUIDv7 collision fails loudly rather
+        // than clobbering an existing row.
+        let approval_key = StateKey::new(
+            scope.namespace.clone(),
+            scope.tenant.clone(),
+            KeyKind::BusApproval,
+            &approval_id,
+        );
+        let raw = serde_json::to_string(&approval)?;
+        if !self.state.check_and_set(&approval_key, &raw, None).await? {
+            return Err(TaskEngineError::ApprovalConflict(approval_id));
+        }
+        // Pending-approvals index: lets `status=pending` listings scan
+        // a smaller keyspace. Best-effort — a failed index write only
+        // costs this row its place in pending-filtered listings, which
+        // an unfiltered list still recovers.
+        let index_key = StateKey::new(
+            scope.namespace.clone(),
+            scope.tenant.clone(),
+            KeyKind::PendingBusApprovals,
+            &approval_id,
+        );
+        if let Err(e) = self.state.set(&index_key, "", None).await {
+            warn!(
+                approval_id = %approval_id,
+                error = %e,
+                "failed to write pending-approvals index entry for task pause",
+            );
+        }
+        Ok((approval, approval_key, index_key))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_failed_pause(
+        &self,
+        scope: &TaskScope,
+        task_id: &str,
+        target_state: TaskState,
+        approval_id: &str,
+        approval_key: &StateKey,
+        index_key: &StateKey,
+        e: TaskEngineError,
+    ) -> Result<Task, TaskEngineError> {
+        match self.get_task(scope, task_id).await {
+            Ok(Some(task))
+                if task.status.state == target_state
+                    && task.pending_approval_id.as_deref() == Some(approval_id) =>
+            {
+                Ok(task)
+            }
+            Err(read_error) => {
+                warn!(%task_id, %approval_id, %e, %read_error, "task pause outcome is uncertain; retaining approval gate");
+                Err(e)
+            }
+            Ok(_) => {
+                if let Err(del) = self.state.delete(approval_key).await {
+                    warn!(
+                        approval_id = %approval_id,
+                        error = %del,
+                        "failed to delete orphan approval row after task pause failed",
+                    );
+                }
+                let _ = self.state.delete(index_key).await;
+                Err(e)
+            }
+        }
     }
 
     /// Consume the exact pending `UserInput` challenge, append its response,

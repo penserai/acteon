@@ -685,98 +685,70 @@ impl AuditStore for DynamoDbAuditStore {
 // ---------------------------------------------------------------------------
 
 /// Convert an [`AuditRecord`] to a `DynamoDB` item (attribute map).
-#[allow(clippy::too_many_lines)]
 fn record_to_item(record: &AuditRecord) -> HashMap<String, AttributeValue> {
     let mut item = HashMap::new();
     let ns_tenant = DynamoDbAuditStore::ns_tenant(&record.namespace, &record.tenant);
 
-    item.insert("id".to_owned(), AttributeValue::S(record.id.clone()));
-    item.insert(
-        "action_id".to_owned(),
-        AttributeValue::S(record.action_id.clone()),
-    );
-    item.insert("ns_tenant".to_owned(), AttributeValue::S(ns_tenant));
+    for (key, val) in [
+        ("id", record.id.clone()),
+        ("action_id", record.action_id.clone()),
+        ("ns_tenant", ns_tenant),
+        ("namespace", record.namespace.clone()),
+        ("tenant", record.tenant.clone()),
+        ("provider", record.provider.clone()),
+        ("action_type", record.action_type.clone()),
+        ("verdict", record.verdict.clone()),
+        ("outcome", record.outcome.clone()),
+        ("dispatched_at", record.dispatched_at.to_rfc3339()),
+        ("completed_at", record.completed_at.to_rfc3339()),
+        ("caller_id", record.caller_id.clone()),
+        ("auth_method", record.auth_method.clone()),
+        ("verdict_details", record.verdict_details.to_string()),
+        ("outcome_details", record.outcome_details.to_string()),
+        ("metadata", record.metadata.to_string()),
+    ] {
+        item.insert(key.to_owned(), AttributeValue::S(val));
+    }
     item.insert(
         "dispatched_at_ms".to_owned(),
         AttributeValue::N(record.dispatched_at.timestamp_millis().to_string()),
     );
     item.insert(
-        "namespace".to_owned(),
-        AttributeValue::S(record.namespace.clone()),
-    );
-    item.insert(
-        "tenant".to_owned(),
-        AttributeValue::S(record.tenant.clone()),
-    );
-    item.insert(
-        "provider".to_owned(),
-        AttributeValue::S(record.provider.clone()),
-    );
-    item.insert(
-        "action_type".to_owned(),
-        AttributeValue::S(record.action_type.clone()),
-    );
-    item.insert(
-        "verdict".to_owned(),
-        AttributeValue::S(record.verdict.clone()),
-    );
-    item.insert(
-        "outcome".to_owned(),
-        AttributeValue::S(record.outcome.clone()),
-    );
-    item.insert(
-        "dispatched_at".to_owned(),
-        AttributeValue::S(record.dispatched_at.to_rfc3339()),
-    );
-    item.insert(
-        "completed_at".to_owned(),
-        AttributeValue::S(record.completed_at.to_rfc3339()),
-    );
-    item.insert(
         "duration_ms".to_owned(),
         AttributeValue::N(record.duration_ms.to_string()),
     );
-    item.insert(
-        "caller_id".to_owned(),
-        AttributeValue::S(record.caller_id.clone()),
-    );
-    item.insert(
-        "auth_method".to_owned(),
-        AttributeValue::S(record.auth_method.clone()),
-    );
 
-    // Optional string fields.
-    if let Some(ref chain_id) = record.chain_id {
-        item.insert("chain_id".to_owned(), AttributeValue::S(chain_id.clone()));
-    }
-    if let Some(ref matched_rule) = record.matched_rule {
-        item.insert(
-            "matched_rule".to_owned(),
-            AttributeValue::S(matched_rule.clone()),
-        );
+    insert_optional_audit_attributes(&mut item, record);
+    item
+}
+
+fn insert_optional_audit_attributes(
+    item: &mut HashMap<String, AttributeValue>,
+    record: &AuditRecord,
+) {
+    // Optional string fields, hash chain fields, and action signing fields.
+    // Absent attributes round-trip to `None` via `get_s_opt` on read.
+    for (key, opt) in [
+        ("chain_id", record.chain_id.as_ref()),
+        ("matched_rule", record.matched_rule.as_ref()),
+        ("record_hash", record.record_hash.as_ref()),
+        ("previous_hash", record.previous_hash.as_ref()),
+        ("signature", record.signature.as_ref()),
+        ("signer_id", record.signer_id.as_ref()),
+        ("kid", record.kid.as_ref()),
+        ("canonical_hash", record.canonical_hash.as_ref()),
+    ] {
+        if let Some(val) = opt {
+            item.insert(key.to_owned(), AttributeValue::S(val.clone()));
+        }
     }
 
-    // JSON fields stored as String attributes.
     if let Some(ref payload) = record.action_payload {
         item.insert(
             "action_payload".to_owned(),
             AttributeValue::S(payload.to_string()),
         );
     }
-    item.insert(
-        "verdict_details".to_owned(),
-        AttributeValue::S(record.verdict_details.to_string()),
-    );
-    item.insert(
-        "outcome_details".to_owned(),
-        AttributeValue::S(record.outcome_details.to_string()),
-    );
-    item.insert(
-        "metadata".to_owned(),
-        AttributeValue::S(record.metadata.to_string()),
-    );
-
-    // Attachment metadata (JSON array of objects, no binary data).
     if !record.attachment_metadata.is_empty() {
         let json = serde_json::to_string(&record.attachment_metadata).unwrap_or_default();
         item.insert("attachment_metadata".to_owned(), AttributeValue::S(json));
@@ -794,36 +766,12 @@ fn record_to_item(record: &AuditRecord) -> HashMap<String, AttributeValue> {
         );
     }
 
-    // Hash chain fields.
-    if let Some(ref hash) = record.record_hash {
-        item.insert("record_hash".to_owned(), AttributeValue::S(hash.clone()));
-    }
-    if let Some(ref prev) = record.previous_hash {
-        item.insert("previous_hash".to_owned(), AttributeValue::S(prev.clone()));
-    }
     if let Some(seq) = record.sequence_number {
         item.insert(
             "sequence_number".to_owned(),
             AttributeValue::N(seq.to_string()),
         );
     }
-
-    // Action signing fields. Persisted as plain string attributes;
-    // absent attributes round-trip to `None` via `get_s_opt` on read.
-    if let Some(ref sig) = record.signature {
-        item.insert("signature".to_owned(), AttributeValue::S(sig.clone()));
-    }
-    if let Some(ref signer) = record.signer_id {
-        item.insert("signer_id".to_owned(), AttributeValue::S(signer.clone()));
-    }
-    if let Some(ref kid) = record.kid {
-        item.insert("kid".to_owned(), AttributeValue::S(kid.clone()));
-    }
-    if let Some(ref hash) = record.canonical_hash {
-        item.insert("canonical_hash".to_owned(), AttributeValue::S(hash.clone()));
-    }
-
-    item
 }
 
 /// Convert a `DynamoDB` item to an [`AuditRecord`].
