@@ -852,12 +852,6 @@ pub async fn heartbeat_agent(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-// One handler covers: auth gate, header validation, agent lookup,
-// admin-state check, inbox-topic existence probe, message build +
-// produce, and the bus-feature-off fallback. Splitting would force
-// threading the bus backend handle and the error response type
-// through several helpers for purely cosmetic benefit.
-#[allow(clippy::too_many_lines)]
 pub async fn send_to_agent(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -893,69 +887,16 @@ pub async fn send_to_agent(
             )
                 .into_response();
         }
-        let agent = match load_agent(&state, &namespace, &tenant, &agent_id).await {
-            Ok(a) => a,
-            Err(resp) => return resp,
-        };
-        // Admin-state enforcement: a Suspended / Banned agent is not
-        // routable. Returns 403 with the operator-supplied reason
-        // (when present) so the caller knows *why* — but never the
-        // operator's identity (`admin_set_by` is omitted).
-        let effective = agent.effective_admin_state();
-        if !effective.is_routable() {
-            let reason_part = agent
-                .admin_reason
-                .as_deref()
-                .map(|r| format!(": {r}"))
-                .unwrap_or_default();
-            return (
-                StatusCode::FORBIDDEN,
-                Json(ErrorResponse {
-                    error: format!(
-                        "agent {namespace}/{tenant}/{agent_id} is {}{reason_part}",
-                        effective.as_str(),
-                    ),
-                }),
-            )
-                .into_response();
-        }
-        let inbox = agent.effective_inbox_topic();
-        // Defensive: confirm the inbox topic is still registered. In
-        // normal flow `register_agent` guarantees this, but operators
-        // can delete the topic out from under the agent and we want a
-        // clean 404 rather than a downstream Kafka error.
-        let inbox_key = StateKey::new(namespace.clone(), tenant.clone(), KeyKind::BusTopic, &inbox);
-        {
-            let gw = state.gateway.as_ref();
-            match gw.state_store().get(&inbox_key).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "agent inbox topic {inbox} is not registered; re-register the agent or create the topic"
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            error: e.to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
-        }
+        let (agent, inbox) =
+            match resolve_routable_agent_inbox(&state, &namespace, &tenant, &agent_id).await {
+                Ok(pair) => pair,
+                Err(resp) => return resp,
+            };
         // Key by agent_id so Kafka's partitioner routes all messages
         // for a given agent to a stable partition — gives us per-agent
         // FIFO without any extra subscription machinery.
-        let mut msg = acteon_bus::BusMessage::new(inbox.clone(), req.payload.clone())
-            .with_key(&agent.agent_id);
+        let mut msg =
+            acteon_bus::BusMessage::new(inbox, req.payload.clone()).with_key(&agent.agent_id);
         for (k, v) in &req.headers {
             msg = msg.with_header(k.clone(), v.clone());
         }
@@ -989,6 +930,68 @@ pub async fn send_to_agent(
     {
         let _ = (state, namespace, tenant, agent_id, req);
         service_unavailable("bus feature not compiled")
+    }
+}
+
+#[cfg(feature = "bus")]
+async fn resolve_routable_agent_inbox(
+    state: &AppState,
+    namespace: &str,
+    tenant: &str,
+    agent_id: &str,
+) -> Result<(acteon_core::Agent, String), axum::response::Response> {
+    let agent = load_agent(state, namespace, tenant, agent_id).await?;
+    // Admin-state enforcement: a Suspended / Banned agent is not
+    // routable. Returns 403 with the operator-supplied reason
+    // (when present) so the caller knows *why* — but never the
+    // operator's identity (`admin_set_by` is omitted).
+    let effective = agent.effective_admin_state();
+    if !effective.is_routable() {
+        let reason_part = agent
+            .admin_reason
+            .as_deref()
+            .map(|r| format!(": {r}"))
+            .unwrap_or_default();
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: format!(
+                    "agent {namespace}/{tenant}/{agent_id} is {}{reason_part}",
+                    effective.as_str(),
+                ),
+            }),
+        )
+            .into_response());
+    }
+    let inbox = agent.effective_inbox_topic();
+    // Defensive: confirm the inbox topic is still registered. In
+    // normal flow `register_agent` guarantees this, but operators
+    // can delete the topic out from under the agent and we want a
+    // clean 404 rather than a downstream Kafka error.
+    let inbox_key = StateKey::new(
+        namespace.to_owned(),
+        tenant.to_owned(),
+        KeyKind::BusTopic,
+        &inbox,
+    );
+    match state.gateway.as_ref().state_store().get(&inbox_key).await {
+        Ok(Some(_)) => Ok((agent, inbox)),
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!(
+                    "agent inbox topic {inbox} is not registered; re-register the agent or create the topic"
+                ),
+            }),
+        )
+            .into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()),
     }
 }
 
