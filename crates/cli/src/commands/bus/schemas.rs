@@ -73,65 +73,25 @@ pub enum SchemasCommand {
     },
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn run(ops: &OpsClient, args: &SchemasArgs, format: &OutputFormat) -> anyhow::Result<()> {
     match &args.command {
         SchemasCommand::List {
             subject,
             latest_only,
-        } => {
-            let filter = BusSchemaFilter {
-                subject: subject.clone(),
-                latest_only: *latest_only,
-            };
-            let resp = ops.client().list_bus_schemas(&filter).await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
-                OutputFormat::Text => {
-                    info!(count = resp.count, "Bus schemas");
-                    for s in &resp.schemas {
-                        info!(
-                            subject = %s.subject,
-                            version = s.version,
-                            namespace = %s.namespace,
-                            tenant = %s.tenant,
-                            "Schema"
-                        );
-                    }
-                }
-            }
-        }
-        SchemasCommand::Versions { subject } => {
-            let resp = ops.client().get_bus_schema_versions(subject).await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
-                OutputFormat::Text => {
-                    info!(count = resp.count, subject = %subject, "Schema versions");
-                    for s in &resp.schemas {
-                        info!(
-                            subject = %s.subject,
-                            version = s.version,
-                            created_at = %s.created_at,
-                            "Schema"
-                        );
-                    }
-                }
-            }
-        }
+        } => run_list(ops, subject.clone(), *latest_only, format).await?,
+        SchemasCommand::Versions { subject } => run_versions(ops, subject, format).await?,
         SchemasCommand::Get { subject, version } => {
             let s = ops.client().get_bus_schema(subject, version).await?;
             info!("{}", serde_json::to_string_pretty(&s)?);
         }
         SchemasCommand::Register {
             subject,
-
             body,
             labels,
         } => {
             let body = parse_json_arg(body)?;
             let req = RegisterBusSchema {
                 subject: subject.clone(),
-
                 body,
                 labels: labels.iter().cloned().collect::<HashMap<_, _>>(),
             };
@@ -171,6 +131,54 @@ pub async fn run(ops: &OpsClient, args: &SchemasArgs, format: &OutputFormat) -> 
         SchemasCommand::Unbind { topic } => {
             ops.client().unbind_topic_schema(topic).await?;
             info!(topic = %topic, "Topic schema binding removed");
+        }
+    }
+    Ok(())
+}
+
+async fn run_list(
+    ops: &OpsClient,
+    subject: Option<String>,
+    latest_only: bool,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let filter = BusSchemaFilter {
+        subject,
+        latest_only,
+    };
+    let resp = ops.client().list_bus_schemas(&filter).await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
+        OutputFormat::Text => {
+            info!(count = resp.count, "Bus schemas");
+            for s in &resp.schemas {
+                info!(
+                    subject = %s.subject,
+                    version = s.version,
+                    namespace = %s.namespace,
+                    tenant = %s.tenant,
+                    "Schema"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_versions(ops: &OpsClient, subject: &str, format: &OutputFormat) -> anyhow::Result<()> {
+    let resp = ops.client().get_bus_schema_versions(subject).await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
+        OutputFormat::Text => {
+            info!(count = resp.count, subject = %subject, "Schema versions");
+            for s in &resp.schemas {
+                info!(
+                    subject = %s.subject,
+                    version = s.version,
+                    created_at = %s.created_at,
+                    "Schema"
+                );
+            }
         }
     }
     Ok(())
