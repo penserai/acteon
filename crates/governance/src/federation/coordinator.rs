@@ -11,7 +11,6 @@ use super::{
 };
 
 impl AuthorityCoordinator {
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn valid_federation_history(&self, state: &CoordinatorSnapshot) -> bool {
         let mut reconstructed = std::collections::BTreeMap::new();
         let mut trust_history = std::collections::BTreeMap::new();
@@ -68,61 +67,71 @@ impl AuthorityCoordinator {
                     })
             })
             && state.federation_imports.iter().all(|(id, import)| {
-                let Ok(envelope) = import.signed_envelope.envelope() else {
-                    return false;
-                };
-                let historical_trust =
-                    trust_history.get(&(import.trust_id.clone(), import.trust_revision));
-                id == &import.id
-                    && digest_valid(&import.envelope_digest, 32)
-                    && envelope_digest(&import.signed_envelope).ok().as_ref()
-                        == Some(&import.envelope_digest)
-                    && valid_text(&import.issuer_domain)
-                    && valid_text(&import.trust_id)
-                    && import.trust_revision > 0
-                    && import.issuer_epoch > 0
-                    && import.expires_at_ms > import.accepted_at_ms
-                    && import.authority.incarnation == state.incarnation
-                    && import.authority.generation <= state.generation
-                    && authority_allowed_at_acceptance(&events, import)
-                    && self.validate_resource_scope(&import.agent_resource).is_ok()
-                    && valid_effects(std::slice::from_ref(&import.ingress_effect))
-                    && valid_effects(&import.effects)
-                    && valid_limits(&import.limits)
-                    && import.max_depth > 0
-                    && valid_text(&import.root_id)
-                    && state.roots.get(&import.root_id).is_some_and(|root| {
-                        root.owner_subject == import.target.id()
-                            && root.limits == import.limits
-                            && root.accepted_context.is_none()
-                    })
-                    && !state
-                        .budget_parents
-                        .values()
-                        .any(|parent| parent == &import.root_id)
-                    && historical_trust.is_some_and(|trust| {
-                        verify_signature(trust, &import.signed_envelope).is_ok()
-                            && valid_historical_acceptance(
-                                trust,
-                                &envelope,
-                                import.accepted_at_ms,
-                                state.limits.max_active,
-                            )
-                            && envelope.id == import.id
-                            && envelope.issuer_domain == import.issuer_domain
-                            && envelope.issuer_epoch == import.issuer_epoch
-                            && envelope.source == import.source
-                            && envelope.target == import.target
-                            && envelope.agent_resource == import.agent_resource
-                            && envelope.binding_digest == import.binding_digest
-                            && envelope.skill == import.skill
-                            && envelope.ingress_effect == import.ingress_effect
-                            && envelope.effects == import.effects
-                            && envelope.limits == import.limits
-                            && envelope.max_depth == import.max_depth
-                            && import.root_id == format!("federation:{}", import.envelope_digest)
-                            && envelope.expires_at_ms == import.expires_at_ms
-                    })
+                self.valid_federation_import(state, &events, &trust_history, id, import)
+            })
+    }
+
+    fn valid_federation_import(
+        &self,
+        state: &CoordinatorSnapshot,
+        events: &[&ChangeRecord],
+        trust_history: &std::collections::BTreeMap<(String, u64), super::FederationTrust>,
+        id: &str,
+        import: &FederationImportRecord,
+    ) -> bool {
+        let Ok(envelope) = import.signed_envelope.envelope() else {
+            return false;
+        };
+        let historical_trust = trust_history.get(&(import.trust_id.clone(), import.trust_revision));
+        id == import.id
+            && digest_valid(&import.envelope_digest, 32)
+            && envelope_digest(&import.signed_envelope).ok().as_ref()
+                == Some(&import.envelope_digest)
+            && valid_text(&import.issuer_domain)
+            && valid_text(&import.trust_id)
+            && import.trust_revision > 0
+            && import.issuer_epoch > 0
+            && import.expires_at_ms > import.accepted_at_ms
+            && import.authority.incarnation == state.incarnation
+            && import.authority.generation <= state.generation
+            && authority_allowed_at_acceptance(events, import)
+            && self.validate_resource_scope(&import.agent_resource).is_ok()
+            && valid_effects(std::slice::from_ref(&import.ingress_effect))
+            && valid_effects(&import.effects)
+            && valid_limits(&import.limits)
+            && import.max_depth > 0
+            && valid_text(&import.root_id)
+            && state.roots.get(&import.root_id).is_some_and(|root| {
+                root.owner_subject == import.target.id()
+                    && root.limits == import.limits
+                    && root.accepted_context.is_none()
+            })
+            && !state
+                .budget_parents
+                .values()
+                .any(|parent| parent == &import.root_id)
+            && historical_trust.is_some_and(|trust| {
+                verify_signature(trust, &import.signed_envelope).is_ok()
+                    && valid_historical_acceptance(
+                        trust,
+                        &envelope,
+                        import.accepted_at_ms,
+                        state.limits.max_active,
+                    )
+                    && envelope.id == import.id
+                    && envelope.issuer_domain == import.issuer_domain
+                    && envelope.issuer_epoch == import.issuer_epoch
+                    && envelope.source == import.source
+                    && envelope.target == import.target
+                    && envelope.agent_resource == import.agent_resource
+                    && envelope.binding_digest == import.binding_digest
+                    && envelope.skill == import.skill
+                    && envelope.ingress_effect == import.ingress_effect
+                    && envelope.effects == import.effects
+                    && envelope.limits == import.limits
+                    && envelope.max_depth == import.max_depth
+                    && import.root_id == format!("federation:{}", import.envelope_digest)
+                    && envelope.expires_at_ms == import.expires_at_ms
             })
     }
 

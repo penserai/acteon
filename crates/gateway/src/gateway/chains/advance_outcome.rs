@@ -231,7 +231,6 @@ impl Gateway {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn handle_step_failed(
         &self,
         ctx: &StepOutcomeContext<'_>,
@@ -258,60 +257,8 @@ impl Gateway {
             && current_attempt <= retry_policy.max_retries
             && err.retryable
         {
-            let delay_ms = retry_policy.compute_delay_ms(current_attempt);
-            info!(
-                chain_id = %ctx.chain_id,
-                step = %ctx.step_config.name,
-                attempt = current_attempt,
-                max_retries = retry_policy.max_retries,
-                delay_ms = delay_ms,
-                "step failed, scheduling retry"
-            );
-
-            // Clear dedup key so the retry can execute.
-            let dedup_key = StateKey::new(
-                ctx.namespace,
-                ctx.tenant,
-                KeyKind::Dedup,
-                format!(
-                    "chain-step:{}:{}:a{current_attempt}",
-                    ctx.chain_id, ctx.step_config.name
-                ),
-            );
-            let _ = self.state.delete(&dedup_key).await;
-
-            // Don't record a final step_result yet — leave it as None for re-execution.
-            chain_state.step_results[ctx.step_idx] = None;
-            chain_state.updated_at = ctx.now;
-            self.persist_chain_state(ctx.chain_key, chain_state, None)
+            self.schedule_step_retry(ctx, chain_state, current_attempt, retry_policy, err)
                 .await?;
-
-            let ready_at = ctx.now.timestamp_millis() + i64::try_from(delay_ms).unwrap_or(i64::MAX);
-            self.state
-                .index_chain_ready(ctx.pending_key, ready_at)
-                .await?;
-
-            // Emit retry audit event.
-            let retry_result = StepResult {
-                step_name: ctx.step_config.name.clone(),
-                success: false,
-                response_body: None,
-                error: Some(err.message.clone()),
-                completed_at: ctx.now,
-                attempt: Some(current_attempt),
-                started_at: Some(ctx.step_started_at),
-            };
-            self.emit_chain_step_audit(
-                chain_state,
-                ctx.step_config,
-                ctx.step_idx,
-                "chain_step_retrying",
-                &retry_result,
-                ctx.step_duration,
-                Some(ctx.step_payload),
-            )
-            .await;
-
             return Ok(OutcomeDisposition::RetryScheduled);
         }
 
@@ -344,6 +291,70 @@ impl Gateway {
             }
         }
         Ok(OutcomeDisposition::Continue)
+    }
+
+    async fn schedule_step_retry(
+        &self,
+        ctx: &StepOutcomeContext<'_>,
+        chain_state: &mut ChainState,
+        current_attempt: u32,
+        retry_policy: &acteon_core::chain::RetryPolicy,
+        err: &acteon_core::ActionError,
+    ) -> Result<(), GatewayError> {
+        let delay_ms = retry_policy.compute_delay_ms(current_attempt);
+        info!(
+            chain_id = %ctx.chain_id,
+            step = %ctx.step_config.name,
+            attempt = current_attempt,
+            max_retries = retry_policy.max_retries,
+            delay_ms = delay_ms,
+            "step failed, scheduling retry"
+        );
+
+        // Clear dedup key so the retry can execute.
+        let dedup_key = StateKey::new(
+            ctx.namespace,
+            ctx.tenant,
+            KeyKind::Dedup,
+            format!(
+                "chain-step:{}:{}:a{current_attempt}",
+                ctx.chain_id, ctx.step_config.name
+            ),
+        );
+        let _ = self.state.delete(&dedup_key).await;
+
+        // Don't record a final step_result yet — leave it as None for re-execution.
+        chain_state.step_results[ctx.step_idx] = None;
+        chain_state.updated_at = ctx.now;
+        self.persist_chain_state(ctx.chain_key, chain_state, None)
+            .await?;
+
+        let ready_at = ctx.now.timestamp_millis() + i64::try_from(delay_ms).unwrap_or(i64::MAX);
+        self.state
+            .index_chain_ready(ctx.pending_key, ready_at)
+            .await?;
+
+        // Emit retry audit event.
+        let retry_result = StepResult {
+            step_name: ctx.step_config.name.clone(),
+            success: false,
+            response_body: None,
+            error: Some(err.message.clone()),
+            completed_at: ctx.now,
+            attempt: Some(current_attempt),
+            started_at: Some(ctx.step_started_at),
+        };
+        self.emit_chain_step_audit(
+            chain_state,
+            ctx.step_config,
+            ctx.step_idx,
+            "chain_step_retrying",
+            &retry_result,
+            ctx.step_duration,
+            Some(ctx.step_payload),
+        )
+        .await;
+        Ok(())
     }
 
     async fn handle_step_failed_abort(
