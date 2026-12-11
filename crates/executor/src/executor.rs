@@ -165,9 +165,100 @@ impl ActionExecutor {
         self.execute_inner(action, provider, Some(ctx), None).await
     }
 
+    /// Execute one gated, timeout-bounded provider attempt.
+    async fn run_single_attempt(
+        &self,
+        action: &Action,
+        provider: &dyn DynProvider,
+        ctx: Option<&DispatchContext>,
+        gate: Option<&dyn ProviderAttemptGate>,
+        attempt: u32,
+    ) -> AttemptResult {
+        let registered = if let Some(gate) = gate {
+            match gate
+                .start(ProviderAttempt {
+                    action,
+                    provider_name: provider.name(),
+                    ordinal: attempt,
+                    now_ms: self.clock.now().timestamp_millis(),
+                })
+                .await
+            {
+                Ok(registered) => Some(registered),
+                Err(error) => {
+                    return AttemptResult::GateAborted(gate_failure(error.code(), attempt));
+                }
+            }
+        } else {
+            None
+        };
+
+        let result = acteon_time::timeout(
+            self.clock.as_ref(),
+            self.config.execution_timeout,
+            match ctx {
+                Some(c) => provider.execute_with_context(action, c),
+                None => provider.execute(action),
+            },
+        )
+        .await;
+
+        if let Some(registered) = registered {
+            let outcome = match &result {
+                Ok(Ok(response)) => ProviderAttemptOutcome::Succeeded(response),
+                Ok(Err(error)) => ProviderAttemptOutcome::Failed(error),
+                Err(_) => ProviderAttemptOutcome::TimedOut,
+            };
+            match registered.finish(outcome).await {
+                Ok(AttemptSettlement::Settled) => {}
+                Ok(AttemptSettlement::Uncertain) => {
+                    return AttemptResult::GateAborted(gate_failure(
+                        "ATTEMPT_UNCERTAIN",
+                        attempt + 1,
+                    ));
+                }
+                Err(_) => {
+                    return AttemptResult::GateAborted(gate_failure(
+                        "ATTEMPT_SETTLEMENT_REQUIRED",
+                        attempt + 1,
+                    ));
+                }
+            }
+        }
+
+        match result {
+            Ok(Ok(response)) => AttemptResult::Succeeded(response),
+            Ok(Err(err)) => AttemptResult::Failed(err),
+            Err(_elapsed) => {
+                AttemptResult::Failed(ProviderError::Timeout(self.config.execution_timeout))
+            }
+        }
+    }
+
+    /// Record final failure telemetry, optionally push to DLQ, and build the
+    /// terminal [`ActionOutcome::Failed`].
+    async fn finalize_failed_attempt(
+        &self,
+        action: &Action,
+        err: &ProviderError,
+        attempts: u32,
+        gate_present: bool,
+    ) -> ActionOutcome {
+        let is_retryable = err.is_retryable();
+        if is_retryable && !gate_present {
+            self.push_to_dlq(action, &err.to_string(), attempts).await;
+        }
+        tracing::Span::current().record("otel.status_code", "ERROR");
+        ActionOutcome::Failed(ActionError {
+            code: error_code(err),
+            message: err.to_string(),
+            retryable: is_retryable && !gate_present,
+            attempts,
+        })
+    }
+
     /// Shared retry/timeout/concurrency loop used by both [`execute`] and
     /// [`execute_with_context`].
-    #[allow(clippy::too_many_lines)]
     async fn execute_inner(
         &self,
         action: &Action,
@@ -197,139 +288,56 @@ impl ActionExecutor {
                 "executing action"
             );
 
-            let registered = if let Some(gate) = gate {
-                match gate
-                    .start(ProviderAttempt {
-                        action,
-                        provider_name: provider.name(),
-                        ordinal: attempt,
-                        now_ms: self.clock.now().timestamp_millis(),
-                    })
-                    .await
-                {
-                    Ok(registered) => Some(registered),
-                    Err(error) => return gate_failure(error.code(), attempt),
-                }
-            } else {
-                None
-            };
-
-            let result = acteon_time::timeout(
-                self.clock.as_ref(),
-                self.config.execution_timeout,
-                match ctx {
-                    Some(c) => provider.execute_with_context(action, c),
-                    None => provider.execute(action),
-                },
-            )
-            .await;
-
-            if let Some(registered) = registered {
-                let outcome = match &result {
-                    Ok(Ok(response)) => ProviderAttemptOutcome::Succeeded(response),
-                    Ok(Err(error)) => ProviderAttemptOutcome::Failed(error),
-                    Err(_) => ProviderAttemptOutcome::TimedOut,
-                };
-                match registered.finish(outcome).await {
-                    Ok(AttemptSettlement::Settled) => {}
-                    Ok(AttemptSettlement::Uncertain) => {
-                        return gate_failure("ATTEMPT_UNCERTAIN", attempt + 1);
-                    }
-                    Err(_) => return gate_failure("ATTEMPT_SETTLEMENT_REQUIRED", attempt + 1),
-                }
-            }
-
-            match result {
-                Ok(Ok(response)) => {
+            match self
+                .run_single_attempt(action, provider, ctx, gate, attempt)
+                .await
+            {
+                AttemptResult::GateAborted(outcome) => return outcome,
+                AttemptResult::Succeeded(response) => {
                     debug!(action_id = %action.id, "action executed successfully");
                     return ActionOutcome::Executed(response);
                 }
-                Ok(Err(err)) => {
-                    if err.is_retryable() && attempt < self.config.max_retries {
-                        let delay = self.config.retry_strategy.delay_for(attempt);
-                        warn!(
-                            action_id = %action.id,
-                            attempt,
-                            error = %err,
-                            delay_ms = %delay.as_millis(),
-                            "retryable error, will retry"
-                        );
-                        self.clock.sleep(delay).await;
-                        last_error = Some(err);
-                    } else {
-                        // Non-retryable or final attempt.
-                        let attempts = attempt + 1;
-                        let is_retryable = err.is_retryable();
-                        warn!(
-                            action_id = %action.id,
-                            attempt,
-                            error = %err,
-                            retryable = is_retryable,
-                            "action failed"
-                        );
-                        // Push to DLQ only if retries were exhausted (not for non-retryable errors).
-                        if is_retryable && gate.is_none() {
-                            self.push_to_dlq(action, &err.to_string(), attempts).await;
-                        }
-                        tracing::Span::current().record("otel.status_code", "ERROR");
-                        return ActionOutcome::Failed(ActionError {
-                            code: error_code(&err),
-                            message: err.to_string(),
-                            retryable: is_retryable && gate.is_none(),
-                            attempts,
-                        });
-                    }
+                AttemptResult::Failed(err)
+                    if err.is_retryable() && attempt < self.config.max_retries =>
+                {
+                    let delay = self.config.retry_strategy.delay_for(attempt);
+                    warn!(
+                        action_id = %action.id,
+                        attempt,
+                        error = %err,
+                        delay_ms = %delay.as_millis(),
+                        "retryable error, will retry"
+                    );
+                    self.clock.sleep(delay).await;
+                    last_error = Some(err);
                 }
-                Err(_elapsed) => {
-                    let err = ProviderError::Timeout(self.config.execution_timeout);
-                    if attempt < self.config.max_retries {
-                        let delay = self.config.retry_strategy.delay_for(attempt);
-                        warn!(
-                            action_id = %action.id,
-                            attempt,
-                            timeout = ?self.config.execution_timeout,
-                            delay_ms = %delay.as_millis(),
-                            "execution timed out, will retry"
-                        );
-                        self.clock.sleep(delay).await;
-                        last_error = Some(err);
-                    } else {
-                        let attempts = attempt + 1;
-                        warn!(
-                            action_id = %action.id,
-                            attempt,
-                            "execution timed out, no retries left"
-                        );
-                        if gate.is_none() {
-                            self.push_to_dlq(action, &err.to_string(), attempts).await;
-                        }
-                        tracing::Span::current().record("otel.status_code", "ERROR");
-                        return ActionOutcome::Failed(ActionError {
-                            code: error_code(&err),
-                            message: err.to_string(),
-                            retryable: gate.is_none(),
-                            attempts,
-                        });
-                    }
+                AttemptResult::Failed(err) => {
+                    warn!(
+                        action_id = %action.id,
+                        attempt,
+                        error = %err,
+                        retryable = err.is_retryable(),
+                        "action failed"
+                    );
+                    return self
+                        .finalize_failed_attempt(action, &err, attempt + 1, gate.is_some())
+                        .await;
                 }
             }
         }
 
         // Should only be reached if max_retries > 0 and every attempt was
-        // retryable.  Turn the last seen error into a final failure.
+        // retryable. Turn the last seen error into a final failure.
         let err = last_error.expect("at least one error must have occurred");
-        let attempts = self.config.max_retries + 1;
-        if gate.is_none() {
-            self.push_to_dlq(action, &err.to_string(), attempts).await;
-        }
-        tracing::Span::current().record("otel.status_code", "ERROR");
-        ActionOutcome::Failed(ActionError {
-            code: error_code(&err),
-            message: err.to_string(),
-            retryable: err.is_retryable() && gate.is_none(),
-            attempts,
-        })
+        self.finalize_failed_attempt(action, &err, self.config.max_retries + 1, gate.is_some())
+            .await
     }
+}
+
+enum AttemptResult {
+    Succeeded(acteon_core::ProviderResponse),
+    Failed(ProviderError),
+    GateAborted(ActionOutcome),
 }
 
 fn gate_failure(code: &str, attempts: u32) -> ActionOutcome {

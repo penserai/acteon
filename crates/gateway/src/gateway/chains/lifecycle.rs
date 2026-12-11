@@ -397,16 +397,86 @@ impl Gateway {
             .await;
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Build the structured `outcome_details` JSON for a terminal chain audit
+    /// record, including step results and any parallel sub-step breakdown.
+    fn build_chain_terminal_outcome_details(chain_state: &ChainState) -> serde_json::Value {
+        let step_results_json: Vec<serde_json::Value> = chain_state
+            .step_results
+            .iter()
+            .map(|sr| match sr {
+                Some(r) => {
+                    let mut v = serde_json::json!({
+                        "step_name": r.step_name,
+                        "success": r.success,
+                        "completed_at": r.completed_at.to_rfc3339(),
+                    });
+                    if let Some(ref err) = r.error {
+                        v["error"] = serde_json::Value::String(err.clone());
+                    }
+                    v
+                }
+                None => serde_json::Value::Null,
+            })
+            .collect();
+
+        let status_str = match chain_state.status {
+            ChainStatus::Running => "running",
+            ChainStatus::Completed => "completed",
+            ChainStatus::Failed => "failed",
+            ChainStatus::Cancelled => "cancelled",
+            ChainStatus::TimedOut => "timed_out",
+            ChainStatus::WaitingSubChain => "waiting_sub_chain",
+            ChainStatus::WaitingParallel => "waiting_parallel",
+            ChainStatus::WaitingTimer => "waiting_timer",
+            ChainStatus::WaitingSignal => "waiting_signal",
+            ChainStatus::WaitingWorker => "waiting_worker",
+            ChainStatus::WaitingProvider => "waiting_provider",
+        };
+
+        let mut outcome_details = serde_json::json!({
+            "chain_name": chain_state.chain_name,
+            "total_steps": chain_state.total_steps,
+            "completed_steps": chain_state.step_results.iter().filter(|r| r.is_some()).count(),
+            "current_step": chain_state.current_step,
+            "status": status_str,
+            "cancel_reason": chain_state.cancel_reason,
+            "cancelled_by": chain_state.cancelled_by,
+            "step_results": step_results_json,
+        });
+        if !chain_state.execution_path.is_empty() {
+            outcome_details["execution_path"] = serde_json::json!(chain_state.execution_path);
+        }
+
+        if !chain_state.parallel_sub_results.is_empty() {
+            let sub_results: serde_json::Value = chain_state
+                .parallel_sub_results
+                .iter()
+                .map(|(name, sr)| {
+                    let mut v = serde_json::json!({
+                        "step_name": name,
+                        "success": sr.success,
+                        "completed_at": sr.completed_at.to_rfc3339(),
+                    });
+                    if let Some(ref body) = sr.response_body {
+                        v["response_body"] = body.clone();
+                    }
+                    if let Some(ref err) = sr.error {
+                        v["error"] = serde_json::Value::String(err.clone());
+                    }
+                    v
+                })
+                .collect();
+            outcome_details["parallel_sub_results"] = sub_results;
+        }
+        outcome_details
+    }
+
     async fn emit_chain_terminal_effects(
         &self,
         chain_state: &ChainState,
         outcome: &str,
         include_history: bool,
     ) {
-        // Record the terminal outcome in the execution history. The history
-        // key inherits the completed-chain TTL so it expires together with
-        // the chain state.
         let terminal_event = Self::terminal_chain_history_event(chain_state, outcome);
         if include_history
             && let Some(event) = terminal_event
@@ -417,147 +487,80 @@ impl Gateway {
             warn!(%error, chain_id = %chain_state.chain_id, "terminal chain history retained for recovery");
         }
 
-        if let Some(ref audit) = self.audit {
-            let now = self.clock.now();
+        let Some(ref audit) = self.audit else {
+            return;
+        };
 
-            let step_results_json: Vec<serde_json::Value> = chain_state
-                .step_results
-                .iter()
-                .map(|sr| match sr {
-                    Some(r) => {
-                        let mut v = serde_json::json!({
-                            "step_name": r.step_name,
-                            "success": r.success,
-                            "completed_at": r.completed_at.to_rfc3339(),
-                        });
-                        if let Some(ref err) = r.error {
-                            v["error"] = serde_json::Value::String(err.clone());
-                        }
-                        v
-                    }
-                    None => serde_json::Value::Null,
-                })
-                .collect();
+        let now = self.clock.now();
+        let outcome_details = Self::build_chain_terminal_outcome_details(chain_state);
 
-            let status_str = match chain_state.status {
-                ChainStatus::Running => "running",
-                ChainStatus::Completed => "completed",
-                ChainStatus::Failed => "failed",
-                ChainStatus::Cancelled => "cancelled",
-                ChainStatus::TimedOut => "timed_out",
-                ChainStatus::WaitingSubChain => "waiting_sub_chain",
-                ChainStatus::WaitingParallel => "waiting_parallel",
-                ChainStatus::WaitingTimer => "waiting_timer",
-                ChainStatus::WaitingSignal => "waiting_signal",
-                ChainStatus::WaitingWorker => "waiting_worker",
-                ChainStatus::WaitingProvider => "waiting_provider",
-            };
+        #[allow(clippy::cast_possible_wrap)]
+        let expires_at = self
+            .effective_audit_ttl(&chain_state.namespace, &chain_state.tenant)
+            .await
+            .map(|secs| chain_state.started_at + chrono::Duration::seconds(secs as i64));
 
-            let mut outcome_details = serde_json::json!({
-                "chain_name": chain_state.chain_name,
-                "total_steps": chain_state.total_steps,
-                "completed_steps": chain_state.step_results.iter().filter(|r| r.is_some()).count(),
-                "current_step": chain_state.current_step,
-                "status": status_str,
-                "cancel_reason": chain_state.cancel_reason,
-                "cancelled_by": chain_state.cancelled_by,
-                "step_results": step_results_json,
-            });
-            if !chain_state.execution_path.is_empty() {
-                outcome_details["execution_path"] = serde_json::json!(chain_state.execution_path);
-            }
+        let action_payload = if self.audit_store_payload {
+            Some(chain_state.origin_action.payload.clone())
+        } else {
+            None
+        };
 
-            // --- Gap 3 & 6: Include parallel sub-step results breakdown ---
-            if !chain_state.parallel_sub_results.is_empty() {
-                let sub_results: serde_json::Value = chain_state
-                    .parallel_sub_results
-                    .iter()
-                    .map(|(name, sr)| {
-                        let mut v = serde_json::json!({
-                            "step_name": name,
-                            "success": sr.success,
-                            "completed_at": sr.completed_at.to_rfc3339(),
-                        });
-                        if let Some(ref body) = sr.response_body {
-                            v["response_body"] = body.clone();
-                        }
-                        if let Some(ref err) = sr.error {
-                            v["error"] = serde_json::Value::String(err.clone());
-                        }
-                        v
-                    })
-                    .collect();
-                outcome_details["parallel_sub_results"] = sub_results;
-            }
+        let duration_ms = (now - chain_state.started_at).num_milliseconds();
+        #[allow(clippy::cast_sign_loss)]
+        let duration_ms = duration_ms.max(0) as u64;
 
-            #[allow(clippy::cast_possible_wrap)]
-            let expires_at = self
-                .effective_audit_ttl(&chain_state.namespace, &chain_state.tenant)
-                .await
-                .map(|secs| chain_state.started_at + chrono::Duration::seconds(secs as i64));
+        let record = AuditRecord {
+            // One terminal record per chain. Reconciliation uses this
+            // stable ID as the durable receipt after an interrupted
+            // best-effort audit write.
+            id: format!("chain-terminal-{}", chain_state.chain_id),
+            action_id: chain_state.origin_action.id.to_string(),
+            chain_id: Some(chain_state.chain_id.clone()),
+            namespace: chain_state.namespace.clone(),
+            tenant: chain_state.tenant.clone(),
+            provider: "chain".to_owned(),
+            action_type: chain_state.chain_name.clone(),
+            verdict: "chain".to_owned(),
+            matched_rule: None,
+            outcome: outcome.to_owned(),
+            action_payload,
+            verdict_details: serde_json::json!({}),
+            outcome_details,
+            metadata: enrich_audit_metadata(&chain_state.origin_action),
+            dispatched_at: chain_state.started_at,
+            completed_at: now,
+            duration_ms,
+            expires_at,
+            caller_id: chain_state
+                .caller
+                .as_ref()
+                .map(|c| c.id.clone())
+                .unwrap_or_default(),
+            auth_method: chain_state
+                .caller
+                .as_ref()
+                .map(|c| c.auth_method.clone())
+                .unwrap_or_default(),
+            record_hash: None,
+            previous_hash: None,
+            sequence_number: None,
+            attachment_metadata: Vec::new(),
+            signature: None,
+            signer_id: None,
+            kid: None,
+            canonical_hash: None,
+        };
 
-            let action_payload = if self.audit_store_payload {
-                Some(chain_state.origin_action.payload.clone())
-            } else {
-                None
-            };
-
-            let duration_ms = (now - chain_state.started_at).num_milliseconds();
-            #[allow(clippy::cast_sign_loss)]
-            let duration_ms = duration_ms.max(0) as u64;
-
-            let record = AuditRecord {
-                // One terminal record per chain. Reconciliation uses this
-                // stable ID as the durable receipt after an interrupted
-                // best-effort audit write.
-                id: format!("chain-terminal-{}", chain_state.chain_id),
-                action_id: chain_state.origin_action.id.to_string(),
-                chain_id: Some(chain_state.chain_id.clone()),
-                namespace: chain_state.namespace.clone(),
-                tenant: chain_state.tenant.clone(),
-                provider: "chain".to_owned(),
-                action_type: chain_state.chain_name.clone(),
-                verdict: "chain".to_owned(),
-                matched_rule: None,
-                outcome: outcome.to_owned(),
-                action_payload,
-                verdict_details: serde_json::json!({}),
-                outcome_details,
-                metadata: enrich_audit_metadata(&chain_state.origin_action),
-                dispatched_at: chain_state.started_at,
-                completed_at: now,
-                duration_ms,
-                expires_at,
-                caller_id: chain_state
-                    .caller
-                    .as_ref()
-                    .map(|c| c.id.clone())
-                    .unwrap_or_default(),
-                auth_method: chain_state
-                    .caller
-                    .as_ref()
-                    .map(|c| c.auth_method.clone())
-                    .unwrap_or_default(),
-                record_hash: None,
-                previous_hash: None,
-                sequence_number: None,
-                attachment_metadata: Vec::new(),
-                signature: None,
-                signer_id: None,
-                kid: None,
-                canonical_hash: None,
-            };
-
-            match audit.get_by_id(&record.id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    if let Err(error) = audit.record(record).await {
-                        warn!(%error, chain_id = %chain_state.chain_id, "terminal chain audit retained for recovery");
-                    }
+        match audit.get_by_id(&record.id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if let Err(error) = audit.record(record).await {
+                    warn!(%error, chain_id = %chain_state.chain_id, "terminal chain audit retained for recovery");
                 }
-                Err(error) => {
-                    warn!(%error, chain_id = %chain_state.chain_id, "terminal chain audit receipt check failed");
-                }
+            }
+            Err(error) => {
+                warn!(%error, chain_id = %chain_state.chain_id, "terminal chain audit receipt check failed");
             }
         }
     }
