@@ -558,10 +558,6 @@ fn root_admission(record: &ContextRecord, state: &CoordinatorSnapshot) -> RootCo
         evaluated_authority: state.stamp(),
     }
 }
-#[allow(
-    clippy::too_many_lines,
-    reason = "evaluate the complete source and recipient admission at one snapshot"
-)]
 fn check_admission(
     state: &CoordinatorSnapshot,
     record: &ContextRecord,
@@ -635,11 +631,25 @@ fn check_admission(
         &lineage.limits,
         now,
     )?;
+    check_delegated_budget_and_ingress(state, record, &source, d, lineage, original, clock, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_delegated_budget_and_ingress(
+    state: &CoordinatorSnapshot,
+    record: &ContextRecord,
+    source: &VerifiedExecutionContext,
+    d: &DelegatedLineage,
+    lineage: &super::children::ChildLineage,
+    original: &DelegationGrant,
+    clock: &dyn Clock,
+    now: i64,
+) -> Result<(), CoordinationError> {
     crate::permit::evaluate_with_availability(
         state,
         &PermittedAttempt {
             id: "delegated-admission",
-            context: &source,
+            context: source,
             permits: &d.source_permits,
             effect: &original.ingress_effect,
             request_digest: &d.source.request_digest,

@@ -314,7 +314,6 @@ impl LedgerArchiveSink for ParquetArchive {
             .map_err(|_| Error::Storage("archive worker stopped".into()))?
             .map_err(Error::Storage)
     }
-    #[allow(clippy::too_many_lines)]
     async fn cleanup(&self, now: chrono::DateTime<chrono::Utc>) -> Result<u64> {
         use futures::TryStreamExt;
         let prefix = Path::from(self.prefix.clone());
@@ -338,61 +337,85 @@ impl LedgerArchiveSink for ParquetArchive {
             manifest.objects.retain(|o| o.expires_at > now);
             // Keep compacting work bounded. Old files remain for in-flight external readers.
             if manifest.objects.len() >= 16 {
-                let mut selected = vec![];
-                let mut bytes = 0;
-                for object in &manifest.objects {
-                    if selected.len() < 16 && bytes + object.uncompressed_bytes <= 32 * 1024 * 1024
-                    {
-                        bytes += object.uncompressed_bytes;
-                        selected.push(object.clone());
-                    }
-                }
-                if selected.len() < 2 {
-                    selected.clear();
-                }
-                let mut entries = std::collections::BTreeMap::new();
-                for object in &selected {
-                    let bytes = self
-                        .store
-                        .get(&Path::from(object.path.clone()))
-                        .await
-                        .map_err(|e| Error::Storage(e.to_string()))?
-                        .bytes()
-                        .await
-                        .map_err(|e| Error::Storage(e.to_string()))?;
-                    if hex::encode(Sha256::digest(&bytes)) != object.sha256 {
-                        return Err(Error::Storage("archive checksum mismatch".into()));
-                    }
-                    let rows = tokio::task::spawn_blocking(move || decode(bytes))
-                        .await
-                        .map_err(|e| Error::Storage(e.to_string()))??;
-                    for entry in rows {
-                        if entry.archive_until > now {
-                            entries.insert(entry.id.clone(), entry);
-                        }
-                    }
-                }
-                if !entries.is_empty() {
-                    let partition = meta.location.as_ref().trim_end_matches("/manifest.json");
-                    let compacted = write_object(
-                        self.store.as_ref(),
-                        partition,
-                        entries.into_values().collect(),
-                    )
+                self.compact_manifest_objects(&meta.location, &mut manifest, now)
                     .await?;
-                    manifest
-                        .objects
-                        .retain(|object| !selected.iter().any(|old| old.path == object.path));
-                    manifest.objects.push(compacted);
-                }
             }
             if save_manifest(self.store.as_ref(), &meta.location, &manifest, mode).await? {
                 removed += expired.len() as u64;
             }
         }
+        self.gc_unreferenced_parquet_objects(&prefix, now).await?;
+        Ok(removed)
+    }
+}
+
+impl ParquetArchive {
+    async fn compact_manifest_objects(
+        &self,
+        manifest_location: &Path,
+        manifest: &mut Manifest,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        let mut selected = vec![];
+        let mut bytes = 0;
+        for object in &manifest.objects {
+            if selected.len() < 16 && bytes + object.uncompressed_bytes <= 32 * 1024 * 1024 {
+                bytes += object.uncompressed_bytes;
+                selected.push(object.clone());
+            }
+        }
+        if selected.len() < 2 {
+            selected.clear();
+        }
+        let mut entries = std::collections::BTreeMap::new();
+        for object in &selected {
+            let bytes = self
+                .store
+                .get(&Path::from(object.path.clone()))
+                .await
+                .map_err(|e| Error::Storage(e.to_string()))?
+                .bytes()
+                .await
+                .map_err(|e| Error::Storage(e.to_string()))?;
+            if hex::encode(Sha256::digest(&bytes)) != object.sha256 {
+                return Err(Error::Storage("archive checksum mismatch".into()));
+            }
+            let rows = tokio::task::spawn_blocking(move || decode(bytes))
+                .await
+                .map_err(|e| Error::Storage(e.to_string()))??;
+            for entry in rows {
+                if entry.archive_until > now {
+                    entries.insert(entry.id.clone(), entry);
+                }
+            }
+        }
+        if !entries.is_empty() {
+            let partition = manifest_location
+                .as_ref()
+                .trim_end_matches("/manifest.json");
+            let compacted = write_object(
+                self.store.as_ref(),
+                partition,
+                entries.into_values().collect(),
+            )
+            .await?;
+            manifest
+                .objects
+                .retain(|object| !selected.iter().any(|old| old.path == object.path));
+            manifest.objects.push(compacted);
+        }
+        Ok(())
+    }
+
+    async fn gc_unreferenced_parquet_objects(
+        &self,
+        prefix: &Path,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        use futures::TryStreamExt;
         // Garbage collection is separate from manifest publication. A 24-hour grace period
         // protects readers holding an earlier manifest and in-flight archive publications.
-        let mut listing = self.store.list(Some(&prefix));
+        let mut listing = self.store.list(Some(prefix));
         while let Some(meta) = listing
             .try_next()
             .await
@@ -425,7 +448,7 @@ impl LedgerArchiveSink for ParquetArchive {
                     .map_err(|e| Error::Storage(e.to_string()))?;
             }
         }
-        Ok(removed)
+        Ok(())
     }
 }
 fn decode(bytes: bytes::Bytes) -> Result<Vec<LedgerEntry>> {
