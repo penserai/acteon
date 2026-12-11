@@ -105,121 +105,14 @@ impl From<ToolResultStatusKind> for BusToolResultStatus {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn run(
     ops: &OpsClient,
     args: &ToolCallsArgs,
     format: &OutputFormat,
 ) -> anyhow::Result<()> {
     match &args.command {
-        ToolCallsCommand::Post {
-            conversation_id,
-            call_id,
-            tool,
-            arguments,
-            sender,
-            correlation_id,
-            reply_to,
-            metadata,
-            require_approval,
-            approval_reason,
-            approval_ttl_ms,
-        } => {
-            let arguments = arguments
-                .as_deref()
-                .map(parse_json_arg)
-                .transpose()?
-                .unwrap_or(serde_json::Value::Null);
-            let req = PostBusToolCall {
-                call_id: call_id.clone(),
-                tool: tool.clone(),
-                arguments,
-                correlation_id: correlation_id.clone(),
-                reply_to: reply_to.clone(),
-                sender: sender.clone(),
-                metadata: metadata.iter().cloned().collect::<HashMap<_, _>>(),
-                require_approval: *require_approval,
-                approval_reason: approval_reason.clone(),
-                approval_ttl_ms: *approval_ttl_ms,
-            };
-            let outcome = ops
-                .client()
-                .post_bus_tool_call(conversation_id, &req)
-                .await?;
-            match (format, outcome) {
-                (OutputFormat::Json, PostBusToolCallOutcome::Produced(r)) => {
-                    info!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "outcome": "produced",
-                            "receipt": r,
-                        }))?
-                    );
-                }
-                (OutputFormat::Json, PostBusToolCallOutcome::Parked(p)) => {
-                    info!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "outcome": "parked",
-                            "approval": p,
-                        }))?
-                    );
-                }
-                (OutputFormat::Text, PostBusToolCallOutcome::Produced(r)) => info!(
-                    call_id = %r.call_id,
-                    events_topic = %r.events_topic,
-                    partition = r.partition,
-                    offset = r.offset,
-                    cursor = %r.cursor,
-                    "Tool-call produced"
-                ),
-                (OutputFormat::Text, PostBusToolCallOutcome::Parked(p)) => info!(
-                    approval_id = %p.approval_id,
-                    correlation_token = %p.correlation_token,
-                    expires_at = %p.expires_at,
-                    "Tool-call parked for approval"
-                ),
-            }
-        }
-        ToolCallsCommand::PostResult {
-            conversation_id,
-            call_id,
-            status,
-            output,
-            error_message,
-            correlation_id,
-            sender,
-            metadata,
-        } => {
-            let output = output
-                .as_deref()
-                .map(parse_json_arg)
-                .transpose()?
-                .unwrap_or(serde_json::Value::Null);
-            let req = PostBusToolResult {
-                call_id: call_id.clone(),
-                status: BusToolResultStatus::from(status.clone()),
-                output,
-                error_message: error_message.clone(),
-                correlation_id: correlation_id.clone(),
-                sender: sender.clone(),
-                metadata: metadata.iter().cloned().collect::<HashMap<_, _>>(),
-            };
-            let receipt = ops
-                .client()
-                .post_bus_tool_result(conversation_id, &req)
-                .await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&receipt)?),
-                OutputFormat::Text => info!(
-                    call_id = %receipt.call_id,
-                    events_topic = %receipt.events_topic,
-                    partition = receipt.partition,
-                    offset = receipt.offset,
-                    "Tool-result produced"
-                ),
-            }
-        }
+        ToolCallsCommand::Post { .. } => run_post(ops, &args.command, format).await,
+        ToolCallsCommand::PostResult { .. } => run_post_result(ops, &args.command, format).await,
         ToolCallsCommand::Lookup {
             call_id,
             conversation_id,
@@ -236,7 +129,135 @@ pub async fn run(
                 .lookup_bus_tool_result(call_id, &params)
                 .await?;
             info!("{}", serde_json::to_string_pretty(&lookup)?);
+            Ok(())
         }
+    }
+}
+
+async fn run_post(
+    ops: &OpsClient,
+    command: &ToolCallsCommand,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let ToolCallsCommand::Post {
+        conversation_id,
+        call_id,
+        tool,
+        arguments,
+        sender,
+        correlation_id,
+        reply_to,
+        metadata,
+        require_approval,
+        approval_reason,
+        approval_ttl_ms,
+    } = command
+    else {
+        unreachable!();
+    };
+    let arguments = arguments
+        .as_deref()
+        .map(parse_json_arg)
+        .transpose()?
+        .unwrap_or(serde_json::Value::Null);
+    let req = PostBusToolCall {
+        call_id: call_id.clone(),
+        tool: tool.clone(),
+        arguments,
+        correlation_id: correlation_id.clone(),
+        reply_to: reply_to.clone(),
+        sender: sender.clone(),
+        metadata: metadata.iter().cloned().collect::<HashMap<_, _>>(),
+        require_approval: *require_approval,
+        approval_reason: approval_reason.clone(),
+        approval_ttl_ms: *approval_ttl_ms,
+    };
+    let outcome = ops
+        .client()
+        .post_bus_tool_call(conversation_id, &req)
+        .await?;
+    match (format, outcome) {
+        (OutputFormat::Json, PostBusToolCallOutcome::Produced(r)) => {
+            info!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "outcome": "produced",
+                    "receipt": r,
+                }))?
+            );
+        }
+        (OutputFormat::Json, PostBusToolCallOutcome::Parked(p)) => {
+            info!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "outcome": "parked",
+                    "approval": p,
+                }))?
+            );
+        }
+        (OutputFormat::Text, PostBusToolCallOutcome::Produced(r)) => info!(
+            call_id = %r.call_id,
+            events_topic = %r.events_topic,
+            partition = r.partition,
+            offset = r.offset,
+            cursor = %r.cursor,
+            "Tool-call produced"
+        ),
+        (OutputFormat::Text, PostBusToolCallOutcome::Parked(p)) => info!(
+            approval_id = %p.approval_id,
+            correlation_token = %p.correlation_token,
+            expires_at = %p.expires_at,
+            "Tool-call parked for approval"
+        ),
+    }
+    Ok(())
+}
+
+async fn run_post_result(
+    ops: &OpsClient,
+    command: &ToolCallsCommand,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let ToolCallsCommand::PostResult {
+        conversation_id,
+        call_id,
+        status,
+        output,
+        error_message,
+        correlation_id,
+        sender,
+        metadata,
+    } = command
+    else {
+        unreachable!();
+    };
+    let output = output
+        .as_deref()
+        .map(parse_json_arg)
+        .transpose()?
+        .unwrap_or(serde_json::Value::Null);
+    let req = PostBusToolResult {
+        call_id: call_id.clone(),
+        status: BusToolResultStatus::from(status.clone()),
+        output,
+        error_message: error_message.clone(),
+        correlation_id: correlation_id.clone(),
+        sender: sender.clone(),
+        metadata: metadata.iter().cloned().collect::<HashMap<_, _>>(),
+    };
+    let receipt = ops
+        .client()
+        .post_bus_tool_result(conversation_id, &req)
+        .await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&receipt)?),
+        OutputFormat::Text => info!(
+            call_id = %receipt.call_id,
+            events_topic = %receipt.events_topic,
+            partition = receipt.partition,
+            offset = receipt.offset,
+            "Tool-result produced"
+        ),
     }
     Ok(())
 }
