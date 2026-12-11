@@ -909,11 +909,106 @@ impl Gateway {
         Ok(child_ids)
     }
 
+    /// Construct the initial [`ChainState`] for a newly admitted sub-chain.
+    fn build_sub_chain_state(
+        parent: &ChainState,
+        step_idx: usize,
+        child_id: &str,
+        sub_chain_name: &str,
+        sub_config: &ChainConfig,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> ChainState {
+        let total_steps = sub_config.steps.len();
+        let first_step = sub_config.steps[0].name.clone();
+
+        // Child timeout: min(parent remaining, sub-chain own timeout).
+        #[allow(clippy::cast_possible_wrap)]
+        let child_timeout = sub_config
+            .timeout_seconds
+            .map(|secs| now + chrono::Duration::seconds(secs as i64));
+        let expires_at = match (parent.expires_at, child_timeout) {
+            (Some(p), Some(c)) => Some(p.min(c)),
+            (Some(p), None) => Some(p),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+
+        ChainState {
+            state_version: None,
+            history_retention: None,
+            chain_id: child_id.to_owned(),
+            chain_name: sub_chain_name.to_owned(),
+            origin_action: parent.origin_action.clone(),
+            current_step: 0,
+            total_steps,
+            status: ChainStatus::Running,
+            terminal_outcome: None,
+            step_results: vec![None; total_steps],
+            started_at: now,
+            updated_at: now,
+            expires_at,
+            namespace: parent.namespace.clone(),
+            tenant: parent.tenant.clone(),
+            cancel_reason: None,
+            cancelled_by: None,
+            cancellation_handoff: None,
+            execution_path: vec![first_step],
+            parent_chain_id: Some(parent.chain_id.clone()),
+            parent_step_index: Some(step_idx),
+            child_chain_ids: Vec::new(),
+            task_id: None,
+            parallel_state: None,
+            parallel_sub_results: HashMap::new(),
+            step_attempts: vec![0; total_steps],
+            step_history: vec![Vec::new(); total_steps],
+            // Sub-chains inherit the originating caller for audit attribution.
+            caller: parent.caller.clone(),
+            chain_version: sub_config.version,
+            config_snapshot: None,
+            dispatch_receipt_id: None,
+            search_attributes: parent.search_attributes.clone(),
+            wait_state: None,
+        }
+    }
+
+    /// Write the pending-chain entry and schedule the child chain's initial
+    /// readiness timestamp.
+    async fn index_pending_sub_chain(
+        &self,
+        parent: &ChainState,
+        child_id: &str,
+        sub_chain_name: &str,
+        sub_config: &ChainConfig,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), GatewayError> {
+        let child_pending_key = StateKey::new(
+            parent.namespace.as_str(),
+            parent.tenant.as_str(),
+            KeyKind::PendingChains,
+            child_id,
+        );
+        let pending_val = serde_json::json!({
+            "chain_id": child_id,
+            "chain_name": sub_chain_name,
+            "started_at": now.to_rfc3339(),
+            "parent_chain_id": parent.chain_id,
+        });
+        self.state
+            .set(&child_pending_key, &pending_val.to_string(), None)
+            .await?;
+        let ready_at = sub_config.steps[0]
+            .delay_seconds
+            .map_or(0, |d| now.timestamp_millis() + (d.cast_signed() * 1000));
+        self.state
+            .index_chain_ready(&child_pending_key, ready_at)
+            .await?;
+        Ok(())
+    }
+
     /// Start a sub-chain as a child of the given parent chain.
     ///
     /// Creates a new `ChainState` for the child, links it to the parent, and
     /// persists both. Returns the child chain ID.
-    #[allow(clippy::too_many_lines)]
     async fn start_sub_chain(
         &self,
         parent: &mut ChainState,
@@ -961,58 +1056,16 @@ impl Gateway {
             }
             return Ok(existing.chain_id);
         }
+
         let now = self.clock.now();
-        let total_steps = sub_config.steps.len();
-        let first_step = sub_config.steps[0].name.clone();
-
-        // Child timeout: min(parent remaining, sub-chain own timeout).
-        #[allow(clippy::cast_possible_wrap)]
-        let child_timeout = sub_config
-            .timeout_seconds
-            .map(|secs| now + chrono::Duration::seconds(secs as i64));
-        let expires_at = match (parent.expires_at, child_timeout) {
-            (Some(p), Some(c)) => Some(p.min(c)),
-            (Some(p), None) => Some(p),
-            (None, Some(c)) => Some(c),
-            (None, None) => None,
-        };
-
-        let mut child_state = ChainState {
-            state_version: None,
-            history_retention: None,
-            chain_id: child_id.clone(),
-            chain_name: sub_chain_name.to_owned(),
-            origin_action: parent.origin_action.clone(),
-            current_step: 0,
-            total_steps,
-            status: ChainStatus::Running,
-            terminal_outcome: None,
-            step_results: vec![None; total_steps],
-            started_at: now,
-            updated_at: now,
-            expires_at,
-            namespace: parent.namespace.clone(),
-            tenant: parent.tenant.clone(),
-            cancel_reason: None,
-            cancelled_by: None,
-            cancellation_handoff: None,
-            execution_path: vec![first_step],
-            parent_chain_id: Some(parent.chain_id.clone()),
-            parent_step_index: Some(step_idx),
-            child_chain_ids: Vec::new(),
-            task_id: None,
-            parallel_state: None,
-            parallel_sub_results: HashMap::new(),
-            step_attempts: vec![0; total_steps],
-            step_history: vec![Vec::new(); total_steps],
-            // Sub-chains inherit the originating caller for audit attribution.
-            caller: parent.caller.clone(),
-            chain_version: sub_config.version,
-            config_snapshot: None,
-            dispatch_receipt_id: None,
-            search_attributes: parent.search_attributes.clone(),
-            wait_state: None,
-        };
+        let mut child_state = Self::build_sub_chain_state(
+            parent,
+            step_idx,
+            &child_id,
+            sub_chain_name,
+            &sub_config,
+            now,
+        );
 
         self.pin_chain_definition(&parent.namespace, &parent.tenant, &sub_config)
             .await?;
@@ -1041,7 +1094,6 @@ impl Gateway {
         )
         .await;
 
-        // Persist child chain state.
         let child_key = StateKey::new(
             parent.namespace.as_str(),
             parent.tenant.as_str(),
@@ -1050,40 +1102,17 @@ impl Gateway {
         );
         self.persist_chain_state(&child_key, &mut child_state, None)
             .await?;
-
-        // Index child chain for processing.
-        let child_pending_key = StateKey::new(
-            parent.namespace.as_str(),
-            parent.tenant.as_str(),
-            KeyKind::PendingChains,
-            &child_id,
-        );
-        let pending_val = serde_json::json!({
-            "chain_id": &child_id,
-            "chain_name": sub_chain_name,
-            "started_at": now.to_rfc3339(),
-            "parent_chain_id": parent.chain_id,
-        });
-        self.state
-            .set(&child_pending_key, &pending_val.to_string(), None)
-            .await?;
-        let ready_at = sub_config.steps[0]
-            .delay_seconds
-            .map_or(0, |d| now.timestamp_millis() + (d.cast_signed() * 1000));
-        self.state
-            .index_chain_ready(&child_pending_key, ready_at)
+        self.index_pending_sub_chain(parent, &child_id, sub_chain_name, &sub_config, now)
             .await?;
 
-        // Link child to parent.
         parent.child_chain_ids.push(child_id.clone());
-
         self.metrics.increment_chains_started();
 
         info!(
             parent_chain_id = %parent.chain_id,
             child_chain_id = %child_id,
             sub_chain = %sub_chain_name,
-            total_steps = total_steps,
+            total_steps = child_state.total_steps,
             "sub-chain execution started"
         );
 

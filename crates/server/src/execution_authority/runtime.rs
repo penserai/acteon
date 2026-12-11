@@ -144,11 +144,126 @@ pub struct ExecutionAuthorityRuntime {
     clock: Arc<dyn Clock>,
     encryptor: Option<Arc<acteon_crypto::PayloadEncryptor>>,
 }
+struct InstalledScopeAgents {
+    agents: BTreeMap<String, Arc<acteon_gateway::agent_runtime::AgentProviderRuntime>>,
+    agent_bindings:
+        BTreeMap<(String, String), Arc<acteon_gateway::agent_runtime::AgentProviderRuntime>>,
+}
+
 impl ExecutionAuthorityRuntime {
+    fn install_scope_executors(
+        registry: &ExecutionProviderRegistry,
+        prepared: &PreparedExecutionScope,
+        coordinator: &AuthorityCoordinator,
+        contexts: &Arc<TrustedContextStore>,
+        dependencies: &ExecutionRuntimeDependencies,
+        executors: &mut Vec<GovernedProviderExecutor>,
+    ) -> Result<(), String> {
+        let declaration = prepared.declaration();
+        for route in &declaration.routes {
+            let actual = &registry.entries[&route.provider].actual;
+            let probe = Action::new(
+                declaration.namespace.as_str(),
+                declaration.tenant.as_str(),
+                route.provider.as_str(),
+                &route.action_type,
+                serde_json::Value::Null,
+            );
+            let binding = prepared
+                .catalog()
+                .resolve(&probe, actual)
+                .map_err(|_| "unqualified runtime provider")?;
+            // Each driver retains shared concurrency across requests.
+            executors.push(
+                GovernedProviderExecutor::new(
+                    dependencies.state.clone(),
+                    coordinator.clone(),
+                    contexts.clone(),
+                    binding.clone(),
+                    dependencies.executor.clone(),
+                    dependencies.clock.clone(),
+                    dependencies.encryptor.clone(),
+                )
+                .map_err(|_| "invalid execution driver")?,
+            );
+        }
+        Ok(())
+    }
+
+    fn install_scope_agents(
+        prepared: &PreparedExecutionScope,
+        coordinator: &AuthorityCoordinator,
+        contexts: &Arc<TrustedContextStore>,
+        dependencies: &ExecutionRuntimeDependencies,
+    ) -> Result<InstalledScopeAgents, String> {
+        let mut agents = BTreeMap::new();
+        let mut agent_bindings = BTreeMap::new();
+        for (id, agent) in &prepared.agents {
+            let runtime = acteon_gateway::agent_runtime::AgentProviderRuntime::new_trusted(
+                acteon_gateway::agent_runtime::AgentRuntimeDependencies {
+                    state: dependencies.state.clone(),
+                    coordinator: coordinator.clone(),
+                    contexts: contexts.clone(),
+                    clock: dependencies.clock.clone(),
+                    stream_tx: dependencies.stream_tx.clone(),
+                    audit: dependencies.audit.clone(),
+                },
+                agent.binding.clone(),
+                agent.bound.clone(),
+                dependencies.executor.clone(),
+            )
+            .map_err(|_| "invalid agent runtime")?;
+            let runtime = Arc::new(runtime);
+            if agent_bindings.values().any(
+                |installed: &Arc<acteon_gateway::agent_runtime::AgentProviderRuntime>| {
+                    installed.binding_digest() == agent.binding.digest()
+                },
+            ) {
+                return Err("duplicate agent runtime binding".into());
+            }
+            agent_bindings.insert(
+                (id.clone(), agent.binding.digest().to_owned()),
+                runtime.clone(),
+            );
+            agents.insert(id.clone(), runtime);
+        }
+        for ((id, digest), agent) in &prepared.retained_agents {
+            let runtime = Arc::new(
+                acteon_gateway::agent_runtime::AgentProviderRuntime::new_trusted(
+                    acteon_gateway::agent_runtime::AgentRuntimeDependencies {
+                        state: dependencies.state.clone(),
+                        coordinator: coordinator.clone(),
+                        contexts: contexts.clone(),
+                        clock: dependencies.clock.clone(),
+                        stream_tx: dependencies.stream_tx.clone(),
+                        audit: dependencies.audit.clone(),
+                    },
+                    agent.binding.clone(),
+                    agent.bound.clone(),
+                    dependencies.executor.clone(),
+                )
+                .map_err(|_| "invalid retained agent runtime")?,
+            );
+            if agent.agent_id != *id
+                || agent.binding.digest() != digest
+                || agent_bindings
+                    .values()
+                    .any(|installed| installed.binding_digest() == agent.binding.digest())
+                || agent_bindings
+                    .insert((id.clone(), digest.clone()), runtime)
+                    .is_some()
+            {
+                return Err("duplicate retained agent runtime".into());
+            }
+        }
+        Ok(InstalledScopeAgents {
+            agents,
+            agent_bindings,
+        })
+    }
+
     /// Prepare must already have validated the entire deployment. Qualification,
     /// context keys and executor settings are checked before backend mutation.
-    // Keep the ordered qualification and authority checks visible together.
-    #[allow(clippy::too_many_lines)]
     pub async fn install(
         registry: &ExecutionProviderRegistry,
         prepared: Vec<PreparedExecutionScope>,
@@ -194,93 +309,18 @@ impl ExecutionAuthorityRuntime {
                 )
                 .map_err(|_| "invalid execution context store")?,
             );
-            for route in &declaration.routes {
-                let actual = &registry.entries[&route.provider].actual;
-                let probe = Action::new(
-                    declaration.namespace.as_str(),
-                    declaration.tenant.as_str(),
-                    route.provider.as_str(),
-                    &route.action_type,
-                    serde_json::Value::Null,
-                );
-                let binding = prepared
-                    .catalog()
-                    .resolve(&probe, actual)
-                    .map_err(|_| "unqualified runtime provider")?;
-                // Each driver retains shared concurrency across requests.
-                executors.push(
-                    GovernedProviderExecutor::new(
-                        dependencies.state.clone(),
-                        coordinator.clone(),
-                        contexts.clone(),
-                        binding.clone(),
-                        dependencies.executor.clone(),
-                        dependencies.clock.clone(),
-                        dependencies.encryptor.clone(),
-                    )
-                    .map_err(|_| "invalid execution driver")?,
-                );
-            }
-            let mut agents = BTreeMap::new();
-            let mut agent_bindings = BTreeMap::new();
-            for (id, agent) in &prepared.agents {
-                let runtime = acteon_gateway::agent_runtime::AgentProviderRuntime::new_trusted(
-                    acteon_gateway::agent_runtime::AgentRuntimeDependencies {
-                        state: dependencies.state.clone(),
-                        coordinator: coordinator.clone(),
-                        contexts: contexts.clone(),
-                        clock: dependencies.clock.clone(),
-                        stream_tx: dependencies.stream_tx.clone(),
-                        audit: dependencies.audit.clone(),
-                    },
-                    agent.binding.clone(),
-                    agent.bound.clone(),
-                    dependencies.executor.clone(),
-                )
-                .map_err(|_| "invalid agent runtime")?;
-                let runtime = Arc::new(runtime);
-                if agent_bindings.values().any(
-                    |installed: &Arc<acteon_gateway::agent_runtime::AgentProviderRuntime>| {
-                        installed.binding_digest() == agent.binding.digest()
-                    },
-                ) {
-                    return Err("duplicate agent runtime binding".into());
-                }
-                agent_bindings.insert(
-                    (id.clone(), agent.binding.digest().to_owned()),
-                    runtime.clone(),
-                );
-                agents.insert(id.clone(), runtime);
-            }
-            for ((id, digest), agent) in &prepared.retained_agents {
-                let runtime = Arc::new(
-                    acteon_gateway::agent_runtime::AgentProviderRuntime::new_trusted(
-                        acteon_gateway::agent_runtime::AgentRuntimeDependencies {
-                            state: dependencies.state.clone(),
-                            coordinator: coordinator.clone(),
-                            contexts: contexts.clone(),
-                            clock: dependencies.clock.clone(),
-                            stream_tx: dependencies.stream_tx.clone(),
-                            audit: dependencies.audit.clone(),
-                        },
-                        agent.binding.clone(),
-                        agent.bound.clone(),
-                        dependencies.executor.clone(),
-                    )
-                    .map_err(|_| "invalid retained agent runtime")?,
-                );
-                if agent.agent_id != *id
-                    || agent.binding.digest() != digest
-                    || agent_bindings
-                        .values()
-                        .any(|installed| installed.binding_digest() == agent.binding.digest())
-                    || agent_bindings
-                        .insert((id.clone(), digest.clone()), runtime)
-                        .is_some()
-                {
-                    return Err("duplicate retained agent runtime".into());
-                }
-            }
+            Self::install_scope_executors(
+                registry,
+                &prepared,
+                &coordinator,
+                &contexts,
+                &dependencies,
+                &mut executors,
+            )?;
+            let InstalledScopeAgents {
+                agents,
+                agent_bindings,
+            } = Self::install_scope_agents(&prepared, &coordinator, &contexts, &dependencies)?;
             let peer_mesh = Self::install_peer_transports(&prepared, &coordinator, &dependencies)?;
             let federation_capability =
                 Self::install_federation_capability(&prepared, &dependencies)?;
