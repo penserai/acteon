@@ -226,7 +226,6 @@ impl Gateway {
     /// turn. Reference discovery and pin deletion are separate resumable
     /// traversals, so neither backend population is materialized in memory.
     /// The explicit maintenance API below remains a complete sweep.
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn gc_pinned_definitions_bounded(
         &self,
         progress: &mut PinnedDefinitionGcProgress,
@@ -241,70 +240,91 @@ impl Gateway {
         }
 
         if progress.phase == PinnedDefinitionGcPhase::References {
-            let mut tick = progress.chain_scan.tick(budget)?;
-            let mut abort = None;
-            loop {
-                let entry = tokio::select! {
-                    biased;
-                    () = stop.cancelled() => break,
-                    result = tick.next(|after, limit| async move {
-                        self.state
-                            .scan_keys_by_kind_page_bounded(
-                                KeyKind::Chain,
-                                after.as_deref(),
-                                limit,
-                            )
-                            .await
-                    }) => result?,
-                };
-                let Some((key, raw)) = entry else { break };
-                let parts: Vec<&str> = key.splitn(4, ':').collect();
-                if parts.len() < 4 {
-                    continue;
-                }
-                let json = match self.decrypt_state_value(&raw) {
-                    Ok(json) => json,
-                    Err(error) => {
-                        abort = Some(GatewayError::ChainError(format!(
-                            "pinned-definition GC aborted: failed to decrypt chain state {key}: {error}"
-                        )));
-                        break;
-                    }
-                };
-                let value: serde_json::Value = match serde_json::from_str(&json) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        abort = Some(GatewayError::ChainError(format!(
-                            "pinned-definition GC aborted: failed to parse chain state {key}: {error}"
-                        )));
-                        break;
-                    }
-                };
-                let Some(name) = value.get("chain_name").and_then(|value| value.as_str()) else {
-                    continue;
-                };
-                let version = value
-                    .get("chain_version")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(1);
-                progress.referenced.insert((
-                    parts[0].to_owned(),
-                    parts[1].to_owned(),
-                    name.to_owned(),
-                    version,
-                ));
-            }
-            let complete = tick.stats().traversal_complete;
-            if let Some(error) = abort {
-                *progress = PinnedDefinitionGcProgress::default();
-                return Err(error);
-            }
-            if complete {
-                progress.phase = PinnedDefinitionGcPhase::Pins;
-            }
+            self.gc_scan_pinned_references(progress, budget, stop)
+                .await?;
             return Ok(0);
         }
 
+        self.gc_sweep_unreferenced_pins(progress, budget, stop)
+            .await
+    }
+
+    async fn gc_scan_pinned_references(
+        &self,
+        progress: &mut PinnedDefinitionGcProgress,
+        budget: ScanBudget,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), GatewayError> {
+        let mut tick = progress.chain_scan.tick(budget)?;
+        let mut abort = None;
+        loop {
+            let entry = tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                result = tick.next(|after, limit| async move {
+                    self.state
+                        .scan_keys_by_kind_page_bounded(
+                            KeyKind::Chain,
+                            after.as_deref(),
+                            limit,
+                        )
+                        .await
+                }) => result?,
+            };
+            let Some((key, raw)) = entry else { break };
+            let parts: Vec<&str> = key.splitn(4, ':').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let json = match self.decrypt_state_value(&raw) {
+                Ok(json) => json,
+                Err(error) => {
+                    abort = Some(GatewayError::ChainError(format!(
+                        "pinned-definition GC aborted: failed to decrypt chain state {key}: {error}"
+                    )));
+                    break;
+                }
+            };
+            let value: serde_json::Value = match serde_json::from_str(&json) {
+                Ok(value) => value,
+                Err(error) => {
+                    abort = Some(GatewayError::ChainError(format!(
+                        "pinned-definition GC aborted: failed to parse chain state {key}: {error}"
+                    )));
+                    break;
+                }
+            };
+            let Some(name) = value.get("chain_name").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let version = value
+                .get("chain_version")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
+            progress.referenced.insert((
+                parts[0].to_owned(),
+                parts[1].to_owned(),
+                name.to_owned(),
+                version,
+            ));
+        }
+        let complete = tick.stats().traversal_complete;
+        if let Some(error) = abort {
+            *progress = PinnedDefinitionGcProgress::default();
+            return Err(error);
+        }
+        if complete {
+            progress.phase = PinnedDefinitionGcPhase::Pins;
+        }
+        Ok(())
+    }
+
+    async fn gc_sweep_unreferenced_pins(
+        &self,
+        progress: &mut PinnedDefinitionGcProgress,
+        budget: ScanBudget,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<usize, GatewayError> {
         let mut deleted = 0usize;
         let mut tick = progress.pin_scan.tick(budget)?;
         loop {
@@ -397,7 +417,6 @@ impl Gateway {
     /// clock: restarting must not make a delayed step, retry, or parked wait
     /// eligible early. Signal buffers are authoritative for an immediately
     /// wakeable signal wait.
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn repair_chain_discovery(
         &self,
         chain_state: &ChainState,
@@ -422,48 +441,65 @@ impl Gateway {
             .await?;
 
         let now = self.clock.now();
-        let ready_at = match chain_state.status {
-            ChainStatus::Running => {
-                let chain_config = self.execution_config(chain_state).await?.ok_or_else(|| {
-                    GatewayError::ChainError(format!(
-                        "chain configuration not found during discovery repair: {}",
-                        chain_state.chain_name
-                    ))
-                })?;
-                let step = chain_config
-                    .steps
+        let ready_at = self.compute_repair_ready_at(chain_state, now).await?;
+        if let Some(ready_at) = ready_at {
+            self.state.index_chain_ready(&pending_key, ready_at).await?;
+        } else {
+            self.state.remove_chain_ready_index(&pending_key).await?;
+        }
+        Ok(())
+    }
+
+    async fn compute_running_step_ready_at(
+        &self,
+        chain_state: &ChainState,
+    ) -> Result<i64, GatewayError> {
+        let chain_config = self.execution_config(chain_state).await?.ok_or_else(|| {
+            GatewayError::ChainError(format!(
+                "chain configuration not found during discovery repair: {}",
+                chain_state.chain_name
+            ))
+        })?;
+        let step = chain_config
+            .steps
+            .get(chain_state.current_step)
+            .ok_or_else(|| {
+                GatewayError::ChainError("chain step missing during discovery repair".into())
+            })?;
+        let retry_delay = step.retry.as_ref().and_then(|retry| {
+            let attempts = chain_state
+                .step_attempts
+                .get(chain_state.current_step)
+                .copied()
+                .unwrap_or_default();
+            (attempts > 0
+                && chain_state
+                    .step_results
                     .get(chain_state.current_step)
-                    .ok_or_else(|| {
-                        GatewayError::ChainError(
-                            "chain step missing during discovery repair".into(),
-                        )
-                    })?;
-                let retry_delay = step.retry.as_ref().and_then(|retry| {
-                    let attempts = chain_state
-                        .step_attempts
-                        .get(chain_state.current_step)
-                        .copied()
-                        .unwrap_or_default();
-                    (attempts > 0
-                        && chain_state
-                            .step_results
-                            .get(chain_state.current_step)
-                            .is_some_and(Option::is_none))
-                    .then(|| retry.compute_delay_ms(attempts))
-                });
-                let delay_ms = retry_delay.or_else(|| {
-                    step.delay_seconds
-                        .map(|seconds| seconds.saturating_mul(1_000))
-                });
-                Some(
-                    delay_ms.map_or(chain_state.updated_at.timestamp_millis(), |delay| {
-                        chain_state
-                            .updated_at
-                            .timestamp_millis()
-                            .saturating_add(i64::try_from(delay).unwrap_or(i64::MAX))
-                    }),
-                )
-            }
+                    .is_some_and(Option::is_none))
+            .then(|| retry.compute_delay_ms(attempts))
+        });
+        let delay_ms = retry_delay.or_else(|| {
+            step.delay_seconds
+                .map(|seconds| seconds.saturating_mul(1_000))
+        });
+        Ok(
+            delay_ms.map_or(chain_state.updated_at.timestamp_millis(), |delay| {
+                chain_state
+                    .updated_at
+                    .timestamp_millis()
+                    .saturating_add(i64::try_from(delay).unwrap_or(i64::MAX))
+            }),
+        )
+    }
+
+    async fn compute_repair_ready_at(
+        &self,
+        chain_state: &ChainState,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<i64>, GatewayError> {
+        let ready_at = match chain_state.status {
+            ChainStatus::Running => Some(self.compute_running_step_ready_at(chain_state).await?),
             ChainStatus::WaitingTimer => match &chain_state.wait_state {
                 Some(WaitState::Timer { fire_at, .. }) => {
                     Self::park_wake_at_ms(Some(*fire_at), chain_state.expires_at)
@@ -535,11 +571,6 @@ impl Gateway {
             | ChainStatus::Cancelled
             | ChainStatus::TimedOut => None,
         };
-        if let Some(ready_at) = ready_at {
-            self.state.index_chain_ready(&pending_key, ready_at).await?;
-        } else {
-            self.state.remove_chain_ready_index(&pending_key).await?;
-        }
-        Ok(())
+        Ok(ready_at)
     }
 }
