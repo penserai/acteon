@@ -563,7 +563,6 @@ impl AuthorityCoordinator {
         Ok((self.decode(&raw)?, version))
     }
 
-    #[allow(clippy::too_many_lines)]
     fn decode(&self, raw: &str) -> Result<CoordinatorSnapshot, CoordinationError> {
         let state: CoordinatorSnapshot =
             serde_json::from_str(raw).map_err(|e| CoordinationError::Invalid(e.to_string()))?;
@@ -590,74 +589,10 @@ impl AuthorityCoordinator {
             || !self.valid_delegation_history(&state)
             || !self.valid_federation_history(&state)
             || !self.valid_workforce_history(&state)
-            || state.changes.values().any(|record| match &record.change {
-                AuthorityChange::UpgradeProtocol {
-                    from_protocol,
-                    to_protocol,
-                } => !matches!(
-                    (*from_protocol, *to_protocol),
-                    (7 | 8, 9..=13) | (9, 10..=13) | (10, 11..=13) | (11, 12 | 13) | (12, 13)
-                ),
-                AuthorityChange::PublishAgentRegistry { qualification } => {
-                    self.validate_resource_scope(&qualification.agent).is_err()
-                }
-                AuthorityChange::BeginAgentRegistryMutation {
-                    agent,
-                    input_digest,
-                    ..
-                } => {
-                    self.validate_resource_scope(agent).is_err()
-                        || agent.kind() != acteon_core::ResourceKind::Agent
-                        || !registry::valid_digest(input_digest)
-                }
-                AuthorityChange::RetireAgentRegistry {
-                    agent,
-                    expected_revision,
-                } => self.validate_resource_scope(agent).is_err() || *expected_revision == 0,
-                AuthorityChange::CancelExecution { execution_id } => {
-                    !valid_text(execution_id)
-                        || !state
-                            .roots
-                            .get(execution_id)
-                            .is_some_and(|root| root.cancelled)
-                }
-                AuthorityChange::Workforce { recorded_at_ms, .. } => *recorded_at_ms < 0,
-                AuthorityChange::ReserveScope { purpose } => !purpose.valid(),
-                AuthorityChange::CloseResource { resource }
-                | AuthorityChange::ReopenResource { resource } => {
-                    self.validate_resource_scope(resource).is_err()
-                }
-                AuthorityChange::RevokeSubject { .. } => false,
-                AuthorityChange::PublishCredentialConfiguration { configuration } => {
-                    !self.valid_credential_configuration(configuration)
-                }
-                AuthorityChange::PublishCredential { credential } => {
-                    !self.valid_credential(credential)
-                }
-                AuthorityChange::RevokeCredential {
-                    credential_id,
-                    expected_revision,
-                } => !valid_text(credential_id) || *expected_revision == 0,
-                AuthorityChange::PublishDelegationGrant { grant } => {
-                    !self.valid_delegation_grant(grant)
-                }
-                AuthorityChange::RevokeDelegationGrant {
-                    grant_id,
-                    expected_revision,
-                } => !valid_text(grant_id) || *expected_revision == 0,
-                AuthorityChange::PublishFederationTrust { trust } => {
-                    !federation::valid_trust(trust)
-                }
-                AuthorityChange::RevokeFederationTrust {
-                    trust_id,
-                    expected_revision,
-                } => !valid_text(trust_id) || *expected_revision == 0,
-                AuthorityChange::PublishPermit { permit } => !self.valid_permit(permit),
-                AuthorityChange::RevokePermit {
-                    permit_id,
-                    expected_revision,
-                } => !valid_text(permit_id) || *expected_revision == 0,
-            })
+            || state
+                .changes
+                .values()
+                .any(|record| self.invalid_change_record(&state, record))
             || state.generation == 0
             || state.record_count() > state.limits.max_records
             || state
@@ -671,6 +606,73 @@ impl AuthorityCoordinator {
             return Err(CoordinationError::Invalid("format, scope, or size".into()));
         }
         Ok(state)
+    }
+
+    fn invalid_change_record(&self, state: &CoordinatorSnapshot, record: &ChangeRecord) -> bool {
+        match &record.change {
+            AuthorityChange::UpgradeProtocol {
+                from_protocol,
+                to_protocol,
+            } => !matches!(
+                (*from_protocol, *to_protocol),
+                (7 | 8, 9..=13) | (9, 10..=13) | (10, 11..=13) | (11, 12 | 13) | (12, 13)
+            ),
+            AuthorityChange::PublishAgentRegistry { qualification } => {
+                self.validate_resource_scope(&qualification.agent).is_err()
+            }
+            AuthorityChange::BeginAgentRegistryMutation {
+                agent,
+                input_digest,
+                ..
+            } => {
+                self.validate_resource_scope(agent).is_err()
+                    || agent.kind() != acteon_core::ResourceKind::Agent
+                    || !registry::valid_digest(input_digest)
+            }
+            AuthorityChange::RetireAgentRegistry {
+                agent,
+                expected_revision,
+            } => self.validate_resource_scope(agent).is_err() || *expected_revision == 0,
+            AuthorityChange::CancelExecution { execution_id } => {
+                !valid_text(execution_id)
+                    || !state
+                        .roots
+                        .get(execution_id)
+                        .is_some_and(|root| root.cancelled)
+            }
+            AuthorityChange::Workforce { recorded_at_ms, .. } => *recorded_at_ms < 0,
+            AuthorityChange::ReserveScope { purpose } => !purpose.valid(),
+            AuthorityChange::CloseResource { resource }
+            | AuthorityChange::ReopenResource { resource } => {
+                self.validate_resource_scope(resource).is_err()
+            }
+            AuthorityChange::RevokeSubject { .. } => false,
+            AuthorityChange::PublishCredentialConfiguration { configuration } => {
+                !self.valid_credential_configuration(configuration)
+            }
+            AuthorityChange::PublishCredential { credential } => !self.valid_credential(credential),
+            AuthorityChange::RevokeCredential {
+                credential_id,
+                expected_revision,
+            } => !valid_text(credential_id) || *expected_revision == 0,
+            AuthorityChange::PublishDelegationGrant { grant } => {
+                !self.valid_delegation_grant(grant)
+            }
+            AuthorityChange::RevokeDelegationGrant {
+                grant_id,
+                expected_revision,
+            } => !valid_text(grant_id) || *expected_revision == 0,
+            AuthorityChange::PublishFederationTrust { trust } => !federation::valid_trust(trust),
+            AuthorityChange::RevokeFederationTrust {
+                trust_id,
+                expected_revision,
+            } => !valid_text(trust_id) || *expected_revision == 0,
+            AuthorityChange::PublishPermit { permit } => !self.valid_permit(permit),
+            AuthorityChange::RevokePermit {
+                permit_id,
+                expected_revision,
+            } => !valid_text(permit_id) || *expected_revision == 0,
+        }
     }
 
     pub async fn snapshot(&self) -> Result<CoordinatorSnapshot, CoordinationError> {

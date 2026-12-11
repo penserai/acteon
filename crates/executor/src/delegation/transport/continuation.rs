@@ -47,7 +47,6 @@ impl DurablePeerTransport {
         .await
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(super) async fn continue_authorized(
         &self,
         authorized: AuthorizedContinuation<'_>,
@@ -72,29 +71,18 @@ impl DurablePeerTransport {
         let (challenge_id, normalized) = Self::normalize_continuation(current_task, response)?;
         let existing_id = continuation_id(submission_id, &challenge_id);
         if current_task.status.state != TaskState::InputRequired {
-            let key = Self::continuation_key(&reference, existing_id);
-            let (record, _) = self
-                .load_continuation_versioned(&key)
-                .await?
-                .ok_or(PeerTransportError::Conflict)?;
-            if !self.valid_continuation_record(&record)
-                || record.submission_id != submission_id
-                || record.continuation_id != existing_id
-                || record.binding_digest != binding.digest()
-                || record.endpoint != binding.endpoint()
-                || record.transport != binding.transport()
-                || record.source_context != *source_context
-                || record.task_id != current_task.id
-                || record.challenge_id != challenge_id
-                || record.message_digest != message_digest(&normalized)?
-                || serde_json::to_value(&record.message)
-                    .map_err(|_| PeerTransportError::Conflict)?
-                    != serde_json::to_value(&normalized)
-                        .map_err(|_| PeerTransportError::Conflict)?
-            {
-                return Err(PeerTransportError::Conflict);
-            }
-            return Ok(Self::continuation_receipt(&record));
+            return self
+                .replay_existing_continuation(
+                    binding,
+                    &reference,
+                    submission_id,
+                    existing_id,
+                    source_context,
+                    &current_task.id,
+                    &challenge_id,
+                    &normalized,
+                )
+                .await;
         }
         let requested_at_ms = self.dependencies.clock.now().timestamp_millis();
         if requested_at_ms < 0 {
@@ -155,6 +143,41 @@ impl DurablePeerTransport {
             .await?;
         }
         Ok(receipt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn replay_existing_continuation(
+        &self,
+        binding: &ApprovedPeerBinding,
+        reference: &ExecutionContextReference,
+        submission_id: Uuid,
+        existing_id: Uuid,
+        source_context: &ExecutionContextReference,
+        current_task_id: &str,
+        challenge_id: &str,
+        normalized: &TaskMessage,
+    ) -> Result<PeerContinuationReceipt, PeerTransportError> {
+        let key = Self::continuation_key(reference, existing_id);
+        let (record, _) = self
+            .load_continuation_versioned(&key)
+            .await?
+            .ok_or(PeerTransportError::Conflict)?;
+        if !self.valid_continuation_record(&record)
+            || record.submission_id != submission_id
+            || record.continuation_id != existing_id
+            || record.binding_digest != binding.digest()
+            || record.endpoint != binding.endpoint()
+            || record.transport != binding.transport()
+            || record.source_context != *source_context
+            || record.task_id != current_task_id
+            || record.challenge_id != challenge_id
+            || record.message_digest != message_digest(normalized)?
+            || serde_json::to_value(&record.message).map_err(|_| PeerTransportError::Conflict)?
+                != serde_json::to_value(normalized).map_err(|_| PeerTransportError::Conflict)?
+        {
+            return Err(PeerTransportError::Conflict);
+        }
+        Ok(Self::continuation_receipt(&record))
     }
 
     pub(super) fn normalize_continuation(
