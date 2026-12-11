@@ -99,12 +99,17 @@ fn encode_list_tasks_cursor(cursor: &ListTasksCursor) -> Result<String, A2aError
         .map_err(|_| A2aError::internal("internal error"))
 }
 
-#[allow(clippy::too_many_lines)] // Keep the ratified filter, cursor and projection contract together.
-pub(super) async fn method_list_tasks_v1(
-    engine: &TaskEngine,
+fn parse_list_tasks_v1_params(
     scope: &TaskScope,
-    params: ListTasksParams,
-) -> Result<Value, A2aError> {
+    params: &ListTasksParams,
+) -> Result<
+    (
+        usize,
+        Option<acteon_core::TaskState>,
+        Option<ListTasksCursor>,
+    ),
+    A2aError,
+> {
     let page_size = params.page_size.unwrap_or(50);
     if !(1..=100).contains(&page_size) {
         return Err(A2aError::invalid_params(
@@ -142,6 +147,15 @@ pub(super) async fn method_list_tasks_v1(
             "pageToken does not match the current filters",
         ));
     }
+    Ok((page_size, status, cursor))
+}
+
+pub(super) async fn method_list_tasks_v1(
+    engine: &TaskEngine,
+    scope: &TaskScope,
+    params: ListTasksParams,
+) -> Result<Value, A2aError> {
+    let (page_size, status, cursor) = parse_list_tasks_v1_params(scope, &params)?;
 
     let mut tasks = engine.list_tasks(scope).await?;
     tasks.retain(|task| {
