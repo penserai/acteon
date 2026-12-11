@@ -153,9 +153,100 @@ struct CoverageRow {
     cnt: i64,
 }
 
+/// Convert raw `BucketRow` aggregates into [`AnalyticsBucket`]s and return the
+/// summed `total_count`.
+#[allow(clippy::cast_precision_loss)]
+fn convert_bucket_rows(
+    rows: Vec<BucketRow>,
+    metric: AnalyticsMetric,
+) -> (Vec<AnalyticsBucket>, u64) {
+    let mut total_count = 0u64;
+    let buckets = rows
+        .into_iter()
+        .map(|row| {
+            #[allow(clippy::cast_sign_loss)]
+            let count = row.cnt as u64;
+            total_count += count;
+
+            let error_rate = if metric == AnalyticsMetric::ErrorRate {
+                let failed = row.failed_cnt.unwrap_or(0);
+                if row.cnt > 0 {
+                    Some(failed as f64 / row.cnt as f64)
+                } else {
+                    Some(0.0)
+                }
+            } else {
+                None
+            };
+
+            let is_latency = metric == AnalyticsMetric::Latency;
+            AnalyticsBucket {
+                timestamp: row.bucket,
+                count,
+                group: row.group_label,
+                avg_duration_ms: is_latency.then_some(row.avg_dur).flatten(),
+                p50_duration_ms: is_latency.then_some(row.p50_dur).flatten(),
+                p95_duration_ms: is_latency.then_some(row.p95_dur).flatten(),
+                p99_duration_ms: is_latency.then_some(row.p99_dur).flatten(),
+                error_rate,
+            }
+        })
+        .collect();
+    (buckets, total_count)
+}
+
+/// Run the Top-N `action_type` aggregation for [`AnalyticsMetric::TopActionTypes`].
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+async fn query_top_action_types(
+    pool: &sqlx::PgPool,
+    table: &str,
+    where_clause: &str,
+    binds: &[String],
+    from: chrono::DateTime<chrono::Utc>,
+    to: chrono::DateTime<chrono::Utc>,
+    top_n: usize,
+    total_count: u64,
+) -> Result<Vec<AnalyticsTopEntry>, AuditError> {
+    let top_sql = format!(
+        "SELECT action_type AS label, COUNT(*) AS cnt \
+         FROM {table} {where_clause} \
+         GROUP BY action_type \
+         ORDER BY cnt DESC \
+         LIMIT {top_n}"
+    );
+
+    let mut tq = sqlx::query_as::<_, TopRow>(&top_sql);
+    for b in binds {
+        tq = tq.bind(b);
+    }
+    tq = tq.bind(from).bind(to);
+
+    let top_rows: Vec<TopRow> = tq
+        .fetch_all(pool)
+        .await
+        .map_err(|e| AuditError::Storage(e.to_string()))?;
+
+    Ok(top_rows
+        .into_iter()
+        .map(|row| {
+            #[allow(clippy::cast_sign_loss)]
+            let count = row.cnt as u64;
+            let pct = if total_count > 0 {
+                (count as f64 / total_count as f64) * 100.0
+            } else {
+                0.0
+            };
+            AnalyticsTopEntry {
+                label: row.label,
+                count,
+                percentage: pct,
+            }
+        })
+        .collect())
+}
+
 #[async_trait]
 impl AnalyticsStore for PostgresAnalyticsStore {
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     async fn query_analytics(
         &self,
         query: &AnalyticsQuery,
@@ -168,36 +259,36 @@ impl AnalyticsStore for PostgresAnalyticsStore {
         let trunc = interval_to_trunc(query.interval);
         let top_n = query.top_n.unwrap_or(10);
 
-        let (where_clause, binds, next_idx) = build_analytics_where(query, from, to);
+        let (where_clause, binds, _next_idx) = build_analytics_where(query, from, to);
 
-        // Determine the group-by SQL expression.
         let group_col = query.group_by.as_deref().and_then(|dim| match dim {
             "provider" | "action_type" | "outcome" | "namespace" | "tenant" => Some(dim),
             _ => None,
         });
-
         let (group_select, group_by_clause) = if let Some(col) = group_col {
             (format!(", {col} AS group_label"), format!(", {col}"))
         } else {
             (", NULL::text AS group_label".to_string(), String::new())
         };
 
-        // Build the main aggregation query based on metric.
         let extra_selects = match query.metric {
-            AnalyticsMetric::Latency => ", AVG(duration_ms) AS avg_dur, \
+            AnalyticsMetric::Latency => {
+                ", AVG(duration_ms) AS avg_dur, \
                  PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50_dur, \
                  PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_dur, \
                  PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY duration_ms) AS p99_dur, \
                  NULL::bigint AS failed_cnt"
-                .to_string(),
-            AnalyticsMetric::ErrorRate => ", NULL::float8 AS avg_dur, NULL::float8 AS p50_dur, \
+            }
+            AnalyticsMetric::ErrorRate => {
+                ", NULL::float8 AS avg_dur, NULL::float8 AS p50_dur, \
                  NULL::float8 AS p95_dur, NULL::float8 AS p99_dur, \
                  COUNT(*) FILTER (WHERE outcome = 'failed') AS failed_cnt"
-                .to_string(),
-            _ => ", NULL::float8 AS avg_dur, NULL::float8 AS p50_dur, \
+            }
+            _ => {
+                ", NULL::float8 AS avg_dur, NULL::float8 AS p50_dur, \
                  NULL::float8 AS p95_dur, NULL::float8 AS p99_dur, \
                  NULL::bigint AS failed_cnt"
-                .to_string(),
+            }
         };
 
         let sql = format!(
@@ -220,100 +311,23 @@ impl AnalyticsStore for PostgresAnalyticsStore {
             .await
             .map_err(|e| AuditError::Storage(e.to_string()))?;
 
-        // Convert rows to AnalyticsBuckets.
-        let mut total_count = 0u64;
-        let buckets: Vec<AnalyticsBucket> = rows
-            .into_iter()
-            .map(|row| {
-                #[allow(clippy::cast_sign_loss)]
-                let count = row.cnt as u64;
-                total_count += count;
+        let (buckets, total_count) = convert_bucket_rows(rows, query.metric);
 
-                let error_rate = if query.metric == AnalyticsMetric::ErrorRate {
-                    let failed = row.failed_cnt.unwrap_or(0);
-                    if row.cnt > 0 {
-                        Some(failed as f64 / row.cnt as f64)
-                    } else {
-                        Some(0.0)
-                    }
-                } else {
-                    None
-                };
-
-                AnalyticsBucket {
-                    timestamp: row.bucket,
-                    count,
-                    group: row.group_label,
-                    avg_duration_ms: if query.metric == AnalyticsMetric::Latency {
-                        row.avg_dur
-                    } else {
-                        None
-                    },
-                    p50_duration_ms: if query.metric == AnalyticsMetric::Latency {
-                        row.p50_dur
-                    } else {
-                        None
-                    },
-                    p95_duration_ms: if query.metric == AnalyticsMetric::Latency {
-                        row.p95_dur
-                    } else {
-                        None
-                    },
-                    p99_duration_ms: if query.metric == AnalyticsMetric::Latency {
-                        row.p99_dur
-                    } else {
-                        None
-                    },
-                    error_rate,
-                }
-            })
-            .collect();
-
-        // Top-N query for TopActionTypes metric.
         let top_entries = if query.metric == AnalyticsMetric::TopActionTypes {
-            let top_sql = format!(
-                "SELECT action_type AS label, COUNT(*) AS cnt \
-                 FROM {table} {where_clause} \
-                 GROUP BY action_type \
-                 ORDER BY cnt DESC \
-                 LIMIT {top_n}",
-                table = self.table_name(),
-            );
-
-            let mut tq = sqlx::query_as::<_, TopRow>(&top_sql);
-            for b in &binds {
-                tq = tq.bind(b);
-            }
-            tq = tq.bind(from).bind(to);
-
-            let top_rows: Vec<TopRow> = tq
-                .fetch_all(self.pool())
-                .await
-                .map_err(|e| AuditError::Storage(e.to_string()))?;
-
-            top_rows
-                .into_iter()
-                .map(|row| {
-                    #[allow(clippy::cast_sign_loss)]
-                    let count = row.cnt as u64;
-                    let pct = if total_count > 0 {
-                        (count as f64 / total_count as f64) * 100.0
-                    } else {
-                        0.0
-                    };
-                    AnalyticsTopEntry {
-                        label: row.label,
-                        count,
-                        percentage: pct,
-                    }
-                })
-                .collect()
+            query_top_action_types(
+                self.pool(),
+                self.table_name(),
+                &where_clause,
+                &binds,
+                from,
+                to,
+                top_n,
+                total_count,
+            )
+            .await?
         } else {
             Vec::new()
         };
-
-        // Suppress unused variable warning.
-        let _ = next_idx;
 
         Ok(AnalyticsResponse {
             metric: query.metric,
