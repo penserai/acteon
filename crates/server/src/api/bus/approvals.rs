@@ -426,7 +426,6 @@ async fn persist_parked_approval(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn list_bus_approvals(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -445,10 +444,8 @@ pub async fn list_bus_approvals(
         {
             return resp;
         }
-        let store: std::sync::Arc<dyn acteon_state::StateStore> = {
-            let gw = state.gateway.as_ref();
-            gw.state_store().clone()
-        };
+        let store: std::sync::Arc<dyn acteon_state::StateStore> =
+            state.gateway.as_ref().state_store().clone();
         let limit = params.limit.unwrap_or(100);
         if !(1..=100).contains(&limit) {
             return (
@@ -459,8 +456,8 @@ pub async fn list_bus_approvals(
             )
                 .into_response();
         }
-        let page = if params.status == Some(acteon_core::BusApprovalStatus::Pending) {
-            match scan_pending_index_rows_page(
+        let page_result = if params.status == Some(acteon_core::BusApprovalStatus::Pending) {
+            scan_pending_index_rows_page(
                 &store,
                 &namespace,
                 &tenant,
@@ -468,20 +465,8 @@ pub async fn list_bus_approvals(
                 limit,
             )
             .await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(ErrorResponse {
-                            error: e.to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
         } else {
-            match bus_bounded_page(
+            bus_bounded_page(
                 store.as_ref(),
                 Some(&namespace),
                 Some(&tenant),
@@ -491,36 +476,24 @@ pub async fn list_bus_approvals(
                 limit,
             )
             .await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(ErrorResponse {
-                            error: e.to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
+        };
+        let page = match page_result {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorResponse {
+                        error: e.to_string(),
+                    }),
+                )
+                    .into_response();
             }
         };
-        let mut approvals = Vec::with_capacity(page.entries.len());
-        for (_k, raw) in page.entries {
-            let Ok(a) = serde_json::from_str::<acteon_core::BusApproval>(&raw) else {
-                continue;
-            };
-            if let Some(s) = params.status
-                && a.status != s
-            {
-                continue;
-            }
-            if let Some(c) = &params.conversation_id
-                && a.conversation_id.as_deref() != Some(c.as_str())
-            {
-                continue;
-            }
-            approvals.push(approval_to_view(&a));
-        }
+        let approvals = filter_approval_views(
+            page.entries,
+            params.status,
+            params.conversation_id.as_deref(),
+        );
         let count = approvals.len();
         (
             StatusCode::OK,
@@ -539,6 +512,32 @@ pub async fn list_bus_approvals(
         let _ = (state, namespace, tenant, params);
         service_unavailable("bus feature not compiled")
     }
+}
+
+#[cfg(feature = "bus")]
+fn filter_approval_views(
+    entries: Vec<(String, String)>,
+    status: Option<acteon_core::BusApprovalStatus>,
+    conversation_id: Option<&str>,
+) -> Vec<BusApprovalView> {
+    let mut approvals = Vec::with_capacity(entries.len());
+    for (_k, raw) in entries {
+        let Ok(a) = serde_json::from_str::<acteon_core::BusApproval>(&raw) else {
+            continue;
+        };
+        if let Some(s) = status
+            && a.status != s
+        {
+            continue;
+        }
+        if let Some(c) = conversation_id
+            && a.conversation_id.as_deref() != Some(c)
+        {
+            continue;
+        }
+        approvals.push(approval_to_view(&a));
+    }
+    approvals
 }
 
 #[utoipa::path(
