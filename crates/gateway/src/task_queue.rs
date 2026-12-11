@@ -318,7 +318,6 @@ impl Gateway {
     /// Uses a bounded candidate scan with a rotating per-queue cursor so every
     /// poll does O(budget) work while preserving fairness and eventual
     /// expired-lease recovery across large queues.
-    #[allow(clippy::too_many_lines)]
     pub async fn poll_worker_tasks(
         &self,
         namespace: &str,
@@ -374,71 +373,18 @@ impl Gateway {
                 let Some(task_id) = index_key.strip_prefix(&prefix) else {
                     continue;
                 };
-                let key = task_key(namespace, tenant, task_id);
-                let Some((raw, version)) = self.state.get_versioned(&key).await? else {
-                    let _ = self
-                        .state
-                        .delete(&pending_key(namespace, tenant, queue, task_id))
-                        .await;
-                    continue;
-                };
-                let task = match self.decode_worker_task(&raw, namespace, tenant, task_id) {
-                    Ok(task) => task,
-                    Err(error) => {
-                        warn!(%error, task_id, "invalid queue record; retained for repair");
-                        continue;
-                    }
-                };
-                if task.queue != queue {
-                    let _ = self
-                        .state
-                        .delete(&pending_key(namespace, tenant, queue, task_id))
-                        .await;
-                    continue;
-                }
-                if !task.status.is_active() {
-                    self.remove_worker_indexes(&task).await;
-                    continue;
-                }
-                let now = self.clock.now();
-                if task.status == WorkerTaskStatus::Leased {
-                    if task.lease_expires_at.is_none_or(|at| now >= at) {
-                        self.reclaim_worker_lease(task, version, now).await?;
-                    }
-                    continue;
-                }
-                if leased.len() >= max_tasks
-                    || !task.leasable(now)
-                    || task.attempt >= task.max_attempts
-                {
-                    continue;
-                }
-                let mut task = task;
-
-                if let Err(error) = self.verify_worker_workflow_context(&task).await {
-                    warn!(%error, task_id, "workflow continuation retained without leasing; context verification failed");
-                    continue;
-                }
-
-                task.status = WorkerTaskStatus::Leased;
-                task.attempt += 1;
-                task.lease_token = Some(uuid::Uuid::new_v4().to_string());
-                #[allow(clippy::cast_possible_wrap)]
-                let expires = now + chrono::Duration::seconds(lease_seconds as i64);
-                task.lease_expires_at = Some(expires);
-                task.worker_id = worker_id.map(ToOwned::to_owned);
-                task.not_before = None;
-                task.updated_at = now;
-
-                let json = self.encode_worker_task(&task)?;
-                if self
-                    .state
-                    .compare_and_swap(&key, version, &json, None)
+                if let Some(task) = self
+                    .try_lease_pending_candidate(
+                        namespace,
+                        tenant,
+                        queue,
+                        task_id,
+                        lease_seconds,
+                        worker_id,
+                        leased.len() < max_tasks,
+                    )
                     .await?
-                    == CasResult::Ok
                 {
-                    // Keep discovery for the entire active lifetime. A delayed
-                    // poll must never delete a later owner's retry entry.
                     leased.push(task);
                 }
             }
@@ -456,6 +402,84 @@ impl Gateway {
             current_cursor = None;
         }
         Ok(leased)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_lease_pending_candidate(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        queue: &str,
+        task_id: &str,
+        lease_seconds: u64,
+        worker_id: Option<&str>,
+        allow_lease: bool,
+    ) -> Result<Option<WorkerTask>, GatewayError> {
+        let key = task_key(namespace, tenant, task_id);
+        let Some((raw, version)) = self.state.get_versioned(&key).await? else {
+            let _ = self
+                .state
+                .delete(&pending_key(namespace, tenant, queue, task_id))
+                .await;
+            return Ok(None);
+        };
+        let task = match self.decode_worker_task(&raw, namespace, tenant, task_id) {
+            Ok(task) => task,
+            Err(error) => {
+                warn!(%error, task_id, "invalid queue record; retained for repair");
+                return Ok(None);
+            }
+        };
+        if task.queue != queue {
+            let _ = self
+                .state
+                .delete(&pending_key(namespace, tenant, queue, task_id))
+                .await;
+            return Ok(None);
+        }
+        if !task.status.is_active() {
+            self.remove_worker_indexes(&task).await;
+            return Ok(None);
+        }
+        let now = self.clock.now();
+        if task.status == WorkerTaskStatus::Leased {
+            if task.lease_expires_at.is_none_or(|at| now >= at) {
+                self.reclaim_worker_lease(task, version, now).await?;
+            }
+            return Ok(None);
+        }
+        if !allow_lease || !task.leasable(now) || task.attempt >= task.max_attempts {
+            return Ok(None);
+        }
+        let mut task = task;
+
+        if let Err(error) = self.verify_worker_workflow_context(&task).await {
+            warn!(%error, task_id, "workflow continuation retained without leasing; context verification failed");
+            return Ok(None);
+        }
+
+        task.status = WorkerTaskStatus::Leased;
+        task.attempt += 1;
+        task.lease_token = Some(uuid::Uuid::new_v4().to_string());
+        #[allow(clippy::cast_possible_wrap)]
+        let expires = now + chrono::Duration::seconds(lease_seconds as i64);
+        task.lease_expires_at = Some(expires);
+        task.worker_id = worker_id.map(ToOwned::to_owned);
+        task.not_before = None;
+        task.updated_at = now;
+
+        let json = self.encode_worker_task(&task)?;
+        if self
+            .state
+            .compare_and_swap(&key, version, &json, None)
+            .await?
+            == CasResult::Ok
+        {
+            // Keep discovery for the entire active lifetime. A delayed
+            // poll must never delete a later owner's retry entry.
+            return Ok(Some(task));
+        }
+        Ok(None)
     }
 
     /// Extend the lease on a task. The caller must present the lease token

@@ -298,7 +298,6 @@ async fn ensure_agent_inbox_topic(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn register_agent(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -320,66 +319,11 @@ pub async fn register_agent(
         {
             return response;
         }
-        let mut agent = acteon_core::Agent::new(&req.agent_id, &req.namespace, &req.tenant);
-        agent.display_name = req.display_name.clone();
-        agent.capabilities = req.capabilities.clone();
-        agent.inbox_topic = req.inbox_topic.clone();
-        if let Some(ttl) = req.heartbeat_ttl_ms {
-            agent.heartbeat_ttl_ms = ttl;
-        }
-        if let Err(resp) = validate_user_labels(&req.labels) {
-            return resp;
-        }
-        agent.labels = req.labels.clone();
-        if let Err(e) = agent.validate() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response();
-        }
+        let agent = match build_and_validate_agent(&req) {
+            Ok(agent) => agent,
+            Err(resp) => return resp,
+        };
         let inbox = agent.effective_inbox_topic();
-        // Require that a custom inbox belongs to the same tenant. Same
-        // check we enforce on subscriptions so an agent can't hijack
-        // another tenant's topic. Fail-closed: an unparseable
-        // override is rejected — the previous `if let Ok && ...` form
-        // silently accepted malformed names that bypassed the tenant
-        // check entirely (Phase 5 review found the same shape there).
-        if let Some(override_topic) = req.inbox_topic.as_deref() {
-            match parse_kafka_name(override_topic) {
-                Ok((topic_ns, topic_t, _)) => {
-                    if topic_ns != agent.namespace || topic_t != agent.tenant {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(ErrorResponse {
-                                error: format!(
-                                    "inbox topic {override_topic} crosses tenants: must be under {}.{}",
-                                    agent.namespace, agent.tenant
-                                ),
-                            }),
-                        )
-                            .into_response();
-                    }
-                }
-                Err(msg) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!("inbox topic '{override_topic}' is invalid: {msg}"),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
-        }
-        let key = StateKey::new(
-            agent.namespace.clone(),
-            agent.tenant.clone(),
-            KeyKind::BusAgent,
-            agent.id(),
-        );
         // Provision the shared inbox topic before reserving the agent
         // id. Inbox provisioning is idempotent across concurrent
         // registrations (any `TopicAlreadyExists` is benign — see
@@ -391,42 +335,8 @@ pub async fn register_agent(
         {
             return resp;
         }
-        let payload = match serde_json::to_string(&agent) {
-            Ok(s) => s,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
-        };
-        let gw = state.gateway.as_ref();
-        match gw.state_store().check_and_set(&key, &payload, None).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        error: format!(
-                            "agent {}.{}.{} already registered",
-                            agent.namespace, agent.tenant, agent.agent_id
-                        ),
-                    }),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
+        if let Err(resp) = persist_registered_agent(&state, &agent).await {
+            return resp;
         }
         (StatusCode::CREATED, Json(agent_to_response(&agent))).into_response()
     }
@@ -434,6 +344,111 @@ pub async fn register_agent(
     {
         let _ = (state, req);
         service_unavailable("bus feature not compiled")
+    }
+}
+
+#[cfg(feature = "bus")]
+fn build_and_validate_agent(
+    req: &RegisterAgentRequest,
+) -> Result<acteon_core::Agent, axum::response::Response> {
+    let mut agent = acteon_core::Agent::new(&req.agent_id, &req.namespace, &req.tenant);
+    agent.display_name.clone_from(&req.display_name);
+    agent.capabilities.clone_from(&req.capabilities);
+    agent.inbox_topic.clone_from(&req.inbox_topic);
+    if let Some(ttl) = req.heartbeat_ttl_ms {
+        agent.heartbeat_ttl_ms = ttl;
+    }
+    validate_user_labels(&req.labels)?;
+    agent.labels.clone_from(&req.labels);
+    agent.validate().map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()
+    })?;
+    // Require that a custom inbox belongs to the same tenant. Same
+    // check we enforce on subscriptions so an agent can't hijack
+    // another tenant's topic. Fail-closed: an unparseable override is
+    // rejected.
+    if let Some(override_topic) = req.inbox_topic.as_deref() {
+        match parse_kafka_name(override_topic) {
+            Ok((topic_ns, topic_t, _))
+                if topic_ns != agent.namespace || topic_t != agent.tenant =>
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "inbox topic {override_topic} crosses tenants: must be under {}.{}",
+                            agent.namespace, agent.tenant
+                        ),
+                    }),
+                )
+                    .into_response());
+            }
+            Ok(_) => {}
+            Err(msg) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!("inbox topic '{override_topic}' is invalid: {msg}"),
+                    }),
+                )
+                    .into_response());
+            }
+        }
+    }
+    Ok(agent)
+}
+
+#[cfg(feature = "bus")]
+async fn persist_registered_agent(
+    state: &AppState,
+    agent: &acteon_core::Agent,
+) -> Result<(), axum::response::Response> {
+    let key = StateKey::new(
+        agent.namespace.clone(),
+        agent.tenant.clone(),
+        KeyKind::BusAgent,
+        agent.id(),
+    );
+    let payload = serde_json::to_string(agent).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()
+    })?;
+    match state
+        .gateway
+        .as_ref()
+        .state_store()
+        .check_and_set(&key, &payload, None)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: format!(
+                    "agent {}.{}.{} already registered",
+                    agent.namespace, agent.tenant, agent.agent_id
+                ),
+            }),
+        )
+            .into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()),
     }
 }
 
