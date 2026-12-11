@@ -929,7 +929,6 @@ pub async fn delete_schema_version(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn bind_topic_schema(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -960,68 +959,16 @@ pub async fn bind_topic_schema(
             Err(resp) => return resp,
         };
         let kafka_name = format!("{namespace}.{tenant}.{name}");
-        let topic_key = StateKey::new(
-            namespace.clone(),
-            tenant.clone(),
-            KeyKind::BusTopic,
-            &kafka_name,
-        );
-        let gw = state.gateway.as_ref();
-        let mut topic: Topic = match gw.state_store().get(&topic_key).await {
-            Ok(Some(raw)) => match serde_json::from_str::<Topic>(&raw) {
-                Ok(t) => t,
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            error: format!("corrupt topic record for {kafka_name}: {e}"),
-                        }),
-                    )
-                        .into_response();
-                }
-            },
-            Ok(None) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(ErrorResponse {
-                        error: format!("topic {kafka_name} not found"),
-                    }),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
+        let topic_key = StateKey::new(namespace, tenant, KeyKind::BusTopic, &kafka_name);
+        let mut topic = match load_topic_for_binding(&state, &topic_key, &kafka_name).await {
+            Ok(t) => t,
+            Err(resp) => return resp,
         };
         topic.schema_subject = Some(schema.subject.clone());
         topic.schema_version = Some(schema.version);
         topic.updated_at = Utc::now();
-        let payload = match serde_json::to_string(&topic) {
-            Ok(s) => s,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
-        };
-        if let Err(e) = gw.state_store().set(&topic_key, &payload, None).await {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response();
+        if let Err(resp) = save_bound_topic(&state, &topic_key, &topic).await {
+            return resp;
         }
 
         // Warm the validator cache so the next publish is a hit.
@@ -1047,6 +994,71 @@ pub async fn bind_topic_schema(
         let _ = (state, namespace, tenant, name, req);
         service_unavailable("bus feature not compiled")
     }
+}
+
+#[cfg(feature = "bus")]
+async fn load_topic_for_binding(
+    state: &AppState,
+    topic_key: &StateKey,
+    kafka_name: &str,
+) -> Result<Topic, axum::response::Response> {
+    match state.gateway.as_ref().state_store().get(topic_key).await {
+        Ok(Some(raw)) => serde_json::from_str::<Topic>(&raw).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("corrupt topic record for {kafka_name}: {e}"),
+                }),
+            )
+                .into_response()
+        }),
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("topic {kafka_name} not found"),
+            }),
+        )
+            .into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()),
+    }
+}
+
+#[cfg(feature = "bus")]
+async fn save_bound_topic(
+    state: &AppState,
+    topic_key: &StateKey,
+    topic: &Topic,
+) -> Result<(), axum::response::Response> {
+    let payload = serde_json::to_string(topic).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()
+    })?;
+    state
+        .gateway
+        .as_ref()
+        .state_store()
+        .set(topic_key, &payload, None)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: e.to_string(),
+                }),
+            )
+                .into_response()
+        })
 }
 
 #[utoipa::path(
