@@ -277,7 +277,6 @@ pub fn timestamp_from_event_id(id: &str) -> Option<DateTime<Utc>> {
 ///
 /// Returns `None` for unrecognized outcome tags (graceful degradation).
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn reconstruct_outcome(
     outcome_tag: &str,
     details: &serde_json::Value,
@@ -356,6 +355,15 @@ pub fn reconstruct_outcome(
                 notify,
             })
         }
+        other => reconstruct_governance_outcome(other, details),
+    }
+}
+
+fn reconstruct_governance_outcome(
+    outcome_tag: &str,
+    details: &serde_json::Value,
+) -> Option<ActionOutcome> {
+    match outcome_tag {
         "pending_approval" => {
             let approval_id = details.get("approval_id")?.as_str()?.to_owned();
             let expires_at_str = details.get("expires_at")?.as_str()?;
