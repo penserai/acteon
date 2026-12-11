@@ -837,24 +837,12 @@ impl ExecutionAuthorityRuntime {
             .map_err(Into::into)
     }
 
-    // Keep context recovery, runtime-binding verification and transport lookup
-    // in one ordered authority boundary.
-    #[allow(clippy::too_many_lines)]
     async fn agent_peer_operation(
         &self,
         invocation: AgentPeerInvocation<'_>,
         operation: Operation,
     ) -> Result<PeerSendReceipt, AgentPeerTransportError> {
-        if invocation.namespace.is_empty()
-            || invocation.tenant.is_empty()
-            || invocation.source_agent_id.is_empty()
-            || invocation.target_agent_id.is_empty()
-            || invocation.skill.is_empty()
-            || invocation.parent.namespace() != invocation.namespace
-            || invocation.parent.tenant() != invocation.tenant
-        {
-            return Err(AgentPeerTransportError::Invalid);
-        }
+        Self::validate_peer_invocation_fields(&invocation)?;
         let scope = self
             .scopes
             .get(&(invocation.namespace.into(), invocation.tenant.into()))
@@ -944,6 +932,22 @@ impl ExecutionAuthorityRuntime {
             }
         };
         result.map_err(AgentPeerTransportError::from)
+    }
+
+    fn validate_peer_invocation_fields(
+        invocation: &AgentPeerInvocation<'_>,
+    ) -> Result<(), AgentPeerTransportError> {
+        if invocation.namespace.is_empty()
+            || invocation.tenant.is_empty()
+            || invocation.source_agent_id.is_empty()
+            || invocation.target_agent_id.is_empty()
+            || invocation.skill.is_empty()
+            || invocation.parent.namespace() != invocation.namespace
+            || invocation.parent.tenant() != invocation.tenant
+        {
+            return Err(AgentPeerTransportError::Invalid);
+        }
+        Ok(())
     }
 }
 

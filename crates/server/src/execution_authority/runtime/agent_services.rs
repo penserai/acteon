@@ -444,9 +444,6 @@ impl ExecutionAuthorityRuntime {
             && source.auth_method() == caller.authentication_source().auth_method()
     }
 
-    // Keep authentication, original-source binding, provider-input binding,
-    // and immutable callback replay checks visible in their required order.
-    #[allow(clippy::too_many_lines)]
     async fn replay_accepted_agent_service(
         &self,
         scope: &InstalledScope,
@@ -510,25 +507,14 @@ impl ExecutionAuthorityRuntime {
             return Err(AgentServiceError::Conflict);
         }
         if request.parent.is_none() {
-            let expected_source = format!(
-                "{:x}",
-                Sha256::digest(
-                    serde_json::to_vec(&serde_json::json!({
-                        "domain":"acteon.agent-service-input.v1",
-                        "binding":runtime.binding_digest(),
-                        "input":provider_digest,
-                    }))
-                    .map_err(|_| AgentServiceError::Invalid)?
-                )
-            );
-            if source
+            let source_ref = source
                 .reference()
-                .map_err(|_| AgentServiceError::Conflict)?
-                .request_digest()
-                != expected_source
-            {
-                return Err(AgentServiceError::Conflict);
-            }
+                .map_err(|_| AgentServiceError::Conflict)?;
+            Self::verify_root_service_source_digest(
+                runtime.binding_digest(),
+                &provider_digest,
+                source_ref.request_digest(),
+            )?;
         }
         let initial_push_configs = materialize_initial_push_configs(
             request,
@@ -552,6 +538,28 @@ impl ExecutionAuthorityRuntime {
         )
         .await
         .map(Some)
+    }
+
+    fn verify_root_service_source_digest(
+        binding_digest: &str,
+        provider_digest: &str,
+        source_request_digest: &str,
+    ) -> Result<(), AgentServiceError> {
+        let expected_source = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&serde_json::json!({
+                    "domain":"acteon.agent-service-input.v1",
+                    "binding":binding_digest,
+                    "input":provider_digest,
+                }))
+                .map_err(|_| AgentServiceError::Invalid)?
+            )
+        );
+        if source_request_digest != expected_source {
+            return Err(AgentServiceError::Conflict);
+        }
+        Ok(())
     }
 
     async fn accepted_service_snapshot(
