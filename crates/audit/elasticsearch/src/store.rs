@@ -178,6 +178,102 @@ struct DeleteByQueryResponse {
 // AuditStore implementation
 // ---------------------------------------------------------------------------
 
+/// Build the Elasticsearch `_search` request body and effective offset for an
+/// [`AuditQuery`], applying either keyset (`search_after`) or offset pagination.
+fn build_es_search_body(
+    query: &AuditQuery,
+    cursor: Option<&AuditCursor>,
+    limit: u32,
+) -> Result<(serde_json::Value, u32), AuditError> {
+    let es_query = build_es_query(query);
+    let sort_clause = if query.sort_by_sequence_asc {
+        serde_json::json!([
+            { "sequence_number": { "order": "asc", "missing": "_last" } },
+            { "id": { "order": "asc" } }
+        ])
+    } else if query.sort_by_sequence_desc {
+        serde_json::json!([
+            { "sequence_number": { "order": "desc", "missing": "_last" } },
+            { "id": { "order": "desc" } }
+        ])
+    } else {
+        serde_json::json!([
+            { "dispatched_at": "desc" },
+            { "id": "desc" }
+        ])
+    };
+
+    // Fetch limit + 1 so we can detect whether another page exists.
+    let mut body = serde_json::json!({
+        "query": es_query,
+        "sort": sort_clause,
+        "size": limit + 1,
+    });
+
+    let offset = if let Some(cursor) = cursor {
+        let search_after = match cursor.kind {
+            CursorKind::Ts => {
+                if query.sort_by_sequence_asc {
+                    return Err(AuditError::Serialization(
+                        "cursor kind 'ts' does not match sort_by_sequence_asc=true".into(),
+                    ));
+                }
+                serde_json::json!([
+                    cursor.dispatched_at_ms.unwrap_or(0),
+                    cursor.id.clone().unwrap_or_default(),
+                ])
+            }
+            CursorKind::Seq => {
+                if !query.sort_by_sequence_asc {
+                    return Err(AuditError::Serialization(
+                        "cursor kind 'seq' requires sort_by_sequence_asc=true".into(),
+                    ));
+                }
+                serde_json::json!([
+                    cursor.sequence_number.unwrap_or(0),
+                    cursor.id.clone().unwrap_or_default(),
+                ])
+            }
+        };
+        body["search_after"] = search_after;
+        0
+    } else {
+        body["from"] = serde_json::json!(query.effective_offset());
+        body["track_total_hits"] = serde_json::json!(true);
+        query.effective_offset()
+    };
+
+    Ok((body, offset))
+}
+
+/// Encode the next-page cursor from the last Elasticsearch hit's sort values.
+fn encode_es_next_cursor(
+    last_sort: Option<Vec<serde_json::Value>>,
+    sort_by_sequence_asc: bool,
+) -> Option<String> {
+    last_sort.and_then(|sort_vals| {
+        let id = sort_vals
+            .get(1)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let cursor = if sort_by_sequence_asc {
+            let seq = sort_vals
+                .first()
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            AuditCursor::from_sequence(seq, id)
+        } else {
+            let ts = sort_vals
+                .first()
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            AuditCursor::from_timestamp(ts, id)
+        };
+        cursor.encode().ok()
+    })
+}
+
 #[async_trait]
 impl AuditStore for ElasticsearchAuditStore {
     async fn record(&self, entry: AuditRecord) -> Result<(), AuditError> {
@@ -264,83 +360,15 @@ impl AuditStore for ElasticsearchAuditStore {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn query(&self, query: &AuditQuery) -> Result<AuditPage, AuditError> {
         let limit = query.effective_limit();
-
-        let es_query = build_es_query(query);
-
-        // Sort always carries a tiebreaker (`id`) so `search_after` can
-        // resume deterministically even when the primary sort key has
-        // duplicates.
-        let sort_clause = if query.sort_by_sequence_asc {
-            serde_json::json!([
-                { "sequence_number": { "order": "asc", "missing": "_last" } },
-                { "id": { "order": "asc" } }
-            ])
-        } else if query.sort_by_sequence_desc {
-            // Hash-chain tip selection: greatest sequence number first.
-            serde_json::json!([
-                { "sequence_number": { "order": "desc", "missing": "_last" } },
-                { "id": { "order": "desc" } }
-            ])
-        } else {
-            serde_json::json!([
-                { "dispatched_at": "desc" },
-                { "id": "desc" }
-            ])
-        };
-
         let cursor = query
             .cursor
             .as_deref()
             .map(AuditCursor::decode)
             .transpose()?;
 
-        // Fetch limit + 1 so we can tell when this page is the last one
-        // without round-tripping an empty page.
-        let probe = limit + 1;
-        let mut body = serde_json::json!({
-            "query": es_query,
-            "sort": sort_clause,
-            "size": probe,
-        });
-
-        let offset = if let Some(ref cursor) = cursor {
-            let search_after = match cursor.kind {
-                CursorKind::Ts => {
-                    if query.sort_by_sequence_asc {
-                        return Err(AuditError::Serialization(
-                            "cursor kind 'ts' does not match sort_by_sequence_asc=true".into(),
-                        ));
-                    }
-                    serde_json::json!([
-                        cursor.dispatched_at_ms.unwrap_or(0),
-                        cursor.id.clone().unwrap_or_default(),
-                    ])
-                }
-                CursorKind::Seq => {
-                    if !query.sort_by_sequence_asc {
-                        return Err(AuditError::Serialization(
-                            "cursor kind 'seq' requires sort_by_sequence_asc=true".into(),
-                        ));
-                    }
-                    serde_json::json!([
-                        cursor.sequence_number.unwrap_or(0),
-                        cursor.id.clone().unwrap_or_default(),
-                    ])
-                }
-            };
-            body["search_after"] = search_after;
-            // Cursor pagination skips the count for O(limit) latency.
-            0
-        } else {
-            // Legacy offset path — let ES count for backward compat.
-            body["from"] = serde_json::json!(query.effective_offset());
-            body["track_total_hits"] = serde_json::json!(true);
-            query.effective_offset()
-        };
-
+        let (body, offset) = build_es_search_body(query, cursor.as_ref(), limit)?;
         let path = format!("{}/_search", self.index);
 
         let resp = self
@@ -369,30 +397,7 @@ impl AuditStore for ElasticsearchAuditStore {
         let records: Vec<AuditRecord> = hits.into_iter().map(|h| h.source).collect();
 
         let next_cursor = if has_more {
-            // Build the next cursor from the last hit's sort values.
-            // We round-trip via the structured cursor so the wire format
-            // stays consistent across backends.
-            last_sort.and_then(|sort_vals| {
-                let id = sort_vals
-                    .get(1)
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let cursor = if query.sort_by_sequence_asc {
-                    let seq = sort_vals
-                        .first()
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    AuditCursor::from_sequence(seq, id)
-                } else {
-                    let ts = sort_vals
-                        .first()
-                        .and_then(serde_json::Value::as_i64)
-                        .unwrap_or(0);
-                    AuditCursor::from_timestamp(ts, id)
-                };
-                cursor.encode().ok()
-            })
+            encode_es_next_cursor(last_sort, query.sort_by_sequence_asc)
         } else {
             None
         };
