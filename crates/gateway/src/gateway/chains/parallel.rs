@@ -41,7 +41,7 @@ impl Gateway {
     ///
     /// Extracted from `advance_chain()` to keep the async state machine smaller
     /// (avoids stack overflows in debug builds).
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn advance_chain_parallel(
         &self,
         namespace: &str,
@@ -71,20 +71,36 @@ impl Gateway {
             unreachable!("advance_chain_parallel called on a non-parallel step")
         };
 
-        // Detect whether we are resuming after a crash. If `parallel_state` is
-        // already set for this step, sub-steps that already have results in
-        // `parallel_sub_results` can be skipped.
+        let result = self
+            .advance_chain_parallel_inner(&ctx, group, chain_state)
+            .await;
+        if result.is_ok() {
+            guard
+                .release()
+                .await
+                .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
+        } else {
+            let _ = guard.release().await;
+        }
+        result
+    }
+
+    async fn advance_chain_parallel_inner(
+        &self,
+        ctx: &ParallelStepCtx<'_>,
+        group: &acteon_core::chain::ParallelStepGroup,
+        chain_state: &mut ChainState,
+    ) -> Result<(), GatewayError> {
         let is_resuming = chain_state
             .parallel_state
             .as_ref()
-            .is_some_and(|ps| ps.step_index == step_idx);
-
+            .is_some_and(|ps| ps.step_index == ctx.step_idx);
         if is_resuming {
             let completed = chain_state.parallel_sub_results.len();
             let total = group.steps.len();
             info!(
-                chain_id = %chain_id,
-                step = %step_config.name,
+                chain_id = %ctx.chain_id,
+                step = %ctx.step_config.name,
                 completed,
                 total,
                 "resuming parallel group — dispatching {remaining} pending sub-steps",
@@ -92,8 +108,81 @@ impl Gateway {
             );
         }
 
-        // Determine which sub-steps need dispatching (all on first entry,
-        // only missing on resumption).
+        let pending_sub_steps = self.select_pending_parallel_sub_steps(group, chain_state);
+        let sub_dedup_keys = self
+            .claim_parallel_sub_step_dedup_keys(ctx, chain_state, &pending_sub_steps)
+            .await?;
+
+        if !is_resuming {
+            self.init_parallel_execution_state(ctx, group, chain_state)
+                .await?;
+        }
+
+        let sub_payloads =
+            Self::resolve_parallel_sub_payloads(ctx, chain_state, &pending_sub_steps);
+        self.write_parallel_sub_step_intents(
+            ctx,
+            chain_state,
+            &pending_sub_steps,
+            &sub_payloads,
+            &sub_dedup_keys,
+        )
+        .await?;
+
+        let group_timeout = self.resolve_parallel_group_timeout(is_resuming, group, chain_state);
+        let Ok(results) = self
+            .run_parallel_sub_steps(
+                ctx,
+                group,
+                chain_state,
+                &pending_sub_steps,
+                &sub_payloads,
+                group_timeout,
+            )
+            .await?
+        else {
+            return self
+                .handle_parallel_group_timeout(ctx, chain_state, group_timeout, &sub_dedup_keys)
+                .await;
+        };
+
+        let now = self.clock.now();
+        let aggregation = self
+            .aggregate_parallel_results(
+                ctx,
+                group,
+                chain_state,
+                &pending_sub_steps,
+                &sub_payloads,
+                &results,
+                now,
+            )
+            .await;
+
+        if !aggregation.pending_provider.is_empty() {
+            return self
+                .park_parallel_waiting_provider(ctx, chain_state, aggregation.pending_provider, now)
+                .await;
+        }
+        chain_state.wait_state = None;
+
+        self.finalize_parallel_step(ctx, group, chain_state, aggregation, &results, now)
+            .await?;
+
+        // Clean up dedup keys after results have been persisted.
+        for key in &sub_dedup_keys {
+            let _ = self.state.delete(key).await;
+        }
+        Ok(())
+    }
+
+    /// Determine which sub-steps need dispatching (all on first entry,
+    /// only missing on resumption).
+    fn select_pending_parallel_sub_steps<'a>(
+        &self,
+        group: &'a acteon_core::chain::ParallelStepGroup,
+        chain_state: &ChainState,
+    ) -> Vec<&'a ChainStepConfig> {
         let decided = self.provider_execution.requires_authority()
             && ((matches!(group.join, acteon_core::chain::ParallelJoinPolicy::Any)
                 && chain_state
@@ -111,7 +200,7 @@ impl Gateway {
             Some(WaitState::Provider { pending, .. }) => Some(pending),
             _ => None,
         };
-        let pending_sub_steps: Vec<&ChainStepConfig> = group
+        group
             .steps
             .iter()
             .filter(|s| {
@@ -123,9 +212,15 @@ impl Gateway {
                                 .any(|call| call.step_path.last() == Some(&s.name))
                         }))
             })
-            .collect();
+            .collect()
+    }
 
-        // --- Per-sub-step dedup keys (only for pending sub-steps) ---
+    async fn claim_parallel_sub_step_dedup_keys(
+        &self,
+        ctx: &ParallelStepCtx<'_>,
+        chain_state: &ChainState,
+        pending_sub_steps: &[&ChainStepConfig],
+    ) -> Result<Vec<StateKey>, GatewayError> {
         let dedup_ttl = chain_state.expires_at.map_or(
             Duration::from_hours(24), // 24h default
             |ea| {
@@ -134,14 +229,14 @@ impl Gateway {
             },
         );
         let mut sub_dedup_keys = Vec::with_capacity(pending_sub_steps.len());
-        for sub_step in &pending_sub_steps {
+        for sub_step in pending_sub_steps {
             let key = StateKey::new(
-                namespace,
-                tenant,
+                ctx.namespace,
+                ctx.tenant,
                 KeyKind::Dedup,
                 format!(
-                    "chain-step:{chain_id}:{}:{}",
-                    step_config.name, sub_step.name
+                    "chain-step:{}:{}:{}",
+                    ctx.chain_id, ctx.step_config.name, sub_step.name
                 ),
             );
             self.state
@@ -149,127 +244,115 @@ impl Gateway {
                 .await?;
             sub_dedup_keys.push(key);
         }
+        Ok(sub_dedup_keys)
+    }
 
-        // --- Persist ParallelExecutionState (only on first entry) ---
-        if !is_resuming {
-            let parallel_state = acteon_core::chain::ParallelExecutionState {
-                step_name: step_config.name.clone(),
-                step_index: step_idx,
-                sub_steps: group
-                    .steps
-                    .iter()
-                    .map(|s| {
-                        (
-                            s.name.clone(),
-                            acteon_core::chain::ParallelSubStepStatus::Pending,
-                        )
-                    })
-                    .collect(),
-                started_at: self.clock.now(),
-                expires_at: group.timeout_seconds.map(|secs| {
-                    self.clock.now()
-                        + chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX))
-                }),
-            };
-            chain_state.status = ChainStatus::WaitingParallel;
-            chain_state.parallel_state = Some(parallel_state);
-            chain_state.updated_at = self.clock.now();
-            self.persist_chain_state(chain_key, chain_state, None)
-                .await?;
-        }
+    async fn init_parallel_execution_state(
+        &self,
+        ctx: &ParallelStepCtx<'_>,
+        group: &acteon_core::chain::ParallelStepGroup,
+        chain_state: &mut ChainState,
+    ) -> Result<(), GatewayError> {
+        let parallel_state = acteon_core::chain::ParallelExecutionState {
+            step_name: ctx.step_config.name.clone(),
+            step_index: ctx.step_idx,
+            sub_steps: group
+                .steps
+                .iter()
+                .map(|s| {
+                    (
+                        s.name.clone(),
+                        acteon_core::chain::ParallelSubStepStatus::Pending,
+                    )
+                })
+                .collect(),
+            started_at: self.clock.now(),
+            expires_at: group.timeout_seconds.map(|secs| {
+                self.clock.now()
+                    + chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX))
+            }),
+        };
+        chain_state.status = ChainStatus::WaitingParallel;
+        chain_state.parallel_state = Some(parallel_state);
+        chain_state.updated_at = self.clock.now();
+        self.persist_chain_state(ctx.chain_key, chain_state, None)
+            .await
+    }
 
-        // Resolve payloads and build futures only for pending sub-steps.
-        // `sub_payloads` is indexed in parallel with `pending_sub_steps`.
-        let mut sub_payloads: Vec<serde_json::Value> = Vec::with_capacity(pending_sub_steps.len());
-        let planned_state = &*chain_state;
-        let sub_step_futures: Vec<_> = pending_sub_steps
+    fn resolve_parallel_sub_payloads(
+        ctx: &ParallelStepCtx<'_>,
+        chain_state: &ChainState,
+        pending_sub_steps: &[&ChainStepConfig],
+    ) -> Vec<serde_json::Value> {
+        pending_sub_steps
             .iter()
             .map(|sub_step| {
-                let sub_payload = crate::chain::resolve_template(
+                crate::chain::resolve_template(
                     &sub_step.payload_template,
                     &chain_state.origin_action,
                     &chain_state.step_results,
-                    &chain_config.steps,
-                    chain_id,
-                    step_idx,
+                    &ctx.chain_config.steps,
+                    ctx.chain_id,
+                    ctx.step_idx,
                     &chain_state.execution_path,
                     &chain_state.parallel_sub_results,
-                );
-                sub_payloads.push(sub_payload.clone());
-                let sub_action = Action::new(
-                    namespace,
-                    tenant,
-                    sub_step.provider.as_str(),
-                    &sub_step.action_type,
-                    sub_payload,
-                );
-                let sub_name = sub_step.name.clone();
-                async move {
-                    let start = self.clock.monotonic();
-                    let outcome = self
-                        .execute_planned_chain_action(
-                            planned_state,
-                            &[step_config.name.clone(), sub_name.clone()],
-                            1,
-                            &sub_action,
-                        )
-                        .await;
-                    (
-                        sub_name,
-                        outcome,
-                        self.clock.monotonic().saturating_sub(start),
-                    )
-                }
+                )
             })
-            .collect();
+            .collect()
+    }
 
-        // Compliance fail-closed (pre-pass): durably record intent for EVERY
-        // pending sub-step BEFORE any provider runs. The futures above are lazy
-        // (not yet awaited), so a single intent-write failure here aborts the
-        // whole group with nothing executed and nothing recorded into
-        // `parallel_sub_results`. We drop the per-sub-step dedup claims and
-        // re-arm the chain in the ready index so the entire group re-runs on a
-        // later tick — giving the parallel path the same all-or-nothing,
-        // transient-retry semantics as the sequential step path (rather than
-        // recording a sub-step as failed, which is permanent and asymmetric).
-        if self.sync_audit_writes() && self.audit.is_some() {
-            for (sub_step, sub_payload) in pending_sub_steps.iter().zip(sub_payloads.iter()) {
-                let sub_action = Action::new(
-                    namespace,
-                    tenant,
-                    sub_step.provider.as_str(),
-                    &sub_step.action_type,
-                    sub_payload.clone(),
+    /// Compliance fail-closed pre-pass: durably record intent for EVERY
+    /// pending sub-step before any provider runs.
+    async fn write_parallel_sub_step_intents(
+        &self,
+        ctx: &ParallelStepCtx<'_>,
+        chain_state: &ChainState,
+        pending_sub_steps: &[&ChainStepConfig],
+        sub_payloads: &[serde_json::Value],
+        sub_dedup_keys: &[StateKey],
+    ) -> Result<(), GatewayError> {
+        if !(self.sync_audit_writes() && self.audit.is_some()) {
+            return Ok(());
+        }
+        for (sub_step, sub_payload) in pending_sub_steps.iter().zip(sub_payloads.iter()) {
+            let sub_action = Action::new(
+                ctx.namespace,
+                ctx.tenant,
+                sub_step.provider.as_str(),
+                &sub_step.action_type,
+                sub_payload.clone(),
+            );
+            if let Err(e) = self
+                .write_step_intent(&sub_action, ctx.chain_id, chain_state.caller.as_ref())
+                .await
+            {
+                warn!(
+                    error = %e,
+                    sub_step = %sub_step.name,
+                    chain_id = %ctx.chain_id,
+                    "parallel sub-step intent audit write failed — failing the group closed for retry"
                 );
-                if let Err(e) = self
-                    .write_step_intent(&sub_action, chain_id, chain_state.caller.as_ref())
-                    .await
-                {
-                    warn!(
-                        error = %e,
-                        sub_step = %sub_step.name,
-                        chain_id = %chain_id,
-                        "parallel sub-step intent audit write failed — failing the group closed for retry"
-                    );
-                    for k in &sub_dedup_keys {
-                        let _ = self.state.delete(k).await;
-                    }
-                    let retry_at =
-                        (self.clock.now() + chrono::Duration::seconds(5)).timestamp_millis();
-                    let _ = self.state.index_chain_ready(pending_key, retry_at).await;
-                    guard
-                        .release()
-                        .await
-                        .map_err(|le| GatewayError::LockFailed(le.to_string()))?;
-                    return Err(e);
+                for k in sub_dedup_keys {
+                    let _ = self.state.delete(k).await;
                 }
+                let retry_at = (self.clock.now() + chrono::Duration::seconds(5)).timestamp_millis();
+                let _ = self
+                    .state
+                    .index_chain_ready(ctx.pending_key, retry_at)
+                    .await;
+                return Err(e);
             }
         }
+        Ok(())
+    }
 
-        // On resumption, honour the original deadline rather than starting a
-        // fresh full timeout. Falls back to the configured (or default) value
-        // when there is no persisted expiry.
-        let group_timeout = if is_resuming {
+    fn resolve_parallel_group_timeout(
+        &self,
+        is_resuming: bool,
+        group: &acteon_core::chain::ParallelStepGroup,
+        chain_state: &ChainState,
+    ) -> Duration {
+        if is_resuming {
             chain_state
                 .parallel_state
                 .as_ref()
@@ -285,7 +368,48 @@ impl Gateway {
             group
                 .timeout_seconds
                 .map_or(Duration::from_secs(300), Duration::from_secs)
-        });
+        })
+    }
+
+    async fn run_parallel_sub_steps(
+        &self,
+        ctx: &ParallelStepCtx<'_>,
+        group: &acteon_core::chain::ParallelStepGroup,
+        chain_state: &ChainState,
+        pending_sub_steps: &[&ChainStepConfig],
+        sub_payloads: &[serde_json::Value],
+        group_timeout: Duration,
+    ) -> Result<Result<Vec<(String, ActionOutcome, Duration)>, ()>, GatewayError> {
+        let sub_step_futures: Vec<_> = pending_sub_steps
+            .iter()
+            .zip(sub_payloads.iter())
+            .map(|(sub_step, sub_payload)| {
+                let sub_action = Action::new(
+                    ctx.namespace,
+                    ctx.tenant,
+                    sub_step.provider.as_str(),
+                    &sub_step.action_type,
+                    sub_payload.clone(),
+                );
+                let sub_name = sub_step.name.clone();
+                async move {
+                    let start = self.clock.monotonic();
+                    let outcome = self
+                        .execute_planned_chain_action(
+                            chain_state,
+                            &[ctx.step_config.name.clone(), sub_name.clone()],
+                            1,
+                            &sub_action,
+                        )
+                        .await;
+                    (
+                        sub_name,
+                        outcome,
+                        self.clock.monotonic().saturating_sub(start),
+                    )
+                }
+            })
+            .collect();
 
         let group_result = acteon_time::timeout(
             self.clock.as_ref(),
@@ -298,89 +422,88 @@ impl Gateway {
             ),
         )
         .await;
-        let group_result = if group_result.is_err() && self.provider_execution.requires_authority()
-        {
-            Ok(self
+        match group_result {
+            Ok(results) => Ok(Ok(results)),
+            Err(_) if self.provider_execution.requires_authority() => Ok(Ok(self
                 .observe_parallel_timeout_authority(
-                    &ctx,
+                    ctx,
                     chain_state,
-                    &pending_sub_steps,
-                    &sub_payloads,
+                    pending_sub_steps,
+                    sub_payloads,
                     group_timeout,
                 )
-                .await?)
-        } else {
-            group_result
-        };
-        let Ok(results) = group_result else {
-            // Timeout — mark the parent step as failed.
-            let now = self.clock.now();
-            let parent_result = StepResult {
-                step_name: step_config.name.clone(),
-                success: false,
-                response_body: None,
-                error: Some(format!("parallel group timed out after {group_timeout:?}")),
-                completed_at: now,
-                attempt: None,
-                started_at: None,
-            };
-            chain_state.step_results[step_idx] = Some(parent_result.clone());
-            chain_state.parallel_state = None;
-            self.fail_parallel_chain(&ctx, chain_state, &parent_result, group_timeout, None, now)
-                .await?;
-            for key in &sub_dedup_keys {
-                let _ = self.state.delete(key).await;
-            }
-            guard
-                .release()
-                .await
-                .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-            return Ok(());
-        };
-
-        let now = self.clock.now();
-        let aggregation = self
-            .aggregate_parallel_results(
-                &ctx,
-                group,
-                chain_state,
-                &pending_sub_steps,
-                &sub_payloads,
-                &results,
-                now,
-            )
-            .await;
-
-        if !aggregation.pending_provider.is_empty() {
-            let next_poll_at = now + chrono::Duration::seconds(5);
-            chain_state.status = ChainStatus::WaitingProvider;
-            chain_state.wait_state = Some(WaitState::Provider {
-                step_index: step_idx,
-                attempt: 1,
-                pending: aggregation.pending_provider,
-                next_poll_at,
-            });
-            chain_state.updated_at = now;
-            self.persist_chain_state(chain_key, chain_state, None)
-                .await?;
-            self.state
-                .index_chain_ready(pending_key, next_poll_at.timestamp_millis())
-                .await?;
-            guard
-                .release()
-                .await
-                .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-            return Ok(());
+                .await?)),
+            Err(_) => Ok(Err(())),
         }
-        chain_state.wait_state = None;
+    }
 
+    async fn handle_parallel_group_timeout(
+        &self,
+        ctx: &ParallelStepCtx<'_>,
+        chain_state: &mut ChainState,
+        group_timeout: Duration,
+        sub_dedup_keys: &[StateKey],
+    ) -> Result<(), GatewayError> {
+        let now = self.clock.now();
+        let parent_result = StepResult {
+            step_name: ctx.step_config.name.clone(),
+            success: false,
+            response_body: None,
+            error: Some(format!("parallel group timed out after {group_timeout:?}")),
+            completed_at: now,
+            attempt: None,
+            started_at: None,
+        };
+        chain_state.step_results[ctx.step_idx] = Some(parent_result.clone());
+        chain_state.parallel_state = None;
+        self.fail_parallel_chain(ctx, chain_state, &parent_result, group_timeout, None, now)
+            .await?;
+        for key in sub_dedup_keys {
+            let _ = self.state.delete(key).await;
+        }
+        Ok(())
+    }
+
+    async fn park_parallel_waiting_provider(
+        &self,
+        ctx: &ParallelStepCtx<'_>,
+        chain_state: &mut ChainState,
+        pending_provider: Vec<acteon_core::chain::PendingProviderStep>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), GatewayError> {
+        let next_poll_at = now + chrono::Duration::seconds(5);
+        chain_state.status = ChainStatus::WaitingProvider;
+        chain_state.wait_state = Some(WaitState::Provider {
+            step_index: ctx.step_idx,
+            attempt: 1,
+            pending: pending_provider,
+            next_poll_at,
+        });
+        chain_state.updated_at = now;
+        self.persist_chain_state(ctx.chain_key, chain_state, None)
+            .await?;
+        self.state
+            .index_chain_ready(ctx.pending_key, next_poll_at.timestamp_millis())
+            .await?;
+        Ok(())
+    }
+
+    async fn finalize_parallel_step(
+        &self,
+        ctx: &ParallelStepCtx<'_>,
+        group: &acteon_core::chain::ParallelStepGroup,
+        chain_state: &mut ChainState,
+        aggregation: ParallelAggregation,
+        results: &[(String, ActionOutcome, Duration)],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), GatewayError> {
         let parent_success = match group.join {
             acteon_core::chain::ParallelJoinPolicy::All => aggregation.all_success,
             acteon_core::chain::ParallelJoinPolicy::Any => aggregation.any_success,
         };
 
         let parent_result = StepResult {
-            step_name: step_config.name.clone(),
+            step_name: ctx.step_config.name.clone(),
             success: parent_success,
             response_body: Some(serde_json::Value::Object(aggregation.merged_body)),
             error: if parent_success {
@@ -392,7 +515,7 @@ impl Gateway {
             attempt: None,
             started_at: None,
         };
-        chain_state.step_results[step_idx] = Some(parent_result.clone());
+        chain_state.step_results[ctx.step_idx] = Some(parent_result.clone());
         // Clear parallel execution state now that results are collected.
         chain_state.parallel_state = None;
         // Keep a reference to the merged body for the parent audit record so
@@ -408,7 +531,7 @@ impl Gateway {
 
         if parent_success {
             self.advance_or_complete_parallel_step(
-                &ctx,
+                ctx,
                 chain_state,
                 &parent_result,
                 parent_duration,
@@ -417,29 +540,18 @@ impl Gateway {
                 "chain_step_completed",
                 true,
             )
-            .await?;
+            .await
         } else {
             self.handle_parallel_step_failure(
-                &ctx,
+                ctx,
                 chain_state,
                 &parent_result,
                 parent_duration,
                 parent_audit_payload.as_ref(),
                 now,
             )
-            .await?;
-        }
-
-        // Clean up dedup keys after results have been persisted.
-        for key in &sub_dedup_keys {
-            let _ = self.state.delete(key).await;
-        }
-
-        guard
-            .release()
             .await
-            .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-        Ok(())
+        }
     }
 
     /// When a parallel group times out under execution authority, observe any
