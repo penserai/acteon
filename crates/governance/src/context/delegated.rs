@@ -419,7 +419,6 @@ impl TrustedContextStore {
     /// Two recoverable context writes followed by one atomic sponsor allocation.
     /// Interrupted writes remain inert; every start rechecks live source/recipient
     /// authority and charges the immutable caller ancestry plus recipient leaf.
-    #[allow(clippy::too_many_lines)]
     pub async fn capture_delegated_child(
         &self,
         mut request: DelegatedContextAdmission<'_>,
@@ -449,6 +448,46 @@ impl TrustedContextStore {
         if request.recipient.evaluated_authority != state.stamp() {
             return Err(CoordinationError::StaleAuthority.into());
         }
+        let (key, admission_digest) = self.child_admission_key(request.admission_key)?;
+        let recipient_permits = request.recipient_permits;
+        let clock = request.clock;
+        let proposed =
+            self.build_delegated_child_record(&state, grant, request, now, admission_digest)?;
+        self.validate(&proposed)?;
+        check_admission(&state, &proposed, recipient_permits, clock, now)?;
+        let encoded = self.seal_record(&proposed)?;
+        let stored = if let Some(old) = self.store.get(&key).await? {
+            old
+        } else if self.store.check_and_set(&key, &encoded, None).await? {
+            encoded
+        } else {
+            self.store.get(&key).await?.ok_or(ContextError::Missing)?
+        };
+        let original = self.open_record(&stored)?;
+        Self::match_child(&original, &proposed)?;
+        let state = self.coordinator.snapshot().await?;
+        check_admission(
+            &state,
+            &original,
+            recipient_permits,
+            clock,
+            clock.now().timestamp_millis(),
+        )?;
+        let context = self.recover_child_record(&original, &state, clock).await?;
+        self.coordinator
+            .create_delegated_budget(&context, recipient_permits, clock)
+            .await?;
+        Ok(context)
+    }
+
+    fn build_delegated_child_record(
+        &self,
+        state: &CoordinatorSnapshot,
+        grant: &DelegationGrant,
+        request: DelegatedContextAdmission<'_>,
+        now: i64,
+        admission_digest: String,
+    ) -> Result<ContextRecord, ContextError> {
         let restrictions: BTreeSet<_> = request
             .parent
             .restriction_resources()
@@ -456,7 +495,6 @@ impl TrustedContextStore {
             .chain(&grant.ingress_effect.resources)
             .cloned()
             .collect();
-        let (key, admission_digest) = self.child_admission_key(request.admission_key)?;
         let boundary_reference = acteon_core::ExecutionContextReference::new(
             request.recipient.handle.0,
             request.recipient.binding.execution_id,
@@ -466,7 +504,7 @@ impl TrustedContextStore {
             request.recipient.binding.request_digest.clone(),
         )
         .map_err(|_| ContextError::Verification)?;
-        let proposed = ContextRecord {
+        Ok(ContextRecord {
             schema_version: FORMAT,
             domain: self.domain.clone(),
             namespace: state.namespace.clone(),
@@ -501,40 +539,7 @@ impl TrustedContextStore {
                 admission_digest,
                 restrictions: restrictions.into_iter().collect(),
             }),
-        };
-        self.validate(&proposed)?;
-        check_admission(
-            &state,
-            &proposed,
-            request.recipient_permits,
-            request.clock,
-            now,
-        )?;
-        let encoded = self.seal_record(&proposed)?;
-        let stored = if let Some(old) = self.store.get(&key).await? {
-            old
-        } else if self.store.check_and_set(&key, &encoded, None).await? {
-            encoded
-        } else {
-            self.store.get(&key).await?.ok_or(ContextError::Missing)?
-        };
-        let original = self.open_record(&stored)?;
-        Self::match_child(&original, &proposed)?;
-        let state = self.coordinator.snapshot().await?;
-        check_admission(
-            &state,
-            &original,
-            request.recipient_permits,
-            request.clock,
-            request.clock.now().timestamp_millis(),
-        )?;
-        let context = self
-            .recover_child_record(&original, &state, request.clock)
-            .await?;
-        self.coordinator
-            .create_delegated_budget(&context, request.recipient_permits, request.clock)
-            .await?;
-        Ok(context)
+        })
     }
 }
 fn root_admission(record: &ContextRecord, state: &CoordinatorSnapshot) -> RootContextAdmission {

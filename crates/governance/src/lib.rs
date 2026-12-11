@@ -917,8 +917,6 @@ impl AuthorityCoordinator {
         self.change_internal(id, change, actor, reason, None).await
     }
 
-    // Keep the single authority-change transaction visible across all change kinds.
-    #[allow(clippy::too_many_lines)]
     async fn change_internal(
         &self,
         id: &str,
@@ -954,76 +952,7 @@ impl AuthorityCoordinator {
                 .generation
                 .checked_add(1)
                 .ok_or(CoordinationError::Capacity)?;
-            match &change {
-                AuthorityChange::BeginAgentRegistryMutation {
-                    agent,
-                    expected_revision,
-                    ..
-                } => {
-                    Self::begin_registry_mutation(&mut state, agent, *expected_revision)?;
-                }
-                AuthorityChange::RetireAgentRegistry {
-                    agent,
-                    expected_revision,
-                } => {
-                    Self::retire_registry(&mut state, agent, *expected_revision)?;
-                }
-                AuthorityChange::CancelExecution { execution_id } => {
-                    state
-                        .roots
-                        .get_mut(execution_id)
-                        .ok_or(CoordinationError::Conflict)?
-                        .cancelled = true;
-                }
-                AuthorityChange::CloseResource { resource } => {
-                    state.closed_resources.insert(resource.clone());
-                }
-                AuthorityChange::ReopenResource { resource } => {
-                    state.closed_resources.remove(resource);
-                }
-                AuthorityChange::RevokeSubject { subject } => {
-                    state.revoked_subjects.insert(subject.clone());
-                }
-                AuthorityChange::RevokePermit {
-                    permit_id,
-                    expected_revision,
-                } => {
-                    let record = state
-                        .permits
-                        .get_mut(permit_id)
-                        .ok_or(CoordinationError::Conflict)?;
-                    if record.permit.revision != *expected_revision {
-                        return Err(CoordinationError::Conflict);
-                    }
-                    record.revoked = true;
-                }
-                AuthorityChange::RevokeCredential {
-                    credential_id,
-                    expected_revision,
-                } => {
-                    let record = state
-                        .credentials
-                        .get_mut(credential_id)
-                        .ok_or(CoordinationError::Conflict)?;
-                    if record.authority.ceiling.revision != *expected_revision {
-                        return Err(CoordinationError::Conflict);
-                    }
-                    record.revoked = true;
-                }
-                AuthorityChange::PublishAgentRegistry { .. }
-                | AuthorityChange::UpgradeProtocol { .. }
-                | AuthorityChange::Workforce { .. }
-                | AuthorityChange::ReserveScope { .. }
-                | AuthorityChange::PublishPermit { .. }
-                | AuthorityChange::PublishCredential { .. }
-                | AuthorityChange::PublishCredentialConfiguration { .. }
-                | AuthorityChange::PublishDelegationGrant { .. }
-                | AuthorityChange::RevokeDelegationGrant { .. }
-                | AuthorityChange::PublishFederationTrust { .. }
-                | AuthorityChange::RevokeFederationTrust { .. } => {
-                    unreachable!("publication uses its bounded entrypoint")
-                }
-            }
+            Self::apply_authority_change(&mut state, &change)?;
             let record = ChangeRecord {
                 change: change.clone(),
                 actor: actor.into(),
@@ -1037,6 +966,83 @@ impl AuthorityCoordinator {
             }
         }
         Err(CoordinationError::Contention)
+    }
+
+    fn apply_authority_change(
+        state: &mut CoordinatorSnapshot,
+        change: &AuthorityChange,
+    ) -> Result<(), CoordinationError> {
+        match change {
+            AuthorityChange::BeginAgentRegistryMutation {
+                agent,
+                expected_revision,
+                ..
+            } => {
+                Self::begin_registry_mutation(state, agent, *expected_revision)?;
+            }
+            AuthorityChange::RetireAgentRegistry {
+                agent,
+                expected_revision,
+            } => {
+                Self::retire_registry(state, agent, *expected_revision)?;
+            }
+            AuthorityChange::CancelExecution { execution_id } => {
+                state
+                    .roots
+                    .get_mut(execution_id)
+                    .ok_or(CoordinationError::Conflict)?
+                    .cancelled = true;
+            }
+            AuthorityChange::CloseResource { resource } => {
+                state.closed_resources.insert(resource.clone());
+            }
+            AuthorityChange::ReopenResource { resource } => {
+                state.closed_resources.remove(resource);
+            }
+            AuthorityChange::RevokeSubject { subject } => {
+                state.revoked_subjects.insert(subject.clone());
+            }
+            AuthorityChange::RevokePermit {
+                permit_id,
+                expected_revision,
+            } => {
+                let record = state
+                    .permits
+                    .get_mut(permit_id)
+                    .ok_or(CoordinationError::Conflict)?;
+                if record.permit.revision != *expected_revision {
+                    return Err(CoordinationError::Conflict);
+                }
+                record.revoked = true;
+            }
+            AuthorityChange::RevokeCredential {
+                credential_id,
+                expected_revision,
+            } => {
+                let record = state
+                    .credentials
+                    .get_mut(credential_id)
+                    .ok_or(CoordinationError::Conflict)?;
+                if record.authority.ceiling.revision != *expected_revision {
+                    return Err(CoordinationError::Conflict);
+                }
+                record.revoked = true;
+            }
+            AuthorityChange::PublishAgentRegistry { .. }
+            | AuthorityChange::UpgradeProtocol { .. }
+            | AuthorityChange::Workforce { .. }
+            | AuthorityChange::ReserveScope { .. }
+            | AuthorityChange::PublishPermit { .. }
+            | AuthorityChange::PublishCredential { .. }
+            | AuthorityChange::PublishCredentialConfiguration { .. }
+            | AuthorityChange::PublishDelegationGrant { .. }
+            | AuthorityChange::RevokeDelegationGrant { .. }
+            | AuthorityChange::PublishFederationTrust { .. }
+            | AuthorityChange::RevokeFederationTrust { .. } => {
+                unreachable!("publication uses its bounded entrypoint")
+            }
+        }
+        Ok(())
     }
 
     pub async fn settle(
