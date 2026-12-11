@@ -5,7 +5,6 @@ impl DurablePeerTransport {
     /// task. The source persists only an opaque challenge selector. The target
     /// keeps credentials and verifier evidence, and an ambiguous delivery is
     /// reconciled by observation without automatically replaying the verifier.
-    #[allow(clippy::too_many_lines)]
     pub async fn resolve_authorization(
         &self,
         registry: &ApprovedPeerRegistry,
@@ -46,11 +45,7 @@ impl DurablePeerTransport {
                 &current_task.id,
                 &input,
             )?;
-            let mut receipt = if matches!(record.state, AuthorizationState::Registered) {
-                self.claim_and_authorize(&key, &record).await?
-            } else {
-                Self::authorization_receipt(&record)
-            };
+            let mut receipt = self.claim_or_receipt(&key, &record).await?;
             if matches!(receipt.status, PeerAuthorizationStatus::Uncertain) {
                 receipt = self
                     .reconcile_authorization(
@@ -58,21 +53,8 @@ impl DurablePeerTransport {
                     )
                     .await?;
             }
-            if let PeerAuthorizationStatus::Resolved {
-                task,
-                progress_cursor,
-            } = &receipt.status
-            {
-                self.persist_authorized_task(
-                    &send_key,
-                    binding,
-                    &reference,
-                    &record,
-                    task,
-                    progress_cursor,
-                )
+            self.persist_if_resolved(&send_key, binding, &reference, &record, &receipt)
                 .await?;
-            }
             return Ok(receipt);
         }
         if current_task.status.state != TaskState::AuthRequired
@@ -114,28 +96,49 @@ impl DurablePeerTransport {
                 .await?
                 .ok_or(PeerTransportError::Unavailable)?;
             self.same_authorization_intent(&record, &candidate)?;
-            if matches!(record.state, AuthorizationState::Registered) {
-                self.claim_and_authorize(&key, &record).await?
-            } else {
-                Self::authorization_receipt(&record)
-            }
+            self.claim_or_receipt(&key, &record).await?
         };
+        self.persist_if_resolved(&send_key, binding, &reference, &candidate, &receipt)
+            .await?;
+        Ok(receipt)
+    }
+
+    async fn claim_or_receipt(
+        &self,
+        key: &StateKey,
+        record: &AuthorizationRecord,
+    ) -> Result<PeerAuthorizationReceipt, PeerTransportError> {
+        if matches!(record.state, AuthorizationState::Registered) {
+            self.claim_and_authorize(key, record).await
+        } else {
+            Ok(Self::authorization_receipt(record))
+        }
+    }
+
+    async fn persist_if_resolved(
+        &self,
+        send_key: &StateKey,
+        binding: &ApprovedPeerBinding,
+        reference: &ExecutionContextReference,
+        record: &AuthorizationRecord,
+        receipt: &PeerAuthorizationReceipt,
+    ) -> Result<(), PeerTransportError> {
         if let PeerAuthorizationStatus::Resolved {
             task,
             progress_cursor,
         } = &receipt.status
         {
             self.persist_authorized_task(
-                &send_key,
+                send_key,
                 binding,
-                &reference,
-                &candidate,
+                reference,
+                record,
                 task,
                 progress_cursor,
             )
             .await?;
         }
-        Ok(receipt)
+        Ok(())
     }
 
     // Keep intent construction, durable claim selection, and accepted-snapshot
