@@ -692,12 +692,135 @@ impl Gateway {
         .await
     }
 
+    /// Linearize the authority fence before any worker or workflow projection.
+    async fn fence_chain_cancellation(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+    ) -> Result<(), GatewayError> {
+        if !self.provider_execution.requires_authority() {
+            return Ok(());
+        }
+        let boundary = self.chain_execution.as_ref().ok_or_else(|| {
+            GatewayError::ChainError("chain cancellation authority unavailable".into())
+        })?;
+        let job_id = uuid::Uuid::parse_str(chain_id)
+            .map_err(|_| GatewayError::ChainError("invalid chain identity".into()))?;
+        boundary
+            .cancel_job(namespace, tenant, job_id)
+            .await
+            .map_err(|_| GatewayError::ChainError("chain cancellation fence refused".into()))
+    }
+
+    /// Discover all child chain IDs (direct links + reverse-relation scan) and
+    /// enqueue durable repair tickets before releasing the parent lock.
+    async fn collect_and_enqueue_child_cancellations(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_state: &ChainState,
+        cancelled_at: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<String> {
+        let mut child_ids = chain_state.child_chain_ids.clone();
+        match self.find_child_chain_ids(chain_state).await {
+            Ok(discovered) => {
+                for child_id in discovered {
+                    if !child_ids.contains(&child_id) {
+                        child_ids.push(child_id);
+                    }
+                }
+            }
+            Err(error) => {
+                warn!(%error, %chain_id, "child cancellation discovery failed; retained links will retry");
+            }
+        }
+        for child_id in &child_ids {
+            if let Ok(Some(child)) = self.get_chain_status(namespace, tenant, child_id).await
+                && child.status.is_active()
+                && let Err(error) = crate::execution::recovery::CHAIN_REPAIR_QUEUE
+                    .enqueue(
+                        self.state.as_ref(),
+                        StateKey::new(namespace, tenant, KeyKind::Chain, child_id),
+                        child.state_version.unwrap_or_default(),
+                        cancelled_at.timestamp_millis(),
+                    )
+                    .await
+            {
+                warn!(%error, parent_chain_id = %chain_id, child_chain_id = %child_id,
+                    "child cancellation repair ticket deferred to canonical sweep");
+            }
+        }
+        child_ids
+    }
+
+    fn emit_chain_cancelled_event(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_state: &ChainState,
+    ) {
+        self.emit_stream_event(StreamEvent {
+            id: uuid::Uuid::now_v7().to_string(),
+            timestamp: self.clock.now(),
+            event_type: StreamEventType::ChainCompleted {
+                chain_id: chain_id.to_string(),
+                status: "cancelled".to_string(),
+                execution_path: chain_state.execution_path.clone(),
+            },
+            namespace: namespace.to_string(),
+            tenant: tenant.to_string(),
+            action_type: Some(chain_state.chain_name.clone()),
+            action_id: Some(chain_state.origin_action.id.to_string()),
+        });
+    }
+
+    /// Best-effort synchronous cancellation of each child chain after the parent
+    /// lock has been released.
+    async fn cascade_cancel_children(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        parent_chain_id: &str,
+        child_ids: &[String],
+        cancelled_by: Option<&str>,
+    ) {
+        for child_id in child_ids {
+            match Box::pin(self.cancel_chain(
+                namespace,
+                tenant,
+                child_id,
+                Some(format!("parent chain {parent_chain_id} cancelled")),
+                cancelled_by.map(str::to_owned),
+            ))
+            .await
+            {
+                Ok(_) => {
+                    debug!(
+                        parent_chain_id = %parent_chain_id,
+                        child_chain_id = %child_id,
+                        "child chain cancelled"
+                    );
+                }
+                Err(e) => {
+                    debug!(
+                        parent_chain_id = %parent_chain_id,
+                        child_chain_id = %child_id,
+                        error = %e,
+                        "could not cancel child chain (may already be terminal)"
+                    );
+                }
+            }
+        }
+    }
+
     /// Cancel one canonical row with the same authority fence and durable
     /// notification handoff as the public operation. Background repair disables
     /// the synchronous descendant walk: each child's canonical reverse relation
     /// is independently revisited by the bounded audit, including after restart
     /// or loss of the parent's cached child list.
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn cancel_chain_with_cascade(
         &self,
         namespace: &str,
@@ -732,25 +855,10 @@ impl Gateway {
             )));
         }
 
-        // Linearize the authority fence before any worker or workflow projection.
-        // A stale worker may retain its loaded state, but cannot register a new
-        // effect after this coordinator write. Unknown attempts remain charged.
-        if self.provider_execution.requires_authority() {
-            let boundary = self.chain_execution.as_ref().ok_or_else(|| {
-                GatewayError::ChainError("chain cancellation authority unavailable".into())
-            })?;
-            let job_id = uuid::Uuid::parse_str(chain_id)
-                .map_err(|_| GatewayError::ChainError("invalid chain identity".into()))?;
-            boundary
-                .cancel_job(namespace, tenant, job_id)
-                .await
-                .map_err(|_| GatewayError::ChainError("chain cancellation fence refused".into()))?;
-        }
+        self.fence_chain_cancellation(namespace, tenant, chain_id)
+            .await?;
 
         let cancelled_at = self.clock.now();
-        // Record notification identity with the terminal transition. A
-        // cancelled row without this handoff is legacy state and is never
-        // replayed because its earlier side effect cannot be inferred.
         let chain_config = self.execution_config(&chain_state).await.ok().flatten();
         let (notify_provider, notify_action_type) = chain_config
             .as_ref()
@@ -759,8 +867,6 @@ impl Gateway {
                 ("webhook".to_owned(), "chain_cancelled".to_owned()),
                 |target| (target.provider.clone(), target.action_type.clone()),
             );
-        // Stop the work, not just the chain: cancel the outstanding worker
-        // task so it cannot execute after the cancellation.
         if let Some(WaitState::Worker { task_id, .. }) = &chain_state.wait_state {
             let task_id = task_id.clone();
             let _ = self.cancel_worker_task(namespace, tenant, &task_id).await;
@@ -787,100 +893,37 @@ impl Gateway {
         self.metrics.increment_chains_cancelled();
         self.emit_chain_terminal_audit(&chain_state, "chain_cancelled")
             .await;
-        self.emit_stream_event(StreamEvent {
-            id: uuid::Uuid::now_v7().to_string(),
-            timestamp: self.clock.now(),
-            event_type: StreamEventType::ChainCompleted {
-                chain_id: chain_id.to_string(),
-                status: "cancelled".to_string(),
-                execution_path: chain_state.execution_path.clone(),
-            },
-            namespace: namespace.to_string(),
-            tenant: tenant.to_string(),
-            action_type: Some(chain_state.chain_name.clone()),
-            action_id: Some(chain_state.origin_action.id.to_string()),
-        });
+        self.emit_chain_cancelled_event(namespace, tenant, chain_id, &chain_state);
 
-        // Cascade cancellation to running child chains. Include the reverse
-        // relation from child primary records: a crash after child creation
-        // but before the parent link was persisted must not strand that child.
-        let mut child_ids = Vec::new();
-        if cascade {
-            child_ids.clone_from(&chain_state.child_chain_ids);
-            match self.find_child_chain_ids(&chain_state).await {
-                Ok(discovered) => {
-                    for child_id in discovered {
-                        if !child_ids.contains(&child_id) {
-                            child_ids.push(child_id);
-                        }
-                    }
-                }
-                Err(error) => {
-                    warn!(%error, %chain_id, "child cancellation discovery failed; retained links will retry");
-                }
-            }
-            // Persist targeted child work before releasing the parent lock.
-            // The slower bounded canonical audit remains the crash-gap repair
-            // if an index or ticket write is unavailable.
-            for child_id in &child_ids {
-                if let Ok(Some(child)) = self.get_chain_status(namespace, tenant, child_id).await
-                    && child.status.is_active()
-                    && let Err(error) = crate::execution::recovery::CHAIN_REPAIR_QUEUE
-                        .enqueue(
-                            self.state.as_ref(),
-                            StateKey::new(namespace, tenant, KeyKind::Chain, child_id),
-                            child.state_version.unwrap_or_default(),
-                            cancelled_at.timestamp_millis(),
-                        )
-                        .await
-                {
-                    warn!(%error, parent_chain_id = %chain_id, child_chain_id = %child_id,
-                        "child cancellation repair ticket deferred to canonical sweep");
-                }
-            }
-        }
+        let child_ids = if cascade {
+            self.collect_and_enqueue_child_cancellations(
+                namespace,
+                tenant,
+                chain_id,
+                &chain_state,
+                cancelled_at,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
 
         guard
             .release()
             .await
             .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
 
-        for child_id in &child_ids {
-            match Box::pin(self.cancel_chain(
-                namespace,
-                tenant,
-                child_id,
-                Some(format!("parent chain {chain_id} cancelled")),
-                cancelled_by.clone(),
-            ))
-            .await
-            {
-                Ok(_) => {
-                    debug!(
-                        parent_chain_id = %chain_id,
-                        child_chain_id = %child_id,
-                        "child chain cancelled"
-                    );
-                }
-                Err(e) => {
-                    // Child may already be in a terminal state — that's okay.
-                    debug!(
-                        parent_chain_id = %chain_id,
-                        child_chain_id = %child_id,
-                        error = %e,
-                        "could not cancel child chain (may already be terminal)"
-                    );
-                }
-            }
-        }
+        self.cascade_cancel_children(
+            namespace,
+            tenant,
+            chain_id,
+            &child_ids,
+            cancelled_by.as_deref(),
+        )
+        .await;
 
         info!(chain_id = %chain_id, "chain cancelled");
-
         Box::pin(self.try_chain_cancellation_handoff(namespace, tenant, chain_id)).await;
-
-        // A2A bridge: project the cancel onto a linked task, if any.
-        // `chain_state` is already the post-cancel in-memory state,
-        // so no re-read is needed here.
         self.project_chain_to_task(&chain_state).await;
 
         Ok(chain_state)
