@@ -594,11 +594,89 @@ impl ExecutionAuthorityRuntime {
         .await
     }
 
+    /// Validate one scanned acceptance row against the caller's authority,
+    /// source context, and list filters, returning its task observation if it
+    /// should be counted in the list result.
+    async fn evaluate_listed_acceptance(
+        &self,
+        scope: &InstalledScope,
+        request: &AgentServiceListRequest<'_>,
+        caller: &crate::auth::projection::ScopedCredentialBinding,
+        key: &str,
+        raw: &str,
+    ) -> Result<Option<AgentServiceTaskObservation>, AgentServiceError> {
+        let digest = accepted_agent_binding_digest(raw).map_err(AgentServiceError::observation)?;
+        let Some(runtime) = scope
+            .agent_bindings
+            .get(&(request.agent_id.to_owned(), digest))
+            .map(AsRef::as_ref)
+        else {
+            return Ok(None);
+        };
+        let task_id = runtime
+            .acceptance_task_id(raw)
+            .map_err(AgentServiceError::observation)?;
+        if key
+            != StateKey::new(
+                request.namespace,
+                request.tenant,
+                KeyKind::Custom(ACCEPTANCE_KIND.into()),
+                task_id.to_string(),
+            )
+            .canonical()
+        {
+            return Err(AgentServiceError::Conflict);
+        }
+        let source = runtime
+            .source_context(task_id)
+            .await
+            .map_err(AgentServiceError::observation)?;
+        let source_reference = source
+            .reference()
+            .map_err(|_| AgentServiceError::Conflict)?;
+        let actor = caller.authentication_source().principal();
+        if source.principal() != actor
+            || source.credential_authority().map(|value| value.id.as_str())
+                != Some(caller.credential_reference().id.as_str())
+            || source.auth_method() != caller.authentication_source().auth_method()
+            || request
+                .source_context
+                .is_some_and(|expected| expected != &source_reference)
+        {
+            return Ok(None);
+        }
+        let observed = runtime
+            .observe(task_id)
+            .await
+            .map_err(AgentServiceError::observation)?;
+        let observation = self
+            .load_versioned_service_task(
+                request.namespace,
+                request.tenant,
+                task_id,
+                &observed.task,
+                observed.future_starts_blocked,
+            )
+            .await?;
+        if request
+            .context_id
+            .is_some_and(|context| observation.task.context_id.as_deref() != Some(context))
+            || request
+                .status
+                .is_some_and(|status| observation.task.status.state != status)
+            || request
+                .status_timestamp_after
+                .is_some_and(|after| observation.task.status.timestamp < after)
+        {
+            return Ok(None);
+        }
+        Ok(Some(observation))
+    }
+
     /// List only governed acceptances for one exact installed agent and the
     /// current authenticated source. Storage is consumed in bounded backend
     /// pages. Exact protocol `totalSize` still requires visiting the complete
     /// acceptance set, but memory remains bounded by the requested page.
-    #[allow(clippy::too_many_lines)] // Authority checks remain adjacent to each scanned acceptance.
     pub async fn list_agent_services(
         &self,
         request: AgentServiceListRequest<'_>,
@@ -615,11 +693,12 @@ impl ExecutionAuthorityRuntime {
             .authentication
             .scope(request.namespace, request.tenant)
             .map_err(|_| AgentServiceError::Forbidden)?;
-        let actor = caller.authentication_source().principal();
 
         // An agent credential can represent many independent jobs. Without the
         // host-retained receipt, none of those jobs is visible to the caller.
-        if actor.kind() == PrincipalKind::Agent && request.source_context.is_none() {
+        if caller.authentication_source().principal().kind() == PrincipalKind::Agent
+            && request.source_context.is_none()
+        {
             return Ok(AgentServiceListPage {
                 tasks: Vec::new(),
                 total_size: 0,
@@ -649,71 +728,12 @@ impl ExecutionAuthorityRuntime {
                 .await
                 .map_err(|_| AgentServiceError::Unavailable)?;
             for (key, raw) in page.entries {
-                let digest =
-                    accepted_agent_binding_digest(&raw).map_err(AgentServiceError::observation)?;
-                let Some(runtime) = scope
-                    .agent_bindings
-                    .get(&(request.agent_id.to_owned(), digest))
-                    .map(AsRef::as_ref)
+                let Some(observation) = self
+                    .evaluate_listed_acceptance(scope, &request, &caller, &key, &raw)
+                    .await?
                 else {
                     continue;
                 };
-                let task_id = runtime
-                    .acceptance_task_id(&raw)
-                    .map_err(AgentServiceError::observation)?;
-                if key
-                    != StateKey::new(
-                        request.namespace,
-                        request.tenant,
-                        KeyKind::Custom(ACCEPTANCE_KIND.into()),
-                        task_id.to_string(),
-                    )
-                    .canonical()
-                {
-                    return Err(AgentServiceError::Conflict);
-                }
-                let source = runtime
-                    .source_context(task_id)
-                    .await
-                    .map_err(AgentServiceError::observation)?;
-                let source_reference = source
-                    .reference()
-                    .map_err(|_| AgentServiceError::Conflict)?;
-                if source.principal() != actor
-                    || source.credential_authority().map(|value| value.id.as_str())
-                        != Some(caller.credential_reference().id.as_str())
-                    || source.auth_method() != caller.authentication_source().auth_method()
-                    || request
-                        .source_context
-                        .is_some_and(|expected| expected != &source_reference)
-                {
-                    continue;
-                }
-                let observed = runtime
-                    .observe(task_id)
-                    .await
-                    .map_err(AgentServiceError::observation)?;
-                let observation = self
-                    .load_versioned_service_task(
-                        request.namespace,
-                        request.tenant,
-                        task_id,
-                        &observed.task,
-                        observed.future_starts_blocked,
-                    )
-                    .await?;
-                if request
-                    .context_id
-                    .is_some_and(|context| observation.task.context_id.as_deref() != Some(context))
-                    || request
-                        .status
-                        .is_some_and(|status| observation.task.status.state != status)
-                    || request
-                        .status_timestamp_after
-                        .is_some_and(|after| observation.task.status.timestamp < after)
-                {
-                    continue;
-                }
                 total_size = total_size
                     .checked_add(1)
                     .ok_or(AgentServiceError::Unavailable)?;

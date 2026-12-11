@@ -52,6 +52,76 @@ impl Default for MemoryAuditStore {
     }
 }
 
+fn record_matches_query(rec: &AuditRecord, query: &AuditQuery) -> bool {
+    if !matches_filter(query.namespace.as_ref(), &rec.namespace)
+        || !matches_filter(query.tenant.as_ref(), &rec.tenant)
+        || !query.tenant_in_scope(&rec.tenant)
+        || !matches_filter(query.provider.as_ref(), &rec.provider)
+        || !matches_filter(query.action_type.as_ref(), &rec.action_type)
+        || !matches_filter(query.outcome.as_ref(), &rec.outcome)
+        || !matches_filter(query.verdict.as_ref(), &rec.verdict)
+        || !matches_filter(query.caller_id.as_ref(), &rec.caller_id)
+    {
+        return false;
+    }
+    if let Some(ref rule) = query.matched_rule
+        && rec.matched_rule.as_deref() != Some(rule.as_str())
+    {
+        return false;
+    }
+    if let Some(ref cid) = query.chain_id
+        && rec.chain_id.as_deref() != Some(cid.as_str())
+    {
+        return false;
+    }
+    if let Some(ref sid) = query.signer_id
+        && rec.signer_id.as_deref() != Some(sid.as_str())
+    {
+        return false;
+    }
+    if let Some(ref k) = query.kid
+        && rec.kid.as_deref() != Some(k.as_str())
+    {
+        return false;
+    }
+    if let Some(ref from) = query.from
+        && rec.dispatched_at < *from
+    {
+        return false;
+    }
+    if let Some(ref to) = query.to
+        && rec.dispatched_at > *to
+    {
+        return false;
+    }
+    true
+}
+
+fn sort_audit_records(records: &mut [AuditRecord], query: &AuditQuery) {
+    if query.sort_by_sequence_asc {
+        records.sort_by(|a, b| {
+            a.sequence_number
+                .unwrap_or(u64::MAX)
+                .cmp(&b.sequence_number.unwrap_or(u64::MAX))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    } else if query.sort_by_sequence_desc {
+        // Hash-chain tip selection: greatest sequence number first.
+        records.sort_by(|a, b| {
+            b.sequence_number
+                .unwrap_or(0)
+                .cmp(&a.sequence_number.unwrap_or(0))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+    } else {
+        records.sort_by(|a, b| {
+            b.dispatched_at
+                .cmp(&a.dispatched_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+    }
+}
+
 #[async_trait]
 impl AuditStore for MemoryAuditStore {
     async fn record(&self, entry: AuditRecord) -> Result<(), AuditError> {
@@ -88,112 +158,24 @@ impl AuditStore for MemoryAuditStore {
         Ok(self.records.get(id).map(|r| r.value().clone()))
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn query(&self, query: &AuditQuery) -> Result<AuditPage, AuditError> {
         let limit = query.effective_limit();
 
-        // Collect all matching records.
         let mut matching: Vec<AuditRecord> = self
             .records
             .iter()
             .filter_map(|entry| {
                 let rec = entry.value();
-                if !matches_filter(query.namespace.as_ref(), &rec.namespace) {
-                    return None;
-                }
-                if !matches_filter(query.tenant.as_ref(), &rec.tenant) {
-                    return None;
-                }
-                // Hierarchical tenant authorization scope (server-set). Empty
-                // scope is unrestricted; otherwise the record's tenant must be
-                // covered by one of the caller's granted patterns.
-                if !query.tenant_in_scope(&rec.tenant) {
-                    return None;
-                }
-                if !matches_filter(query.provider.as_ref(), &rec.provider) {
-                    return None;
-                }
-                if !matches_filter(query.action_type.as_ref(), &rec.action_type) {
-                    return None;
-                }
-                if !matches_filter(query.outcome.as_ref(), &rec.outcome) {
-                    return None;
-                }
-                if !matches_filter(query.verdict.as_ref(), &rec.verdict) {
-                    return None;
-                }
-                if !matches_filter(query.caller_id.as_ref(), &rec.caller_id) {
-                    return None;
-                }
-                if let Some(ref rule) = query.matched_rule
-                    && rec.matched_rule.as_deref() != Some(rule.as_str())
-                {
-                    return None;
-                }
-                if let Some(ref cid) = query.chain_id
-                    && rec.chain_id.as_deref() != Some(cid.as_str())
-                {
-                    return None;
-                }
-                if let Some(ref sid) = query.signer_id
-                    && rec.signer_id.as_deref() != Some(sid.as_str())
-                {
-                    return None;
-                }
-                if let Some(ref k) = query.kid
-                    && rec.kid.as_deref() != Some(k.as_str())
-                {
-                    return None;
-                }
-                if let Some(ref from) = query.from
-                    && rec.dispatched_at < *from
-                {
-                    return None;
-                }
-                if let Some(ref to) = query.to
-                    && rec.dispatched_at > *to
-                {
-                    return None;
-                }
-                Some(rec.clone())
+                record_matches_query(rec, query).then(|| rec.clone())
             })
             .collect();
 
-        // Sort by the requested order. The default is `dispatched_at DESC`
-        // with `id DESC` as a tiebreaker so the cursor key uniquely
-        // identifies a row.
-        if query.sort_by_sequence_asc {
-            matching.sort_by(|a, b| {
-                a.sequence_number
-                    .unwrap_or(u64::MAX)
-                    .cmp(&b.sequence_number.unwrap_or(u64::MAX))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-        } else if query.sort_by_sequence_desc {
-            // Hash-chain tip selection: greatest sequence number first.
-            matching.sort_by(|a, b| {
-                b.sequence_number
-                    .unwrap_or(0)
-                    .cmp(&a.sequence_number.unwrap_or(0))
-                    .then_with(|| b.id.cmp(&a.id))
-            });
-        } else {
-            matching.sort_by(|a, b| {
-                b.dispatched_at
-                    .cmp(&a.dispatched_at)
-                    .then_with(|| b.id.cmp(&a.id))
-            });
-        }
+        sort_audit_records(&mut matching, query);
 
         let total_matches = matching.len() as u64;
 
-        // Cursor takes precedence over offset. When neither is set the
-        // request behaves like the legacy offset path.
-        //
-        // We fetch `limit + 1` rows so we can detect a definitive last
-        // page without round-tripping an empty cursor: if the over-fetch
-        // returned `> limit`, more rows exist and we trim + emit a
-        // cursor; otherwise we know we're done.
+        // Cursor takes precedence over offset. Over-fetch `limit + 1` rows to
+        // detect whether another page exists without emitting an empty cursor.
         let probe = limit as usize + 1;
         let (mut records, used_cursor, offset) = if let Some(cursor_str) = query.cursor.as_deref() {
             let cursor = AuditCursor::decode(cursor_str)?;

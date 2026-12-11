@@ -226,6 +226,33 @@ impl Gateway {
         reject_url: &str,
         expires_at: chrono::DateTime<chrono::Utc>,
     ) -> bool {
+        self.send_approval_notification_with_origin(
+            action,
+            action.namespace.as_str(),
+            action.tenant.as_str(),
+            notify_provider,
+            message,
+            approve_url,
+            reject_url,
+            expires_at,
+            ProviderInvocationOrigin::ApprovalNotification,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_approval_notification_with_origin(
+        &self,
+        action: &Action,
+        namespace: &str,
+        tenant: &str,
+        notify_provider: &str,
+        message: Option<&str>,
+        approve_url: &str,
+        reject_url: &str,
+        expires_at: chrono::DateTime<chrono::Utc>,
+        origin: ProviderInvocationOrigin,
+    ) -> bool {
         let notification_payload = serde_json::json!({
             "subject": format!("Approval Required: {}", action.action_type),
             "body": format!(
@@ -239,8 +266,8 @@ impl Gateway {
             "reject_url": reject_url,
             "action_id": action.id.to_string(),
             "action_type": &action.action_type,
-            "namespace": action.namespace.to_string(),
-            "tenant": action.tenant.to_string(),
+            "namespace": namespace,
+            "tenant": tenant,
             "expires_at": expires_at.to_rfc3339(),
         });
 
@@ -253,21 +280,14 @@ impl Gateway {
         };
 
         let notification = Action::new(
-            action.namespace.as_str(),
-            action.tenant.as_str(),
+            namespace,
+            tenant,
             notify_provider,
             "approval_notification",
             notification_payload,
         );
         let result = self
-            .invoke_provider(
-                &notification,
-                &provider,
-                None,
-                ProviderInvocationOrigin::ApprovalNotification,
-                None,
-                None,
-            )
+            .invoke_provider(&notification, &provider, None, origin, None, None)
             .await;
         if let ActionOutcome::Failed(err) = &result {
             error!(
@@ -733,14 +753,12 @@ impl Gateway {
     /// Re-reads the approval record, re-sends the notification via the provider
     /// specified in the original rule, and updates `notification_sent` on success.
     /// Returns `true` if the notification was successfully sent.
-    #[allow(clippy::too_many_lines)]
     pub async fn retry_approval_notification(
         &self,
         namespace: &str,
         tenant: &str,
         id: &str,
     ) -> Result<bool, GatewayError> {
-        // Read the approval record
         let approval_key = StateKey::new(namespace, tenant, KeyKind::Approval, id);
         let raw = self
             .state
@@ -748,22 +766,18 @@ impl Gateway {
             .await?
             .ok_or(GatewayError::ApprovalNotFound)?;
         let val = self.decrypt_state_value(&raw)?;
-        let record: ApprovalRecord = serde_json::from_str(&val)
+        let mut record: ApprovalRecord = serde_json::from_str(&val)
             .map_err(|e| GatewayError::Configuration(format!("corrupt approval record: {e}")))?;
 
         if record.status != "pending" || record.notification_sent {
             return Ok(false);
         }
-
-        // Check if expired
         if record.expires_at <= self.clock.now() {
             return Ok(false);
         }
 
-        // Compute HMAC signature for the URLs (includes expires_at)
         let expires_ts = approval_signature_expiry(record.expires_at);
         let (sig, kid) = self.compute_approval_sig(namespace, tenant, id, expires_ts);
-
         let external_url = self
             .external_url
             .as_deref()
@@ -775,47 +789,11 @@ impl Gateway {
             "{external_url}/v1/approvals/{id}/reject?sig={sig}&expires_at={expires_ts}&kid={kid}"
         );
 
-        let notification_payload = serde_json::json!({
-            "subject": format!("Approval Required: {}", record.action.action_type),
-            "body": format!(
-                "Action '{}' requires approval.\n\nReason: {}\n\nApprove: {}\nReject: {}",
-                record.action.action_type,
-                record.message.as_deref().unwrap_or("Approval required"),
-                approve_url,
-                reject_url,
-            ),
-            "approval_url": &approve_url,
-            "reject_url": &reject_url,
-            "action_id": record.action.id.to_string(),
-            "action_type": &record.action.action_type,
-            "namespace": namespace,
-            "tenant": tenant,
-            "expires_at": record.expires_at.to_rfc3339(),
-        });
-
-        // Look up the notification provider from the rule that created this approval.
-        // We re-evaluate rules to find the matching RequestApproval rule.
-        let mut eval_ctx = EvalContext::new(&record.action, self.state.as_ref(), &self.environment)
-            .with_now(self.clock.now());
-        if let Some(ref emb) = self.embedding {
-            eval_ctx = eval_ctx.with_embedding(Arc::clone(emb));
-        }
-        if let Some(ref wasm) = self.wasm_runtime {
-            eval_ctx = eval_ctx.with_wasm_runtime(Arc::clone(wasm));
-        }
-        if let Some(tz) = self.default_timezone {
-            eval_ctx = eval_ctx.with_timezone(tz);
-        }
-        let engine = self.rule_snapshot();
-        let verdict = engine.evaluate(&eval_ctx).await?;
-
-        let notify_provider = if let RuleVerdict::RequestApproval {
+        let verdict = self.reevaluate_approval_rules(&record.action).await?;
+        let RuleVerdict::RequestApproval {
             notify_provider, ..
         } = &verdict
-        {
-            notify_provider.clone()
-        } else {
-            // Rules changed; can't determine the provider
+        else {
             warn!(
                 approval_id = %id,
                 "rules changed since approval was created, cannot determine notification provider"
@@ -823,60 +801,32 @@ impl Gateway {
             return Ok(false);
         };
 
-        let Some(provider) = self.providers.get(&notify_provider) else {
-            error!(
-                provider = %notify_provider,
-                approval_id = %id,
-                "notification provider not found during retry"
-            );
-            return Ok(false);
-        };
-
-        let notification = Action::new(
-            namespace,
-            tenant,
-            notify_provider.as_str(),
-            "approval_notification",
-            notification_payload,
-        );
-        let result = self
-            .invoke_provider(
-                &notification,
-                &provider,
-                None,
+        let sent = self
+            .send_approval_notification_with_origin(
+                &record.action,
+                namespace,
+                tenant,
+                notify_provider,
+                record.message.as_deref(),
+                &approve_url,
+                &reject_url,
+                record.expires_at,
                 ProviderInvocationOrigin::ApprovalRetry,
-                None,
-                None,
             )
             .await;
-
-        if let ActionOutcome::Failed(err) = &result {
-            error!(
-                error = %err.message,
-                approval_id = %id,
-                "approval notification retry failed"
-            );
+        if !sent {
             return Ok(false);
         }
 
-        // Update the record with notification_sent = true
-        let mut updated = record;
-        updated.notification_sent = true;
-        let updated_json = serde_json::to_string(&updated).map_err(|e| {
-            GatewayError::Configuration(format!("failed to serialize approval: {e}"))
-        })?;
-        let updated_encrypted = self.encrypt_state_value(&updated_json)?;
-
-        // Preserve the original TTL by computing remaining time
-        let remaining = updated.expires_at - self.clock.now();
+        record.notification_sent = true;
+        let remaining = record.expires_at - self.clock.now();
         #[allow(clippy::cast_sign_loss)]
         let ttl = if remaining.num_seconds() > 0 {
             Some(Duration::from_secs(remaining.num_seconds() as u64))
         } else {
             None
         };
-        self.state
-            .set(&approval_key, &updated_encrypted, ttl)
+        self.persist_approval_record(&approval_key, &record, ttl)
             .await?;
 
         info!(approval_id = %id, "approval notification retry succeeded");
