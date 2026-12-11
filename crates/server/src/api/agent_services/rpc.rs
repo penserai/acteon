@@ -601,11 +601,10 @@ async fn get_agent_rpc(
     ))
 }
 
-#[allow(clippy::too_many_lines)] // Keep one schema-closed protocol method auditable in one place.
-async fn list_agent_rpc(
+fn parse_governed_list_params(
     context: &AgentRpcContext<'_>,
     params: &Value,
-) -> Result<(Value, Option<String>), AgentRpcFailure> {
+) -> Result<(GovernedListTasksParams, usize, Option<TaskState>), AgentRpcFailure> {
     let params: GovernedListTasksParams = serde_json::from_value(params.clone())
         .map_err(|error| AgentRpcFailure::invalid(format!("invalid ListTasks params: {error}")))?;
     if params
@@ -637,6 +636,35 @@ async fn list_agent_rpc(
         .map(parse_governed_task_state)
         .transpose()?
         .flatten();
+    Ok((params, page_size, status))
+}
+
+fn validate_governed_list_cursor(
+    cursor: &GovernedListTasksCursor,
+    visibility_binding: &str,
+    page_size: usize,
+    params: &GovernedListTasksParams,
+) -> Result<(), AgentRpcFailure> {
+    if cursor.visibility_binding != visibility_binding
+        || cursor.page_size != page_size
+        || cursor.context_id != params.context_id
+        || cursor.status != params.status
+        || cursor.history_length != params.history_length
+        || cursor.status_timestamp_after != params.status_timestamp_after
+        || cursor.include_artifacts != params.include_artifacts
+    {
+        return Err(AgentRpcFailure::invalid(
+            "pageToken does not match the current caller or filters",
+        ));
+    }
+    Ok(())
+}
+
+async fn list_agent_rpc(
+    context: &AgentRpcContext<'_>,
+    params: &Value,
+) -> Result<(Value, Option<String>), AgentRpcFailure> {
+    let (params, page_size, status) = parse_governed_list_params(context, params)?;
     let source = parse_source_context(context.headers).map_err(AgentRpcFailure::invalid)?;
     let visibility_binding = governed_list_visibility_binding(context, source.as_ref())?;
     let cursor = params
@@ -644,18 +672,8 @@ async fn list_agent_rpc(
         .as_deref()
         .map(decode_governed_list_cursor)
         .transpose()?;
-    if let Some(cursor) = &cursor
-        && (cursor.visibility_binding != visibility_binding
-            || cursor.page_size != page_size
-            || cursor.context_id != params.context_id
-            || cursor.status != params.status
-            || cursor.history_length != params.history_length
-            || cursor.status_timestamp_after != params.status_timestamp_after
-            || cursor.include_artifacts != params.include_artifacts)
-    {
-        return Err(AgentRpcFailure::invalid(
-            "pageToken does not match the current caller or filters",
-        ));
+    if let Some(cursor) = &cursor {
+        validate_governed_list_cursor(cursor, &visibility_binding, page_size, &params)?;
     }
     let after = cursor.as_ref().map(|cursor| AgentServiceListPosition {
         updated_at: cursor.updated_at,

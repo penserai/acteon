@@ -683,7 +683,6 @@ pub async fn subscription_lag(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn deadletter_subscription(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -718,65 +717,10 @@ pub async fn deadletter_subscription(
         if let Err(resp) = validate_user_headers(&req.headers) {
             return resp;
         }
-        // Governance: confirm the DLQ topic is still registered in
-        // state. Normally guaranteed by create_subscription but the
-        // topic could have been deleted since then — we don't want to
-        // silently produce to a shadow topic if Acteon state no longer
-        // knows about it.
-        let dlq_key = StateKey::new(
-            sub.namespace.clone(),
-            sub.tenant.clone(),
-            KeyKind::BusTopic,
-            dlq.clone(),
-        );
-        {
-            let gw = state.gateway.as_ref();
-            match gw.state_store().get(&dlq_key).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(ErrorResponse {
-                            error: format!(
-                                "dead_letter_topic {dlq} is no longer registered in Acteon"
-                            ),
-                        }),
-                    )
-                        .into_response();
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(ErrorResponse {
-                            error: e.to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
-            }
+        if let Err(resp) = ensure_dlq_topic_registered(&state, &sub, &dlq).await {
+            return resp;
         }
-        let mut msg = acteon_bus::BusMessage::new(
-            dlq.clone(),
-            req.payload.clone().unwrap_or(serde_json::Value::Null),
-        );
-        if let Some(k) = req.key.clone() {
-            msg = msg.with_key(k);
-        }
-        for (k, v) in &req.headers {
-            msg = msg.with_header(k.clone(), v.clone());
-        }
-        msg.headers
-            .insert("acteon.dlq.origin_topic".into(), sub.topic.clone());
-        msg.headers.insert(
-            "acteon.dlq.origin_partition".into(),
-            req.partition.to_string(),
-        );
-        msg.headers
-            .insert("acteon.dlq.origin_offset".into(), req.offset.to_string());
-        msg.headers
-            .insert("acteon.dlq.subscription".into(), sub.id.clone());
-        msg.headers
-            .insert("acteon.dlq.reason".into(), req.reason.clone());
+        let msg = build_dlq_bus_message(&sub, dlq.clone(), &req);
 
         match backend.produce(msg).await {
             Ok(receipt) => (
@@ -809,6 +753,71 @@ pub async fn deadletter_subscription(
         let _ = (state, namespace, tenant, id, req);
         service_unavailable("bus feature not compiled")
     }
+}
+
+#[cfg(feature = "bus")]
+async fn ensure_dlq_topic_registered(
+    state: &AppState,
+    sub: &acteon_core::Subscription,
+    dlq: &str,
+) -> Result<(), axum::response::Response> {
+    // Governance: confirm the DLQ topic is still registered in
+    // state. Normally guaranteed by create_subscription but the
+    // topic could have been deleted since then — we don't want to
+    // silently produce to a shadow topic if Acteon state no longer
+    // knows about it.
+    let dlq_key = StateKey::new(
+        sub.namespace.clone(),
+        sub.tenant.clone(),
+        KeyKind::BusTopic,
+        dlq.to_owned(),
+    );
+    match state.gateway.as_ref().state_store().get(&dlq_key).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("dead_letter_topic {dlq} is no longer registered in Acteon"),
+            }),
+        )
+            .into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()),
+    }
+}
+
+#[cfg(feature = "bus")]
+fn build_dlq_bus_message(
+    sub: &acteon_core::Subscription,
+    dlq: String,
+    req: &DeadLetterRequest,
+) -> acteon_bus::BusMessage {
+    let mut msg =
+        acteon_bus::BusMessage::new(dlq, req.payload.clone().unwrap_or(serde_json::Value::Null));
+    if let Some(k) = req.key.clone() {
+        msg = msg.with_key(k);
+    }
+    for (k, v) in &req.headers {
+        msg = msg.with_header(k.clone(), v.clone());
+    }
+    msg.headers
+        .insert("acteon.dlq.origin_topic".into(), sub.topic.clone());
+    msg.headers.insert(
+        "acteon.dlq.origin_partition".into(),
+        req.partition.to_string(),
+    );
+    msg.headers
+        .insert("acteon.dlq.origin_offset".into(), req.offset.to_string());
+    msg.headers
+        .insert("acteon.dlq.subscription".into(), sub.id.clone());
+    msg.headers
+        .insert("acteon.dlq.reason".into(), req.reason.clone());
+    msg
 }
 
 // =============================================================================
