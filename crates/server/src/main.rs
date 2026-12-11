@@ -87,17 +87,53 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-#[allow(clippy::too_many_lines)]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+type PreparedAuth = Option<(
+    std::path::PathBuf,
+    acteon_server::auth::config::AuthFileConfig,
+)>;
 
-    // Handle `encrypt` before loading config (needs only basic tracing).
-    if let Some(Commands::Encrypt) = cli.command {
-        init_basic_tracing(false);
-        return run_encrypt();
-    }
+struct StorageAndSecurity {
+    store: Arc<dyn acteon_state::StateStore>,
+    lock: Arc<dyn acteon_state::DistributedLock>,
+    audit_store: Option<Arc<dyn acteon_audit::store::AuditStore>>,
+    master_key: Option<MasterKey>,
+    prepared_auth: PreparedAuth,
+    rate_limiter: Option<Arc<RateLimiter>>,
+    group_manager: Arc<GroupManager>,
+    payload_encryptor: Option<Arc<acteon_crypto::PayloadEncryptor>>,
+}
 
+struct BuiltGateway {
+    gateway: acteon_gateway::Gateway,
+    execution_providers: acteon_server::execution_authority::ExecutionProviderRegistry,
+    embedding_bridge: Option<Arc<acteon_embedding::EmbeddingBridge>>,
+    server_signing_key: Option<Arc<acteon_crypto::signing::ActionSigningKey>>,
+    #[cfg(feature = "swarm")]
+    swarm_registry_state: Option<Arc<acteon_swarm_provider::SwarmRunRegistry>>,
+    #[cfg(feature = "swarm")]
+    swarm_reaper_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct AppRouterInputs {
+    gateway: Arc<acteon_gateway::Gateway>,
+    gateway_metrics: Arc<acteon_gateway::GatewayMetrics>,
+    audit_store: Option<Arc<dyn acteon_audit::store::AuditStore>>,
+    auth_provider: Option<Arc<AuthProvider>>,
+    execution_runtime: Option<Arc<acteon_server::execution_authority::ExecutionAuthorityRuntime>>,
+    rate_limiter: Option<Arc<RateLimiter>>,
+    embedding_bridge: Option<Arc<acteon_embedding::EmbeddingBridge>>,
+    master_key: Option<MasterKey>,
+    server_signing_key: Option<Arc<acteon_crypto::signing::ActionSigningKey>>,
+    shared_http_client: reqwest::Client,
+    #[cfg(feature = "swarm")]
+    swarm_registry: Option<Arc<acteon_swarm_provider::SwarmRunRegistry>>,
+    #[cfg(feature = "bus")]
+    bus_backend: Option<Arc<dyn acteon_bus::BusBackend>>,
+    #[cfg(feature = "bus")]
+    bus_sessions: Arc<acteon_server::bus_sessions::BusSessionRegistry>,
+}
+
+fn load_cli_config(cli: &Cli) -> Result<ActeonConfig, Box<dyn std::error::Error>> {
     if matches!(
         &cli.command,
         Some(Commands::ScopeUpgrade { .. } | Commands::A2aPushCutover { .. })
@@ -115,57 +151,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         toml::from_str("")?
     };
+    Ok(config)
+}
 
-    if let Some(command) = cli.command {
-        return run_subcommand(command, &config).await;
-    }
-
-    config.server.validate_exposure(
-        cli.host.as_deref().unwrap_or(&config.server.host),
-        config.auth.enabled,
-        cli.allow_unauthenticated_remote,
-    )?;
-
-    // Validate the complete host secret allowlist before any workers or
-    // execution authorities become reachable. Values are read lazily at the
-    // effect boundary so refreshing a value does not rewrite durable state.
-    let secret_resolver = config.secret_custody.build_resolver()?;
-
-    validate_execution_authority_prerequisites(&config)?;
-
-    // Resolve every external finality trust root before publishing any authority.
-    let (reconciliation_installations, federation_finality_installations) =
-        prepare_finality_verifiers(&config)?;
-
-    // Initialize tracing subscriber (with optional OpenTelemetry layer).
-    // Must happen after config is loaded so we know whether OTel is enabled,
-    // but before any tracing calls.
-    let telemetry_guard = acteon_server::telemetry::init(&config.telemetry);
-
-    if !Path::new(&cli.config).exists() {
-        info!(
-            path = %cli.config,
-            "config file not found, using defaults"
-        );
-    }
-
-    let exec_config = build_executor_config(&config);
-
-    // Install aws-lc-rs (with X25519MLKEM768 post-quantum hybrid key exchange
-    // enabled first by default) as the process-wide rustls CryptoProvider before
-    // any TLS client, server, or backend connection is initialized.
-    acteon_crypto::tls::install_default_crypto_provider();
-
-    // Build a shared HTTP client with TLS config for all outbound calls.
-    let loaded_outbound_tls = load_outbound_tls(&config)?;
-    let http_builder = || -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError> {
-        match &loaded_outbound_tls {
-            Some(loaded) => loaded.client_builder(),
-            None => Ok(reqwest::Client::builder().use_rustls_tls()),
-        }
-    };
-    let shared_http_client = http_builder()?.build()?;
-
+async fn init_storage_and_security(
+    config: &ActeonConfig,
+    config_path: &str,
+    shared_http_client: &reqwest::Client,
+) -> Result<StorageAndSecurity, Box<dyn std::error::Error>> {
     // Create the state backend.
     let (store, lock) = acteon_server::state_factory::create_state(&config.state).await?;
     acteon_server::a2a_push_cutover::verify_a2a_push_cutover_fence(store.as_ref()).await?;
@@ -174,7 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let audit_store = if config.audit.enabled {
         let store = acteon_server::audit_factory::create_audit_store(
             &config.audit,
-            Some(&shared_http_client),
+            Some(shared_http_client),
         )
         .await?;
         info!(backend = %config.audit.backend, "audit store initialized");
@@ -198,13 +191,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Validate credentials before an execution runtime can publish permits.
-    let prepared_auth = load_prepared_auth(&config, &cli.config, master_key.as_ref())?;
-    let rate_limiter = load_rate_limiter(&config, &cli.config, &store)?;
+    let prepared_auth = load_prepared_auth(config, config_path, master_key.as_ref())?;
+    let rate_limiter = load_rate_limiter(config, config_path, &store)?;
     let group_manager = Arc::new(GroupManager::new());
-    let payload_encryptor = init_payload_encryptor(&config)?;
-    let audit_store = decorate_audit_store(audit_store, &config, payload_encryptor.as_ref());
+    let payload_encryptor = init_payload_encryptor(config)?;
+    let audit_store = decorate_audit_store(audit_store, config, payload_encryptor.as_ref());
 
-    // Build the gateway.
+    Ok(StorageAndSecurity {
+        store,
+        lock,
+        audit_store,
+        master_key,
+        prepared_auth,
+        rate_limiter,
+        group_manager,
+        payload_encryptor,
+    })
+}
+
+async fn build_configured_gateway<F>(
+    config: &ActeonConfig,
+    storage: &StorageAndSecurity,
+    exec_config: &ExecutorConfig,
+    loaded_outbound_tls: Option<&Arc<acteon_crypto::tls::LoadedTlsClientConfig>>,
+    shared_http_client: &reqwest::Client,
+    http_builder: &F,
+) -> Result<BuiltGateway, Box<dyn std::error::Error>>
+where
+    F: Fn() -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError>,
+{
     let external_url = config
         .server
         .external_url
@@ -212,27 +227,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| format!("http://{}:{}", config.server.host, config.server.port));
 
     let mut builder = GatewayBuilder::new()
-        .state(Arc::clone(&store))
-        .lock(Arc::clone(&lock))
+        .state(Arc::clone(&storage.store))
+        .lock(Arc::clone(&storage.lock))
         .executor_config(exec_config.clone())
         .dlq_enabled(config.executor.dlq_enabled)
-        .group_manager(Arc::clone(&group_manager))
+        .group_manager(Arc::clone(&storage.group_manager))
         .external_url(external_url);
 
     if let Some(seconds) = config.executor.dlq_retention_seconds {
         builder = builder.dlq_retention(Duration::from_secs(seconds));
     }
 
-    let server_signing_key = main_gateway::parse_server_signing_key(&config, master_key.as_ref())?;
+    let server_signing_key =
+        main_gateway::parse_server_signing_key(config, storage.master_key.as_ref())?;
 
-    if let Some(ref enc) = payload_encryptor {
+    if let Some(ref enc) = storage.payload_encryptor {
         builder = builder.payload_encryptor(Arc::clone(enc));
     }
-
     if let Some(ref sk) = server_signing_key {
         builder = builder.server_signing_key(Arc::clone(sk));
     }
-
     if let Some(ref tz) = config.rules.default_timezone {
         builder = builder.default_timezone(tz);
     }
@@ -242,10 +256,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         embedding_bridge,
     } = main_gateway::wire_gateway_extensions(
         builder,
-        &config,
-        master_key.as_ref(),
-        audit_store.as_ref(),
-        &http_builder,
+        config,
+        storage.master_key.as_ref(),
+        storage.audit_store.as_ref(),
+        http_builder,
     )?;
 
     // Shared handle to the swarm provider's in-memory registry. All
@@ -253,9 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // can expose a unified /v1/swarm/runs surface regardless of how
     // many logical swarm providers are defined.
     #[cfg(feature = "swarm")]
-    let mut swarm_registry_state: Option<
-        std::sync::Arc<acteon_swarm_provider::SwarmRunRegistry>,
-    > = None;
+    let mut swarm_registry_state: Option<Arc<acteon_swarm_provider::SwarmRunRegistry>> = None;
 
     let mut execution_providers =
         acteon_server::execution_authority::ExecutionProviderRegistry::default();
@@ -263,10 +275,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     builder = main_providers::register_configured_providers(
         builder,
         &mut execution_providers,
-        &config,
-        loaded_outbound_tls.as_ref(),
-        &shared_http_client,
-        master_key.as_ref(),
+        config,
+        loaded_outbound_tls,
+        shared_http_client,
+        storage.master_key.as_ref(),
         #[cfg(feature = "swarm")]
         &mut swarm_registry_state,
     )
@@ -275,162 +287,80 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Spawn the swarm-run reaper if a swarm provider is configured so
     // terminal runs don't accumulate unbounded in the registry.
     #[cfg(feature = "swarm")]
-    let _swarm_reaper_handle = swarm_registry_state.as_ref().map(|reg| {
+    let swarm_reaper_handle = swarm_registry_state.as_ref().map(|reg| {
         // 24h retention, sweep every 5 minutes. Operators who want a
         // different retention can adjust the numbers here; the reaper is
         // a last line of defence, not the canonical retention source.
-        reg.spawn_reaper(
-            std::time::Duration::from_secs(24 * 60 * 60),
-            std::time::Duration::from_secs(300),
-        )
+        reg.spawn_reaper(Duration::from_hours(24), Duration::from_secs(300))
     });
 
-    builder = main_gateway::wire_enrichments(builder, &config);
-
-    builder = builder
+    builder = main_gateway::wire_enrichments(builder, config)
         .max_inline_bytes(config.attachments.max_inline_bytes)
         .max_attachments_per_action(config.attachments.max_attachments_per_action);
 
-    let mut gateway = builder.build()?;
-    let execution_runtime = install_execution_authority(
-        &config,
-        &execution_providers,
-        &mut gateway,
-        &store,
-        &exec_config,
-        payload_encryptor.as_ref(),
-        loaded_outbound_tls.as_ref(),
-        reconciliation_installations,
-        federation_finality_installations,
-    )
-    .await?;
+    let gateway = builder.build()?;
+    Ok(BuiltGateway {
+        gateway,
+        execution_providers,
+        embedding_bridge,
+        server_signing_key,
+        #[cfg(feature = "swarm")]
+        swarm_registry_state,
+        #[cfg(feature = "swarm")]
+        swarm_reaper_handle,
+    })
+}
 
-    // Publish authentication only after actual provider construction and gateway
-    // validation. A failed runtime definition must not expose new auth tables.
-    let (auth_provider, _auth_watcher_handle) = main_auth::init_auth_provider(
-        &config,
-        master_key.as_ref(),
-        prepared_auth,
-        &store,
-        execution_runtime.as_ref(),
-    )
-    .await?;
-
-    if config.executor.dlq_enabled {
-        info!("dead-letter queue enabled");
-    }
-
-    load_rules_from_dir(&config, &mut gateway)?;
-
-    // Invalid credentials or scope projections must not mint deployment permits.
-    // Publish only after authentication and rule configuration have succeeded.
-    if let Some(runtime) = &execution_runtime {
-        runtime
-            .publish_deployment_permits(auth_provider.as_deref())
-            .await?;
-    }
-
-    bootstrap_gateway_state(
-        &config,
-        &gateway,
-        &store,
-        &group_manager,
-        embedding_bridge.as_ref(),
-        payload_encryptor.as_deref(),
-    )
-    .await;
-
-    let _cleanup_handle = spawn_audit_cleanup_task(&config, audit_store.as_ref());
-
-    // Snapshot the SSE broadcast sender before sharing the runtime.
-    let bg_stream_tx = gateway.stream_tx().clone();
-    let gateway = Arc::new(gateway);
-
-    spawn_rules_hot_reload_watcher(&config, &gateway);
-
-    // Snapshot the Arc<GatewayMetrics> at startup so hot-path metric
-    // increments share the same counters.
-    let gateway_metrics = gateway.as_ref().metrics_arc();
-
-    // A2A push-notification delivery worker (Phase 4.2).
-    let _a2a_push_worker = spawn_a2a_push_worker(&gateway, &http_builder, secret_resolver)?;
-
-    // Spawn background processor for group flushing and timeout processing.
-    // This must be after gateway Arc is created so handlers can dispatch notifications.
-    let mut background_consumers = tokio::task::JoinSet::new();
-    let background_processor = main_background::spawn_background_processor(
-        &config,
-        &gateway,
-        &group_manager,
-        &store,
-        bg_stream_tx,
-        payload_encryptor.as_ref(),
-        &mut background_consumers,
-    )?;
-
-    // Create the per-tenant SSE connection limit registry.
+async fn build_app_router(
+    config: &ActeonConfig,
+    inputs: AppRouterInputs,
+) -> Result<(axum::Router, Option<tokio::task::JoinHandle<()>>), Box<dyn std::error::Error>> {
     let connection_registry = Arc::new(acteon_server::api::stream::ConnectionRegistry::new(
         config.server.max_sse_connections_per_tenant.unwrap_or(10),
     ));
-
-    let config_snapshot = ConfigSnapshot::from(&config);
-
-    // Build the analytics store if audit is enabled.
-    let analytics_store = if let Some(ref audit) = audit_store {
+    let config_snapshot = ConfigSnapshot::from(config);
+    let analytics_store = if let Some(ref audit) = inputs.audit_store {
         acteon_server::analytics_factory::create_analytics_store(audit).await
     } else {
         None
     };
-
     let dispatch_semaphore = Arc::new(tokio::sync::Semaphore::new(
         config.server.max_concurrent_dispatch,
     ));
-
     let signature_verifier = main_auth::build_signature_verifier(
-        &config,
-        master_key.as_ref(),
-        server_signing_key.as_ref(),
+        config,
+        inputs.master_key.as_ref(),
+        inputs.server_signing_key.as_ref(),
     )?;
-
-    #[cfg(feature = "swarm")]
-    let swarm_registry = swarm_registry_state.clone();
-
-    #[cfg(feature = "bus")]
-    let BusSubsystem {
-        backend: bus_backend,
-        reconciler_stop: bus_reconciler_stop,
-        reconciler_handle: bus_reconciler_handle,
-        sessions: bus_sessions,
-    } = init_bus_subsystem(&config, &gateway)?;
-
     let (static_templates, static_quotas) =
-        main_serving::bootstrap_static_catalogs(&config, &gateway).await;
+        main_serving::bootstrap_static_catalogs(config, &inputs.gateway).await;
 
-    let agent_driver_runtime = execution_runtime.clone();
     let timeline = acteon_server::timeline_factory::create(
-        &config,
-        gateway.as_ref().state_store().clone(),
-        shared_http_client.clone(),
+        config,
+        inputs.gateway.as_ref().state_store().clone(),
+        inputs.shared_http_client,
     )
     .await?;
-    let _timeline_maintenance = timeline
+    let timeline_maintenance = timeline
         .clone()
         .map(acteon_server::timeline_factory::spawn_maintenance);
     #[cfg(feature = "bus")]
-    spawn_timeline_bus_consumers(timeline.as_ref(), bus_backend.as_ref())?;
+    spawn_timeline_bus_consumers(timeline.as_ref(), inputs.bus_backend.as_ref())?;
+
     let state = AppState {
         timeline,
-        gateway: Arc::clone(&gateway),
-        metrics: gateway_metrics,
-        audit: audit_store,
+        gateway: inputs.gateway,
+        metrics: inputs.gateway_metrics,
+        audit: inputs.audit_store,
         analytics: analytics_store,
-        auth: auth_provider,
-        execution_authority: execution_runtime,
-        rate_limiter,
-        embedding: embedding_bridge
+        auth: inputs.auth_provider,
+        execution_authority: inputs.execution_runtime,
+        rate_limiter: inputs.rate_limiter,
+        embedding: inputs
+            .embedding_bridge
             .as_ref()
             .map(|b| Arc::clone(b) as Arc<dyn acteon_rules::EmbeddingEvalSupport>),
-        embedding_metrics: embedding_bridge.as_ref().map(|b| b.metrics()),
+        embedding_metrics: inputs.embedding_bridge.as_ref().map(|b| b.metrics()),
         connection_registry: Some(connection_registry),
         a2a_discovery_cache: Arc::new(
             acteon_server::api::a2a_discovery_cache::DiscoveryCache::new(),
@@ -449,49 +379,304 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None
         },
         #[cfg(feature = "swarm")]
-        swarm_registry,
+        swarm_registry: inputs.swarm_registry,
         #[cfg(feature = "bus")]
-        bus_backend,
+        bus_backend: inputs.bus_backend,
         #[cfg(feature = "bus")]
         bus_schema_validator: acteon_bus::SchemaValidator::new(),
         #[cfg(feature = "bus")]
-        bus_sessions: Arc::clone(&bus_sessions),
+        bus_sessions: inputs.bus_sessions,
     };
-    let app = acteon_server::api::router(state);
+    Ok((acteon_server::api::router(state), timeline_maintenance))
+}
 
+struct BootstrappedRuntime {
+    gateway: Arc<acteon_gateway::Gateway>,
+    gateway_metrics: Arc<acteon_gateway::GatewayMetrics>,
+    auth_provider: Option<Arc<AuthProvider>>,
+    execution_runtime: Option<Arc<acteon_server::execution_authority::ExecutionAuthorityRuntime>>,
+    background_processor: Option<main_background::BackgroundHandle>,
+    background_consumers: tokio::task::JoinSet<()>,
+    _auth_watcher_handle: Option<tokio::task::JoinHandle<()>>,
+    _cleanup_handle: Option<tokio::task::JoinHandle<()>>,
+    _a2a_push_worker: tokio::task::JoinHandle<()>,
+    #[cfg(feature = "swarm")]
+    _swarm_reaper_handle: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(feature = "swarm")]
+    swarm_registry: Option<Arc<acteon_swarm_provider::SwarmRunRegistry>>,
+    embedding_bridge: Option<Arc<acteon_embedding::EmbeddingBridge>>,
+    server_signing_key: Option<Arc<acteon_crypto::signing::ActionSigningKey>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bootstrap_runtime_and_workers<F>(
+    config: &ActeonConfig,
+    storage: &mut StorageAndSecurity,
+    mut built: BuiltGateway,
+    exec_config: &ExecutorConfig,
+    loaded_outbound_tls: Option<&Arc<acteon_crypto::tls::LoadedTlsClientConfig>>,
+    finality_verifiers: FinalityVerifiers,
+    http_builder: &F,
+    secret_resolver: Arc<acteon_secrets::SecretResolver>,
+) -> Result<BootstrappedRuntime, Box<dyn std::error::Error>>
+where
+    F: Fn() -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError>,
+{
+    let (reconciliation_installations, federation_finality_installations) = finality_verifiers;
+    let execution_runtime = install_execution_authority(
+        config,
+        &built.execution_providers,
+        &mut built.gateway,
+        &storage.store,
+        exec_config,
+        storage.payload_encryptor.as_ref(),
+        loaded_outbound_tls,
+        reconciliation_installations,
+        federation_finality_installations,
+    )
+    .await?;
+
+    // Publish authentication only after actual provider construction and gateway
+    // validation. A failed runtime definition must not expose new auth tables.
+    let (auth_provider, auth_watcher_handle) = main_auth::init_auth_provider(
+        config,
+        storage.master_key.as_ref(),
+        storage.prepared_auth.take(),
+        &storage.store,
+        execution_runtime.as_ref(),
+    )
+    .await?;
+
+    if config.executor.dlq_enabled {
+        info!("dead-letter queue enabled");
+    }
+
+    load_rules_from_dir(config, &mut built.gateway)?;
+
+    // Invalid credentials or scope projections must not mint deployment permits.
+    // Publish only after authentication and rule configuration have succeeded.
+    if let Some(runtime) = &execution_runtime {
+        runtime
+            .publish_deployment_permits(auth_provider.as_deref())
+            .await?;
+    }
+
+    bootstrap_gateway_state(
+        config,
+        &built.gateway,
+        &storage.store,
+        &storage.group_manager,
+        built.embedding_bridge.as_ref(),
+        storage.payload_encryptor.as_deref(),
+    )
+    .await;
+
+    let cleanup_handle = spawn_audit_cleanup_task(config, storage.audit_store.as_ref());
+
+    // Snapshot the SSE broadcast sender before sharing the runtime.
+    let bg_stream_tx = built.gateway.stream_tx().clone();
+    let gateway = Arc::new(built.gateway);
+    spawn_rules_hot_reload_watcher(config, &gateway);
+
+    // Snapshot the Arc<GatewayMetrics> at startup so hot-path metric
+    // increments share the same counters.
+    let gateway_metrics = gateway.as_ref().metrics_arc();
+    let a2a_push_worker = spawn_a2a_push_worker(&gateway, http_builder, secret_resolver)?;
+
+    let mut background_consumers = tokio::task::JoinSet::new();
+    let background_processor = main_background::spawn_background_processor(
+        config,
+        &gateway,
+        &storage.group_manager,
+        &storage.store,
+        bg_stream_tx,
+        storage.payload_encryptor.as_ref(),
+        &mut background_consumers,
+    )?;
+
+    Ok(BootstrappedRuntime {
+        gateway,
+        gateway_metrics,
+        auth_provider,
+        execution_runtime,
+        background_processor,
+        background_consumers,
+        _auth_watcher_handle: auth_watcher_handle,
+        _cleanup_handle: cleanup_handle,
+        _a2a_push_worker: a2a_push_worker,
+        #[cfg(feature = "swarm")]
+        _swarm_reaper_handle: built.swarm_reaper_handle,
+        #[cfg(feature = "swarm")]
+        swarm_registry: built.swarm_registry_state,
+        embedding_bridge: built.embedding_bridge,
+        server_signing_key: built.server_signing_key,
+    })
+}
+
+async fn bind_and_serve(
+    cli: &Cli,
+    config: &ActeonConfig,
+    app: axum::Router,
+    agent_driver_runtime: Option<
+        Arc<acteon_server::execution_authority::ExecutionAuthorityRuntime>,
+    >,
+    mut handles: main_serving::ShutdownHandles,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Resolve the bind address (CLI overrides take precedence).
     let host = cli.host.as_deref().unwrap_or(&config.server.host);
     let port = cli.port.unwrap_or(config.server.port);
     let addr = format!("{host}:{port}");
-
     let listener = tokio::net::TcpListener::bind(&addr).await?;
 
-    let start_agent_driver = || {
-        agent_driver_runtime
-            .as_ref()
-            .zip(config.execution_authority.as_ref())
-            .map(|(runtime, authority)| runtime.spawn_agent_driver(&authority.agent_driver))
-            .transpose()
-            .map(Option::flatten)
-    };
-    let tls_config = main_serving::build_server_tls_config(&config, &addr)?;
-    let agent_service_driver = start_agent_driver()?;
+    let tls_config = main_serving::build_server_tls_config(config, &addr)?;
+    handles.agent_service_driver = agent_driver_runtime
+        .as_ref()
+        .zip(config.execution_authority.as_ref())
+        .map(|(rt, authority)| rt.spawn_agent_driver(&authority.agent_driver))
+        .transpose()?
+        .flatten();
     main_serving::serve_and_shutdown(
         listener,
         app,
         tls_config,
         config.server.shutdown_timeout_seconds,
+        handles,
+    )
+    .await
+}
+
+fn validate_startup_config(
+    cli: &Cli,
+    config: &ActeonConfig,
+) -> Result<(Arc<acteon_secrets::SecretResolver>, FinalityVerifiers), Box<dyn std::error::Error>> {
+    config.server.validate_exposure(
+        cli.host.as_deref().unwrap_or(&config.server.host),
+        config.auth.enabled,
+        cli.allow_unauthenticated_remote,
+    )?;
+
+    // Validate the complete host secret allowlist before any workers or
+    // execution authorities become reachable. Values are read lazily at the
+    // effect boundary so refreshing a value does not rewrite durable state.
+    let secret_resolver = config.secret_custody.build_resolver()?;
+    validate_execution_authority_prerequisites(config)?;
+
+    // Resolve every external finality trust root before publishing any authority.
+    let finality_verifiers = prepare_finality_verifiers(config)?;
+    Ok((secret_resolver, finality_verifiers))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+
+    // Handle `encrypt` before loading config (needs only basic tracing).
+    if let Some(Commands::Encrypt) = cli.command {
+        init_basic_tracing(false);
+        return run_encrypt();
+    }
+
+    let config = load_cli_config(&cli)?;
+    if let Some(command) = cli.command {
+        return run_subcommand(command, &config).await;
+    }
+
+    let (secret_resolver, finality_verifiers) = validate_startup_config(&cli, &config)?;
+
+    // Initialize tracing subscriber (with optional OpenTelemetry layer).
+    // Must happen after config is loaded so we know whether OTel is enabled,
+    // but before any tracing calls.
+    let telemetry_guard = acteon_server::telemetry::init(&config.telemetry);
+    if !Path::new(&cli.config).exists() {
+        info!(path = %cli.config, "config file not found, using defaults");
+    }
+
+    let exec_config = build_executor_config(&config);
+    // Install aws-lc-rs (with X25519MLKEM768 post-quantum hybrid key exchange
+    // enabled first by default) as the process-wide rustls CryptoProvider before
+    // any TLS client, server, or backend connection is initialized.
+    acteon_crypto::tls::install_default_crypto_provider();
+
+    // Build a shared HTTP client with TLS config for all outbound calls.
+    let loaded_outbound_tls = load_outbound_tls(&config)?;
+    let http_builder = || -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError> {
+        match &loaded_outbound_tls {
+            Some(loaded) => loaded.client_builder(),
+            None => Ok(reqwest::Client::builder().use_rustls_tls()),
+        }
+    };
+    let shared_http_client = http_builder()?.build()?;
+
+    let mut storage = init_storage_and_security(&config, &cli.config, &shared_http_client).await?;
+    let built = build_configured_gateway(
+        &config,
+        &storage,
+        &exec_config,
+        loaded_outbound_tls.as_ref(),
+        &shared_http_client,
+        &http_builder,
+    )
+    .await?;
+    let runtime = bootstrap_runtime_and_workers(
+        &config,
+        &mut storage,
+        built,
+        &exec_config,
+        loaded_outbound_tls.as_ref(),
+        finality_verifiers,
+        &http_builder,
+        secret_resolver,
+    )
+    .await?;
+
+    #[cfg(feature = "bus")]
+    let BusSubsystem {
+        backend: bus_backend,
+        reconciler_stop: bus_reconciler_stop,
+        reconciler_handle: bus_reconciler_handle,
+        sessions: bus_sessions,
+    } = init_bus_subsystem(&config, &runtime.gateway)?;
+
+    let agent_driver_runtime = runtime.execution_runtime.clone();
+    let (app, _timeline_maintenance) = build_app_router(
+        &config,
+        AppRouterInputs {
+            gateway: Arc::clone(&runtime.gateway),
+            gateway_metrics: runtime.gateway_metrics,
+            audit_store: storage.audit_store,
+            auth_provider: runtime.auth_provider,
+            execution_runtime: runtime.execution_runtime,
+            rate_limiter: storage.rate_limiter,
+            embedding_bridge: runtime.embedding_bridge,
+            master_key: storage.master_key,
+            server_signing_key: runtime.server_signing_key,
+            shared_http_client,
+            #[cfg(feature = "swarm")]
+            swarm_registry: runtime.swarm_registry,
+            #[cfg(feature = "bus")]
+            bus_backend,
+            #[cfg(feature = "bus")]
+            bus_sessions: Arc::clone(&bus_sessions),
+        },
+    )
+    .await?;
+
+    bind_and_serve(
+        &cli,
+        &config,
+        app,
+        agent_driver_runtime,
         main_serving::ShutdownHandles {
-            background_processor,
-            background_consumers,
-            agent_service_driver,
+            background_processor: runtime.background_processor,
+            background_consumers: runtime.background_consumers,
+            agent_service_driver: None,
             #[cfg(feature = "bus")]
             bus_reconciler_stop,
             #[cfg(feature = "bus")]
             bus_reconciler_handle,
             #[cfg(feature = "bus")]
             bus_sessions,
-            gateway,
+            gateway: runtime.gateway,
             telemetry_guard,
         },
     )
