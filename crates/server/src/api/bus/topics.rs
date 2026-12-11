@@ -127,7 +127,6 @@ pub struct SubscribeParams {
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn create_topic(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -145,71 +144,21 @@ pub async fn create_topic(
         if let Err(resp) = authorize_bus_op(&identity, &req.tenant, &req.namespace, BusOp::Manage) {
             return resp;
         }
-        let mut topic = Topic::new(&req.name, &req.namespace, &req.tenant);
-        if let Some(p) = req.partitions {
-            topic.partitions = p;
-        }
-        if let Some(r) = req.replication_factor {
-            topic.replication_factor = r;
-        }
-        topic.retention_ms = req.retention_ms;
-        topic.description = req.description.clone();
-        if let Err(resp) = validate_user_labels(&req.labels) {
-            return resp;
-        }
-        topic.labels = req.labels.clone();
-        if let Err(e) = topic.validate() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response();
-        }
+        let topic = match build_and_validate_topic(&req) {
+            Ok(topic) => topic,
+            Err(resp) => return resp,
+        };
 
         // Persist to state store first so we have a record even if Kafka
         // admin fails — idempotent retries will reconcile.
-        let gw = state.gateway.as_ref();
-        let store = gw.state_store();
         let key = StateKey::new(
             topic.namespace.clone(),
             topic.tenant.clone(),
             KeyKind::BusTopic,
             topic.id(),
         );
-        let Ok(body) = serde_json::to_string(&topic) else {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: "failed to serialize topic".into(),
-                }),
-            )
-                .into_response();
-        };
-        // Atomic conflict check + insert. Two concurrent creates with
-        // the same key are guaranteed to see exactly one `true` here;
-        // the loser gets `Ok(false)` and a clean 409.
-        match store.check_and_set(&key, &body, None).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        error: format!("topic {} already exists", topic.kafka_topic_name()),
-                    }),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response();
-            }
+        if let Err(resp) = reserve_topic_state_row(&state, &key, &topic).await {
+            return resp;
         }
 
         // Now create in Kafka. The backend never auto-adopts a
@@ -220,42 +169,7 @@ pub async fn create_topic(
         // hazard. Any duplicate surfaces as `TopicAlreadyExists` and
         // becomes a 409 below; operators reconcile explicitly.
         if let Err(e) = backend.create_topic(&topic).await {
-            // Best-effort rollback of the state row on Kafka failure.
-            // If the rollback itself fails — e.g. state store
-            // temporary outage — Acteon carries a dangling record that
-            // doesn't exist (or differs) in Kafka. Log loudly so
-            // operators can reconcile.
-            let gw = state.gateway.as_ref();
-            if let Err(rollback_err) = gw.state_store().delete(&key).await {
-                tracing::error!(
-                    key = %key.canonical(),
-                    kafka_name = %topic.kafka_topic_name(),
-                    kafka_error = %e,
-                    rollback_error = %rollback_err,
-                    "bus: Kafka create_topic failed and state-store rollback also failed — dangling Topic row needs manual cleanup"
-                );
-            } else {
-                tracing::warn!(
-                    kafka_name = %topic.kafka_topic_name(),
-                    kafka_error = %e,
-                    "bus: Kafka create_topic failed; state row rolled back"
-                );
-            }
-            // Duplicate-topic errors get a 409 to match the
-            // in-Acteon-state pre-check above; other failures stay
-            // as 500.
-            let status = if matches!(&e, acteon_bus::BusError::TopicAlreadyExists(_)) {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            return (
-                status,
-                Json(ErrorResponse {
-                    error: format!("kafka create_topic failed: {e}"),
-                }),
-            )
-                .into_response();
+            return rollback_and_map_topic_error(&state, &key, &topic, &e).await;
         }
 
         (StatusCode::CREATED, Json(topic_to_response(&topic))).into_response()
@@ -265,6 +179,116 @@ pub async fn create_topic(
         let _ = (state, req);
         service_unavailable("bus feature not compiled")
     }
+}
+
+#[cfg(feature = "bus")]
+fn build_and_validate_topic(req: &CreateTopicRequest) -> Result<Topic, axum::response::Response> {
+    let mut topic = Topic::new(&req.name, &req.namespace, &req.tenant);
+    if let Some(p) = req.partitions {
+        topic.partitions = p;
+    }
+    if let Some(r) = req.replication_factor {
+        topic.replication_factor = r;
+    }
+    topic.retention_ms = req.retention_ms;
+    topic.description.clone_from(&req.description);
+    validate_user_labels(&req.labels)?;
+    topic.labels.clone_from(&req.labels);
+    topic.validate().map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()
+    })?;
+    Ok(topic)
+}
+
+#[cfg(feature = "bus")]
+async fn reserve_topic_state_row(
+    state: &AppState,
+    key: &StateKey,
+    topic: &Topic,
+) -> Result<(), axum::response::Response> {
+    let body = serde_json::to_string(topic).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: "failed to serialize topic".into(),
+            }),
+        )
+            .into_response()
+    })?;
+    // Atomic conflict check + insert. Two concurrent creates with
+    // the same key are guaranteed to see exactly one `true` here;
+    // the loser gets `Ok(false)` and a clean 409.
+    match state
+        .gateway
+        .as_ref()
+        .state_store()
+        .check_and_set(key, &body, None)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: format!("topic {} already exists", topic.kafka_topic_name()),
+            }),
+        )
+            .into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()),
+    }
+}
+
+#[cfg(feature = "bus")]
+async fn rollback_and_map_topic_error(
+    state: &AppState,
+    key: &StateKey,
+    topic: &Topic,
+    e: &acteon_bus::BusError,
+) -> axum::response::Response {
+    // Best-effort rollback of the state row on Kafka failure.
+    // If the rollback itself fails — e.g. state store temporary outage —
+    // Acteon carries a dangling record that doesn't exist (or differs) in
+    // Kafka. Log loudly so operators can reconcile.
+    if let Err(rollback_err) = state.gateway.as_ref().state_store().delete(key).await {
+        tracing::error!(
+            key = %key.canonical(),
+            kafka_name = %topic.kafka_topic_name(),
+            kafka_error = %e,
+            rollback_error = %rollback_err,
+            "bus: Kafka create_topic failed and state-store rollback also failed — dangling Topic row needs manual cleanup"
+        );
+    } else {
+        tracing::warn!(
+            kafka_name = %topic.kafka_topic_name(),
+            kafka_error = %e,
+            "bus: Kafka create_topic failed; state row rolled back"
+        );
+    }
+    // Duplicate-topic errors get a 409 to match the in-Acteon-state pre-check
+    // above; other failures stay as 500.
+    let status = if matches!(e, acteon_bus::BusError::TopicAlreadyExists(_)) {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (
+        status,
+        Json(ErrorResponse {
+            error: format!("kafka create_topic failed: {e}"),
+        }),
+    )
+        .into_response()
 }
 
 #[utoipa::path(
