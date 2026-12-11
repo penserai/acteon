@@ -161,8 +161,113 @@ impl Gateway {
         }
     }
 
+    /// Read and decrypt the current event state for `state_key`, falling back to
+    /// `initial_state` if no state is stored yet.
+    async fn load_current_event_state(
+        &self,
+        state_key: &StateKey,
+        initial_state: &str,
+    ) -> Result<String, GatewayError> {
+        let current = match self.state.get(state_key).await? {
+            Some(raw_val) => {
+                let val = self.decrypt_state_value(&raw_val).unwrap_or(raw_val);
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&val) {
+                    parsed
+                        .get("state")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or(initial_state)
+                        .to_string()
+                } else {
+                    val
+                }
+            }
+            None => initial_state.to_owned(),
+        };
+        Ok(current)
+    }
+
+    /// Create or clear the state-machine timeout entry and its due-index record
+    /// for `new_state`.
+    async fn sync_state_machine_timeout(
+        &self,
+        action: &Action,
+        state_machine_name: &str,
+        state_machine: &acteon_core::StateMachineConfig,
+        fingerprint: &str,
+        new_state: &str,
+    ) -> Result<(), GatewayError> {
+        let timeout_key = StateKey::new(
+            action.namespace.as_str(),
+            action.tenant.as_str(),
+            KeyKind::EventTimeout,
+            fingerprint,
+        );
+        if let Some(timeout_config) = state_machine.get_timeout_for_state(new_state) {
+            #[allow(clippy::cast_possible_wrap)]
+            let expires_at =
+                self.clock.now() + chrono::Duration::seconds(timeout_config.after_seconds as i64);
+            let timeout_value = serde_json::json!({
+                "fingerprint": fingerprint,
+                "state_machine": state_machine_name,
+                "current_state": new_state,
+                "transition_to": &timeout_config.transition_to,
+                "expires_at": expires_at.to_rfc3339(),
+                "created_at": self.clock.now().to_rfc3339(),
+                "trace_context": &action.trace_context,
+            });
+            let timeout_value_str = self.encrypt_state_value(&timeout_value.to_string())?;
+            self.state
+                .set(&timeout_key, &timeout_value_str, None)
+                .await?;
+            self.state
+                .index_timeout(&timeout_key, expires_at.timestamp_millis())
+                .await?;
+            debug!(
+                fingerprint = %fingerprint,
+                state = %new_state,
+                timeout_seconds = timeout_config.after_seconds,
+                "created timeout entry"
+            );
+        } else {
+            let _ = self.state.delete(&timeout_key).await;
+            let _ = self.state.remove_timeout_index(&timeout_key).await;
+        }
+        Ok(())
+    }
+
+    /// Persist the updated event state and active-events inhibition index entry.
+    async fn persist_event_state_and_active(
+        &self,
+        action: &Action,
+        state_key: &StateKey,
+        fingerprint: &str,
+        new_state: &str,
+    ) -> Result<(), GatewayError> {
+        let state_value = serde_json::json!({
+            "state": new_state,
+            "fingerprint": fingerprint,
+            "updated_at": self.clock.now().to_rfc3339(),
+            "action_type": &action.action_type,
+        });
+        let state_value_str = self.encrypt_state_value(&state_value.to_string())?;
+        self.state.set(state_key, &state_value_str, None).await?;
+
+        let active_key = StateKey::new(
+            action.namespace.as_str(),
+            action.tenant.as_str(),
+            KeyKind::ActiveEvents,
+            &action.action_type,
+        );
+        let active_value = serde_json::json!({
+            "state": new_state,
+            "fingerprint": fingerprint,
+        });
+        let active_value_str = self.encrypt_state_value(&active_value.to_string())?;
+        self.state.set(&active_key, &active_value_str, None).await?;
+        Ok(())
+    }
+
     /// Handle the state machine verdict: track event lifecycle.
-    #[allow(clippy::too_many_lines)]
     #[instrument(name = "gateway.handle_state_machine", skip_all)]
     pub(super) async fn handle_state_machine(
         &self,
@@ -174,15 +279,12 @@ impl Gateway {
             GatewayError::Configuration(format!("state machine not found: {state_machine_name}"))
         })?;
 
-        // Compute fingerprint from action fields
         let fingerprint = if let Some(fp) = &action.fingerprint {
             fp.clone()
         } else {
             compute_fingerprint(action, fingerprint_fields)
         };
 
-        // Acquire a lock on the fingerprint to prevent race conditions
-        // between different actions affecting the same entity
         let lock_name = format!(
             "state:{}:{}:{}",
             action.namespace, action.tenant, fingerprint
@@ -193,40 +295,22 @@ impl Gateway {
             .await
             .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
 
-        // Get current state from state store
         let state_key = StateKey::new(
             action.namespace.as_str(),
             action.tenant.as_str(),
             KeyKind::EventState,
             &fingerprint,
         );
+        let current_state = self
+            .load_current_event_state(&state_key, &state_machine.initial_state)
+            .await?;
 
-        let current_state = match self.state.get(&state_key).await? {
-            Some(raw_val) => {
-                // Decrypt if encrypted, then parse stored state JSON.
-                let val = self.decrypt_state_value(&raw_val).unwrap_or(raw_val);
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&val) {
-                    parsed
-                        .get("state")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or(&state_machine.initial_state)
-                        .to_string()
-                } else {
-                    val
-                }
-            }
-            None => state_machine.initial_state.clone(),
-        };
-
-        // Determine the target state from the action's status or use current state
         let target_state = action
             .status
             .clone()
             .unwrap_or_else(|| current_state.clone());
 
-        // Validate state transition
         let (new_state, notify) = if current_state == target_state {
-            // No transition needed
             (current_state.clone(), false)
         } else if state_machine.is_transition_allowed(&current_state, &target_state) {
             let transition = state_machine.get_transition(&current_state, &target_state);
@@ -241,89 +325,23 @@ impl Gateway {
             (current_state.clone(), false)
         };
 
-        // Store updated state (encrypted if encryptor is configured)
-        let state_value = serde_json::json!({
-            "state": &new_state,
-            "fingerprint": &fingerprint,
-            "updated_at": self.clock.now().to_rfc3339(),
-            "action_type": &action.action_type,
-        });
-        let state_value_str = self.encrypt_state_value(&state_value.to_string())?;
-        self.state.set(&state_key, &state_value_str, None).await?;
+        self.persist_event_state_and_active(action, &state_key, &fingerprint, &new_state)
+            .await?;
 
-        // Update active events index for inhibition lookups
-        let active_key = StateKey::new(
-            action.namespace.as_str(),
-            action.tenant.as_str(),
-            KeyKind::ActiveEvents,
-            &action.action_type,
-        );
-        let active_value = serde_json::json!({
-            "state": &new_state,
-            "fingerprint": &fingerprint,
-        });
-        let active_value_str = self.encrypt_state_value(&active_value.to_string())?;
-        self.state.set(&active_key, &active_value_str, None).await?;
+        self.sync_state_machine_timeout(
+            action,
+            state_machine_name,
+            state_machine,
+            &fingerprint,
+            &new_state,
+        )
+        .await?;
 
-        // Create timeout entry if the new state has a configured timeout
-        if let Some(timeout_config) = state_machine.get_timeout_for_state(&new_state) {
-            #[allow(clippy::cast_possible_wrap)]
-            let expires_at =
-                self.clock.now() + chrono::Duration::seconds(timeout_config.after_seconds as i64);
-            let timeout_key = StateKey::new(
-                action.namespace.as_str(),
-                action.tenant.as_str(),
-                KeyKind::EventTimeout,
-                &fingerprint,
-            );
-            let timeout_value = serde_json::json!({
-                "fingerprint": &fingerprint,
-                "state_machine": state_machine_name,
-                "current_state": &new_state,
-                "transition_to": &timeout_config.transition_to,
-                "expires_at": expires_at.to_rfc3339(),
-                "created_at": self.clock.now().to_rfc3339(),
-                "trace_context": &action.trace_context,
-            });
-            let timeout_value_str = self.encrypt_state_value(&timeout_value.to_string())?;
-            self.state
-                .set(&timeout_key, &timeout_value_str, None)
-                .await?;
-
-            // Add to timeout index for efficient O(log N) queries
-            self.state
-                .index_timeout(&timeout_key, expires_at.timestamp_millis())
-                .await?;
-
-            debug!(
-                fingerprint = %fingerprint,
-                state = %new_state,
-                timeout_seconds = timeout_config.after_seconds,
-                "created timeout entry"
-            );
-        } else {
-            // Clear any existing timeout if the new state has no timeout
-            let timeout_key = StateKey::new(
-                action.namespace.as_str(),
-                action.tenant.as_str(),
-                KeyKind::EventTimeout,
-                &fingerprint,
-            );
-            let _ = self.state.delete(&timeout_key).await;
-            // Also remove from index (ignore errors if not present)
-            let _ = self.state.remove_timeout_index(&timeout_key).await;
-        }
-
-        // Release the fingerprint lock
         guard
             .release()
             .await
             .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
 
-        // Emit a top-level ActionStatusChanged so /v1/subscribe consumers
-        // see dispatch-driven transitions without parsing the nested
-        // ActionDispatched.outcome. Only fire on real transitions —
-        // no-ops (target == current) would be noise.
         if current_state != new_state {
             self.emit_stream_event(StreamEvent {
                 id: uuid::Uuid::now_v7().to_string(),
