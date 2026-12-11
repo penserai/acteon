@@ -9,7 +9,6 @@ use super::super::{ApprovalRetryEvent, BackgroundProcessor};
 
 impl BackgroundProcessor {
     /// Run periodic cleanup tasks, including approval notification retry sweep.
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn run_cleanup(
         &mut self,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

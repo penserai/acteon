@@ -428,7 +428,6 @@ fn tenant_forbidden(namespace: &str, tenant: &str) -> axum::response::Response {
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn create_quota(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -437,44 +436,10 @@ pub async fn create_quota(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    // Validate identifiers first — reject colon injection and
-    // oversized names before we touch the state store.
-    if let Err(e) = validate_quota_scope_identifier(&req.namespace) {
-        return error_response(StatusCode::BAD_REQUEST, &format!("invalid namespace: {e}"));
-    }
-    if let Err(e) = validate_quota_scope_identifier(&req.tenant) {
-        return error_response(StatusCode::BAD_REQUEST, &format!("invalid tenant: {e}"));
-    }
-    if let Some(ref p) = req.provider
-        && let Err(e) = validate_quota_scope_identifier(p)
-    {
-        return error_response(StatusCode::BAD_REQUEST, &format!("invalid provider: {e}"));
-    }
-    if let Some(ref p) = req.principal
-        && let Err(e) = validate_quota_scope_identifier(p)
-    {
-        return error_response(StatusCode::BAD_REQUEST, &format!("invalid principal: {e}"));
-    }
-    // Validate window.
-    let window = match parse_window(&req.window) {
+    let window = match validate_create_quota_request(&req) {
         Ok(w) => w,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };
-    if req.max_actions == 0 {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "max_actions must be greater than 0",
-        );
-    }
-    if req
-        .labels
-        .contains_key(acteon_state::quotas::STATIC_SOURCE_LABEL_KEY)
-    {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "the _source quota label is reserved for static configuration",
-        );
-    }
 
     let gw = state.gateway.as_ref();
     let state_store = gw.state_store();
@@ -517,6 +482,31 @@ pub async fn create_quota(
 
     let resp = policy_to_response(&policy, None);
     (StatusCode::CREATED, Json(serde_json::json!(resp))).into_response()
+}
+
+fn validate_create_quota_request(req: &CreateQuotaRequest) -> Result<QuotaWindow, String> {
+    // Validate identifiers first — reject colon injection and
+    // oversized names before we touch the state store.
+    validate_quota_scope_identifier(&req.namespace)
+        .map_err(|e| format!("invalid namespace: {e}"))?;
+    validate_quota_scope_identifier(&req.tenant).map_err(|e| format!("invalid tenant: {e}"))?;
+    if let Some(ref p) = req.provider {
+        validate_quota_scope_identifier(p).map_err(|e| format!("invalid provider: {e}"))?;
+    }
+    if let Some(ref p) = req.principal {
+        validate_quota_scope_identifier(p).map_err(|e| format!("invalid principal: {e}"))?;
+    }
+    let window = parse_window(&req.window)?;
+    if req.max_actions == 0 {
+        return Err("max_actions must be greater than 0".to_owned());
+    }
+    if req
+        .labels
+        .contains_key(acteon_state::quotas::STATIC_SOURCE_LABEL_KEY)
+    {
+        return Err("the _source quota label is reserved for static configuration".to_owned());
+    }
+    Ok(window)
 }
 
 /// `GET /v1/quotas` -- list quota policies.
