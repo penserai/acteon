@@ -252,66 +252,17 @@ impl WasmPluginRegistry {
     /// exported function is called with the JSON-serialized input as a string
     /// parameter.
     ///
-    /// # Security bounds
-    ///
-    /// - Input JSON capped at [`MAX_INPUT_JSON_BYTES`] (1 MB)
-    /// - Output JSON capped at [`MAX_OUTPUT_JSON_BYTES`] (1 MB)
-    /// - Fuel proportional to `timeout_ms`
-    /// - Memory growth bounded by `memory_limit_bytes`
-    /// - Table growth bounded by [`MAX_TABLE_ELEMENTS`]
-    #[allow(clippy::too_many_lines)]
-    fn invoke_internal(
-        &self,
-        plugin_name: &str,
-        function_name: &str,
+    /// Serialize `input` as JSON (capped at [`MAX_INPUT_JSON_BYTES`]) and write
+    /// it into the guest's linear memory via `alloc` (or offset 0 if `alloc` is
+    /// not exported).
+    fn write_plugin_input(
+        store: &mut wasmtime::Store<MemoryLimiter>,
+        instance: &wasmtime::Instance,
+        memory: &wasmtime::Memory,
         input: &serde_json::Value,
-    ) -> Result<WasmInvocationResult, WasmError> {
-        // Clone the module and config under the read lock, then drop it
-        // immediately. This avoids holding the RwLock for the entire WASM
-        // execution, which would block concurrent register/unregister ops.
-        let (module, config) = {
-            let plugins = self.plugins.read();
-            let loaded = plugins
-                .get(plugin_name)
-                .ok_or_else(|| WasmError::PluginNotFound(plugin_name.to_owned()))?;
-
-            if !loaded.config.enabled {
-                return Err(WasmError::PluginDisabled(plugin_name.to_owned()));
-            }
-
-            // Module::clone is cheap (Arc internally).
-            (loaded.module.clone(), loaded.config.clone())
-        };
-
-        // Calculate fuel from timeout: ~1M instructions per ms as a rough heuristic.
-        let fuel = config.timeout_ms.saturating_mul(1_000_000);
-
-        // Store the MemoryLimiter as the store's data so that the
-        // `limiter()` callback can return a &mut reference to it.
-        let memory_limit = config.memory_limit_bytes;
-        let max_memory_bytes = usize::try_from(memory_limit).unwrap_or(usize::MAX);
-        let store_data = MemoryLimiter {
-            max_memory_bytes,
-            max_table_elements: MAX_TABLE_ELEMENTS,
-        };
-        let mut store = wasmtime::Store::new(&self.engine, store_data);
-        store
-            .set_fuel(fuel)
-            .map_err(|e| WasmError::Invocation(format!("failed to set fuel: {e}")))?;
-
-        // Point the store's limiter at the data we placed inside.
-        store.limiter(|data| data as &mut dyn wasmtime::ResourceLimiter);
-
-        let instance = wasmtime::Instance::new(&mut store, &module, &[]).map_err(|e| {
-            WasmError::Invocation(format!("failed to instantiate plugin '{plugin_name}': {e}"))
-        })?;
-
-        // Get the plugin's memory export for writing input.
-        let memory = instance.get_memory(&mut store, "memory").ok_or_else(|| {
-            WasmError::Invocation(format!("plugin '{plugin_name}' does not export 'memory'"))
-        })?;
-
-        // Serialize input to JSON string with size check.
+        timeout_ms: u64,
+        memory_limit: u64,
+    ) -> Result<(i32, i32), WasmError> {
         let input_json = serde_json::to_string(input)
             .map_err(|e| WasmError::Invocation(format!("failed to serialize input: {e}")))?;
         if input_json.len() > MAX_INPUT_JSON_BYTES {
@@ -321,23 +272,17 @@ impl WasmPluginRegistry {
             )));
         }
         let input_bytes = input_json.as_bytes();
+        let len = i32::try_from(input_bytes.len())
+            .map_err(|_| WasmError::Invocation("input too large for i32 addressing".into()))?;
 
-        // Try to get the `alloc` function for writing input.
-        // If the plugin exports `alloc`, we use it to allocate memory for the input.
-        // Otherwise, we write the input at a fixed offset.
-        let (input_ptr, input_len) = if let Ok(alloc_fn) =
-            instance.get_typed_func::<i32, i32>(&mut store, "alloc")
-        {
-            let len = i32::try_from(input_bytes.len())
-                .map_err(|_| WasmError::Invocation("input too large for i32 addressing".into()))?;
-            let ptr = alloc_fn.call(&mut store, len).map_err(|e| {
+        if let Ok(alloc_fn) = instance.get_typed_func::<i32, i32>(&mut *store, "alloc") {
+            let ptr = alloc_fn.call(&mut *store, len).map_err(|e| {
                 if store.get_fuel().ok() == Some(0) {
-                    WasmError::Timeout(config.timeout_ms)
+                    WasmError::Timeout(timeout_ms)
                 } else {
                     WasmError::Invocation(format!("alloc failed: {e}"))
                 }
             })?;
-            // Reject negative pointers (indicates alloc failure in guest).
             if ptr < 0 {
                 return Err(WasmError::Invocation(
                     "alloc returned negative pointer".into(),
@@ -346,64 +291,41 @@ impl WasmPluginRegistry {
             // Safe: we checked ptr >= 0 above.
             #[allow(clippy::cast_sign_loss)]
             let ptr_usize = ptr as usize;
-            // Use checked arithmetic to prevent overflow on ptr + len.
             let end = ptr_usize
                 .checked_add(input_bytes.len())
                 .ok_or(WasmError::MemoryExceeded(memory_limit))?;
             memory
-                .data_mut(&mut store)
+                .data_mut(store)
                 .get_mut(ptr_usize..end)
                 .ok_or(WasmError::MemoryExceeded(memory_limit))?
                 .copy_from_slice(input_bytes);
-            (ptr, len)
+            Ok((ptr, len))
         } else {
             // Fallback: write at offset 0 (simple plugins).
-            let data = memory.data_mut(&mut store);
+            let data = memory.data_mut(store);
             if input_bytes.len() > data.len() {
                 return Err(WasmError::MemoryExceeded(memory_limit));
             }
             data[..input_bytes.len()].copy_from_slice(input_bytes);
-            (
-                0i32,
-                i32::try_from(input_bytes.len()).map_err(|_| {
-                    WasmError::Invocation("input too large for i32 addressing".into())
-                })?,
-            )
-        };
+            Ok((0i32, len))
+        }
+    }
 
-        // Call the plugin function.
-        // Expected signature: fn(input_ptr: i32, input_len: i32) -> i32
-        // Return value: 0 = false, non-zero = true (simple) or pointer to result JSON.
-        let func = instance
-            .get_typed_func::<(i32, i32), i32>(&mut store, function_name)
-            .map_err(|e| {
-                WasmError::Invocation(format!(
-                    "function '{function_name}' not found in plugin '{plugin_name}': {e}"
-                ))
-            })?;
-
-        let result_code = func.call(&mut store, (input_ptr, input_len)).map_err(|e| {
-            if store.get_fuel().ok() == Some(0) {
-                WasmError::Timeout(config.timeout_ms)
-            } else {
-                WasmError::Invocation(format!(
-                    "plugin '{plugin_name}' function '{function_name}' trapped: {e}"
-                ))
-            }
-        })?;
-
-        // Try to read a result JSON from the plugin's memory.
-        // Convention: if the plugin exports `result_ptr` and `result_len` globals,
-        // we read the result JSON from those offsets. Otherwise, treat the return
-        // code as a simple boolean (0 = false, non-zero = true).
+    /// Read structured JSON output from `result_ptr`/`result_len` globals if
+    /// exported, otherwise fall back to interpreting `result_code` as a boolean.
+    fn read_plugin_result(
+        store: &mut wasmtime::Store<MemoryLimiter>,
+        instance: &wasmtime::Instance,
+        memory: &wasmtime::Memory,
+        result_code: i32,
+    ) -> Result<WasmInvocationResult, WasmError> {
         if let (Some(result_ptr_global), Some(result_len_global)) = (
-            instance.get_global(&mut store, "result_ptr"),
-            instance.get_global(&mut store, "result_len"),
+            instance.get_global(&mut *store, "result_ptr"),
+            instance.get_global(&mut *store, "result_len"),
         ) {
-            let rptr = result_ptr_global.get(&mut store).i32().unwrap_or(0);
-            let rlen = result_len_global.get(&mut store).i32().unwrap_or(0);
+            let rptr = result_ptr_global.get(&mut *store).i32().unwrap_or(0);
+            let rlen = result_len_global.get(&mut *store).i32().unwrap_or(0);
 
-            // Validate pointer and length are non-negative.
             if rptr >= 0 && rlen > 0 {
                 // Safe: we checked rptr >= 0 and rlen > 0 above.
                 #[allow(clippy::cast_sign_loss)]
@@ -411,17 +333,13 @@ impl WasmPluginRegistry {
                 #[allow(clippy::cast_sign_loss)]
                 let rlen = rlen as usize;
 
-                // Bound output size to prevent host-side OOM from a
-                // malicious plugin claiming a huge result_len.
                 if rlen > MAX_OUTPUT_JSON_BYTES {
                     return Err(WasmError::InvalidOutput(format!(
                         "plugin output ({rlen} bytes) exceeds maximum of {MAX_OUTPUT_JSON_BYTES} bytes"
                     )));
                 }
 
-                // Use checked arithmetic to prevent overflow on
-                // rptr + rlen wrapping to a small value.
-                let data = memory.data(&store);
+                let data = memory.data(&*store);
                 if let Some(end) = rptr.checked_add(rlen)
                     && end <= data.len()
                 {
@@ -430,10 +348,6 @@ impl WasmPluginRegistry {
                         && let Ok(mut result) =
                             serde_json::from_str::<WasmInvocationResult>(result_str)
                     {
-                        // Truncate unreasonably long messages at a UTF-8 char
-                        // boundary so slicing a multi-byte character in half
-                        // can't panic (the plugin controls this string, so it
-                        // may be arbitrary UTF-8).
                         if let Some(ref msg) = result.message
                             && msg.len() > MAX_OUTPUT_JSON_BYTES
                         {
@@ -446,12 +360,87 @@ impl WasmPluginRegistry {
             }
         }
 
-        // Fallback: simple boolean from return code.
         Ok(WasmInvocationResult {
             verdict: result_code != 0,
             message: None,
             metadata: serde_json::Value::Null,
         })
+    }
+
+    /// # Security bounds
+    ///
+    /// - Input JSON capped at [`MAX_INPUT_JSON_BYTES`] (1 MB)
+    /// - Output JSON capped at [`MAX_OUTPUT_JSON_BYTES`] (1 MB)
+    /// - Fuel proportional to `timeout_ms`
+    /// - Memory growth bounded by `memory_limit_bytes`
+    /// - Table growth bounded by [`MAX_TABLE_ELEMENTS`]
+    fn invoke_internal(
+        &self,
+        plugin_name: &str,
+        function_name: &str,
+        input: &serde_json::Value,
+    ) -> Result<WasmInvocationResult, WasmError> {
+        // Clone the module and config under the read lock, then drop it
+        // immediately so concurrent register/unregister ops are not blocked.
+        let (module, config) = {
+            let plugins = self.plugins.read();
+            let loaded = plugins
+                .get(plugin_name)
+                .ok_or_else(|| WasmError::PluginNotFound(plugin_name.to_owned()))?;
+
+            if !loaded.config.enabled {
+                return Err(WasmError::PluginDisabled(plugin_name.to_owned()));
+            }
+
+            (loaded.module.clone(), loaded.config.clone())
+        };
+
+        let fuel = config.timeout_ms.saturating_mul(1_000_000);
+        let memory_limit = config.memory_limit_bytes;
+        let store_data = MemoryLimiter {
+            max_memory_bytes: usize::try_from(memory_limit).unwrap_or(usize::MAX),
+            max_table_elements: MAX_TABLE_ELEMENTS,
+        };
+        let mut store = wasmtime::Store::new(&self.engine, store_data);
+        store
+            .set_fuel(fuel)
+            .map_err(|e| WasmError::Invocation(format!("failed to set fuel: {e}")))?;
+        store.limiter(|data| data as &mut dyn wasmtime::ResourceLimiter);
+
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).map_err(|e| {
+            WasmError::Invocation(format!("failed to instantiate plugin '{plugin_name}': {e}"))
+        })?;
+        let memory = instance.get_memory(&mut store, "memory").ok_or_else(|| {
+            WasmError::Invocation(format!("plugin '{plugin_name}' does not export 'memory'"))
+        })?;
+
+        let (input_ptr, input_len) = Self::write_plugin_input(
+            &mut store,
+            &instance,
+            &memory,
+            input,
+            config.timeout_ms,
+            memory_limit,
+        )?;
+
+        let func = instance
+            .get_typed_func::<(i32, i32), i32>(&mut store, function_name)
+            .map_err(|e| {
+                WasmError::Invocation(format!(
+                    "function '{function_name}' not found in plugin '{plugin_name}': {e}"
+                ))
+            })?;
+        let result_code = func.call(&mut store, (input_ptr, input_len)).map_err(|e| {
+            if store.get_fuel().ok() == Some(0) {
+                WasmError::Timeout(config.timeout_ms)
+            } else {
+                WasmError::Invocation(format!(
+                    "plugin '{plugin_name}' function '{function_name}' trapped: {e}"
+                ))
+            }
+        })?;
+
+        Self::read_plugin_result(&mut store, &instance, &memory, result_code)
     }
 
     /// Check if a plugin is registered.

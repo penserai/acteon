@@ -478,6 +478,103 @@ async fn dispatch_durable_http(
 /// with HTTP 500 since that indicates a server bug, not a caller issue.
 ///
 /// Pass `?dry_run=true` to evaluate rules without executing any actions.
+/// Validate batch-level request constraints, role permission, and per-action
+/// tenant/namespace/provider grants.
+fn validate_and_authorize_batch(
+    actions: &[Action],
+    query: &DispatchQuery,
+    identity: &CallerIdentity,
+) -> Result<(), (StatusCode, Json<Vec<serde_json::Value>>)> {
+    if query.durable {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(vec![serde_json::json!(ErrorResponse {
+                error: "durable admission is supported only for single-action dispatch".into(),
+            })]),
+        ));
+    }
+    if actions.len() > MAX_BATCH_SIZE {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(vec![serde_json::json!(ErrorResponse {
+                error: format!(
+                    "batch size {} exceeds maximum of {MAX_BATCH_SIZE}",
+                    actions.len()
+                ),
+            })]),
+        ));
+    }
+    if !identity.role.has_permission(Permission::Dispatch) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(vec![serde_json::json!(ErrorResponse {
+                error:
+                    "insufficient permissions: dispatch requires admin, operator, or executor role"
+                        .into(),
+            })]),
+        ));
+    }
+    for action in actions {
+        if !identity.is_authorized(
+            &action.tenant,
+            &action.namespace,
+            &action.provider,
+            &action.action_type,
+        ) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(vec![serde_json::json!(ErrorResponse {
+                    error: format!(
+                        "forbidden: no grant covers tenant={}, namespace={}, provider={}, action={}",
+                        action.tenant, action.namespace, action.provider, action.action_type,
+                    ),
+                })]),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Enforce execution-authority request verification and per-tenant rate limits
+/// across a batch of actions.
+async fn enforce_batch_authority_and_rate_limits(
+    state: &AppState,
+    actions: &[Action],
+    dry_run: bool,
+    authentication: Option<&crate::auth::projection::AuthenticatedExecutionConfiguration>,
+) -> Result<(), ServerError> {
+    if let Some(runtime) = &state.execution_authority {
+        let Some(proof) = authentication else {
+            return Err(ServerError::Unauthorized(
+                "private execution authentication is required".into(),
+            ));
+        };
+        for action in actions {
+            runtime.verify_request(action, proof).await.map_err(|_| {
+                ServerError::Forbidden("execution scope is not currently authorized".into())
+            })?;
+        }
+    }
+
+    if !dry_run
+        && let Some(ref limiter) = state.rate_limiter
+        && limiter.config().tenants.enabled
+    {
+        let mut checked_tenants = std::collections::HashSet::new();
+        for action in actions {
+            if checked_tenants.insert(&action.tenant)
+                && let Err(e) = limiter.check_tenant_limit(&action.tenant).await
+            {
+                return Err(ServerError::RateLimited {
+                    retry_after: e.retry_after,
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[utoipa::path(
     post,
     path = "/v1/dispatch/batch",
@@ -493,7 +590,6 @@ async fn dispatch_durable_http(
         (status = 200, description = "Array of dispatch outcomes", body = Vec<serde_json::Value>)
     )
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn dispatch_batch(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -522,107 +618,24 @@ pub async fn dispatch_batch(
             ));
         }
     };
-    if query.durable {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(vec![serde_json::json!(ErrorResponse {
-                error: "durable admission is supported only for single-action dispatch".into(),
-            })]),
-        ));
+    if let Err(resp) = validate_and_authorize_batch(&actions, &query, &identity) {
+        return Ok(resp);
     }
-    // Enforce maximum batch size to prevent resource exhaustion.
-    if actions.len() > MAX_BATCH_SIZE {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(vec![serde_json::json!(ErrorResponse {
-                error: format!(
-                    "batch size {} exceeds maximum of {MAX_BATCH_SIZE}",
-                    actions.len()
-                ),
-            })]),
-        ));
-    }
+    enforce_batch_authority_and_rate_limits(
+        &state,
+        &actions,
+        query.dry_run,
+        authentication.as_ref().map(|axum::Extension(p)| p),
+    )
+    .await?;
 
-    // Check role permission.
-    if !identity.role.has_permission(Permission::Dispatch) {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            Json(vec![serde_json::json!(ErrorResponse {
-                error:
-                    "insufficient permissions: dispatch requires admin, operator, or executor role"
-                        .into(),
-            })]),
-        ));
-    }
-
-    // Check each action individually for grant authorization.
-    for action in &actions {
-        if !identity.is_authorized(
-            &action.tenant,
-            &action.namespace,
-            &action.provider,
-            &action.action_type,
-        ) {
-            return Ok((
-                StatusCode::FORBIDDEN,
-                Json(vec![serde_json::json!(ErrorResponse {
-                    error: format!(
-                        "forbidden: no grant covers tenant={}, namespace={}, provider={}, action={}",
-                        action.tenant, action.namespace, action.provider, action.action_type,
-                    ),
-                })]),
-            ));
-        }
-    }
-
-    if let Some(runtime) = &state.execution_authority {
-        let Some(axum::Extension(proof)) = &authentication else {
-            return Err(ServerError::Unauthorized(
-                "private execution authentication is required".into(),
-            ));
-        };
-        for action in &actions {
-            runtime.verify_request(action, proof).await.map_err(|_| {
-                ServerError::Forbidden("execution scope is not currently authorized".into())
-            })?;
-        }
-    }
-
-    // Check per-tenant rate limits for all tenants in the batch if enabled (skip for dry-run).
-    if !query.dry_run
-        && let Some(ref limiter) = state.rate_limiter
-        && limiter.config().tenants.enabled
-    {
-        // Collect unique tenants to avoid duplicate checks.
-        let mut checked_tenants = std::collections::HashSet::new();
-        for action in &actions {
-            if checked_tenants.insert(&action.tenant)
-                && let Err(e) = limiter.check_tenant_limit(&action.tenant).await
-            {
-                return Err(ServerError::RateLimited {
-                    retry_after: e.retry_after,
-                });
-            }
-        }
-    }
-
-    // Acquire permits for the full batch *before* signature
-    // verification. Ed25519 verify is cheap per action but a caller
-    // with a valid grant could still flood the gateway with
-    // 1000-action batches of valid-looking-but-wrong signatures and
-    // burn CPU. Bounding signing work by the existing dispatch
-    // concurrency knob closes that hole — the signing loop can never
-    // outrun what the gateway is willing to dispatch. The permits
-    // are released on function exit regardless of which path we
-    // take.
+    // Acquire permits for the full batch *before* signature verification so
+    // signing work is bounded by the dispatch concurrency knob.
     let _permits = state
         .dispatch_semaphore
         .try_acquire_many(u32::try_from(actions.len()).unwrap_or(u32::MAX))
         .map_err(|_| ServerError::RateLimited { retry_after: 1 })?;
 
-    // Verify signatures per-action. An InternalError aborts the whole
-    // batch with HTTP 500; a normal rejection only knocks out its
-    // own entry and the batch continues.
     let signing_rejections = match verify_batch_signatures(
         state.signature_verifier.as_deref(),
         &state.metrics,
@@ -630,10 +643,6 @@ pub async fn dispatch_batch(
     ) {
         Ok(rejections) => rejections,
         Err(msg) => {
-            // Mirror the internal-error message into every slot so
-            // the response still satisfies the "one entry per
-            // input action" batch invariant. A client that
-            // indexes body[i] won't skip over a phantom slot.
             let body: Vec<serde_json::Value> = (0..actions.len())
                 .map(|_| serde_json::json!(ErrorResponse { error: msg.clone() }))
                 .collect();

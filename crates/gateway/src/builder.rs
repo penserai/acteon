@@ -762,21 +762,164 @@ impl GatewayBuilder {
         Ok(Some(registry))
     }
 
+    /// Build the optional DLQ (wrapped with encryption if configured) and the
+    /// configured [`acteon_executor::ActionExecutor`].
+    fn build_dlq_and_executor(
+        dlq_enabled: bool,
+        dlq: Option<Arc<dyn DeadLetterSink>>,
+        dlq_retention: Option<Duration>,
+        payload_encryptor: Option<&Arc<PayloadEncryptor>>,
+        executor_config: ExecutorConfig,
+        state: &Arc<dyn StateStore>,
+        clock: &Arc<dyn acteon_time::Clock>,
+    ) -> (
+        Option<Arc<dyn DeadLetterSink>>,
+        acteon_executor::ActionExecutor,
+    ) {
+        let dlq: Option<Arc<dyn DeadLetterSink>> = if dlq_enabled {
+            let raw_dlq = dlq.unwrap_or_else(|| {
+                Arc::new(StateDeadLetterSink::new(
+                    Arc::clone(state),
+                    Arc::clone(clock),
+                    dlq_retention,
+                ))
+            });
+            if let Some(enc) = payload_encryptor {
+                Some(Arc::new(
+                    crate::encrypting_dlq::EncryptingDeadLetterSink::new(raw_dlq, Arc::clone(enc)),
+                ))
+            } else {
+                Some(raw_dlq)
+            }
+        } else {
+            None
+        };
+
+        let executor = if let Some(ref dlq_sink) = dlq {
+            acteon_executor::ActionExecutor::with_dlq(executor_config, Arc::clone(dlq_sink))
+        } else {
+            acteon_executor::ActionExecutor::new(executor_config)
+        };
+        (dlq, executor.clock(Arc::clone(clock)))
+    }
+
+    /// Resolve the approval key set from explicit keys, a single secret, or a
+    /// freshly generated random 32-byte key.
+    fn resolve_approval_keys(
+        approval_keys: Option<ApprovalKeySet>,
+        approval_secret: Option<Vec<u8>>,
+    ) -> ApprovalKeySet {
+        if let Some(keys) = approval_keys {
+            keys
+        } else if let Some(secret) = approval_secret {
+            ApprovalKeySet::from_single(secret)
+        } else {
+            let a = uuid::Uuid::new_v4();
+            let b = uuid::Uuid::new_v4();
+            let mut secret = Vec::with_capacity(32);
+            secret.extend_from_slice(a.as_bytes());
+            secret.extend_from_slice(b.as_bytes());
+            ApprovalKeySet::from_single(secret)
+        }
+    }
+
+    /// Validate the sub-chain reference graph and pre-compute step index maps.
+    fn build_chain_domain(
+        chains: HashMap<String, ChainConfig>,
+    ) -> Result<crate::chain_domain::ChainDomain, GatewayError> {
+        let chain_graph_errors = acteon_core::validate_chain_graph(&chains);
+        if !chain_graph_errors.is_empty() {
+            return Err(GatewayError::Configuration(format!(
+                "invalid chain graph: {}",
+                chain_graph_errors.join("; ")
+            )));
+        }
+        let chain_step_indices: HashMap<String, HashMap<String, usize>> = chains
+            .iter()
+            .map(|(name, config)| (name.clone(), config.step_index_map()))
+            .collect();
+        Ok(crate::chain_domain::ChainDomain::new(
+            chains,
+            chain_step_indices,
+        ))
+    }
+
+    /// Wrap an optional audit store with compliance decorators (hash chain and
+    /// immutability) when configured.
+    fn wrap_audit_store(
+        audit: Option<Arc<dyn AuditStore>>,
+        compliance_config: Option<&acteon_core::ComplianceConfig>,
+    ) -> (
+        Option<Arc<dyn AuditStore>>,
+        Option<Arc<acteon_audit::HashChainAuditStore>>,
+    ) {
+        let mut hash_chain_store = None;
+        let Some(audit_store) = audit else {
+            return (None, None);
+        };
+        let Some(compliance) = compliance_config else {
+            return (Some(audit_store), None);
+        };
+        let store: Arc<dyn AuditStore> = if compliance.hash_chain {
+            let hcs = Arc::new(acteon_audit::HashChainAuditStore::new(audit_store));
+            hash_chain_store = Some(Arc::clone(&hcs));
+            hcs
+        } else {
+            audit_store
+        };
+        let store: Arc<dyn AuditStore> = if compliance.immutable_audit {
+            Arc::new(acteon_audit::ComplianceAuditStore::new(
+                store,
+                compliance.clone(),
+            ))
+        } else {
+            store
+        };
+        (Some(store), hash_chain_store)
+    }
+
+    /// Build the gateway's revisioned configuration caches (quotas, templates,
+    /// silences, and time intervals).
+    fn build_configuration_caches(
+        quota_policies: Vec<acteon_core::QuotaPolicy>,
+        templates: HashMap<(String, String), HashMap<String, acteon_core::Template>>,
+        template_profiles: HashMap<(String, String), HashMap<String, acteon_core::TemplateProfile>>,
+        silences: Vec<acteon_core::Silence>,
+        time_intervals: Vec<acteon_core::TimeInterval>,
+    ) -> Result<crate::sync_state::ConfigurationCaches, GatewayError> {
+        let quota_policies = Self::validate_and_group_quota_policies(quota_policies)?;
+        Ok(crate::sync_state::ConfigurationCaches {
+            quotas: crate::sync_state::QuotaCache::new(quota_policies),
+            templates: crate::sync_state::Revisioned::new(
+                acteon_state::SyncDomain::Templates,
+                crate::sync_state::TemplateCatalog {
+                    templates,
+                    profiles: template_profiles,
+                },
+            ),
+            silences: crate::sync_state::Revisioned::new(
+                acteon_state::SyncDomain::Silences,
+                build_silence_cache(silences)?,
+            ),
+            time_intervals: crate::sync_state::Revisioned::new(
+                acteon_state::SyncDomain::TimeIntervals,
+                build_time_interval_cache(time_intervals)?,
+            ),
+        })
+    }
+
     /// Consume the builder and produce a configured [`Gateway`].
     ///
     /// Returns a [`GatewayError::Configuration`] if required fields
     /// (state store, distributed lock) have not been set.
-    #[allow(clippy::too_many_lines)]
     pub fn build(self) -> Result<Gateway, GatewayError> {
         let state = self
             .state
             .ok_or_else(|| GatewayError::Configuration("state store is required".into()))?;
-
         let lock = self
             .lock
             .ok_or_else(|| GatewayError::Configuration("distributed lock is required".into()))?;
 
-        // Parse the default timezone if provided.
         let default_timezone = self
             .default_timezone
             .as_deref()
@@ -788,56 +931,19 @@ impl GatewayBuilder {
             .transpose()?;
 
         let engine = RuleEngine::new(self.rules);
-
-        // Create the DLQ if enabled, wrapping with encryption if configured.
-        let dlq: Option<Arc<dyn DeadLetterSink>> = if self.dlq_enabled {
-            let raw_dlq = self.dlq.unwrap_or_else(|| {
-                Arc::new(StateDeadLetterSink::new(
-                    Arc::clone(&state),
-                    Arc::clone(&self.clock),
-                    self.dlq_retention,
-                ))
-            });
-            if let Some(ref enc) = self.payload_encryptor {
-                Some(Arc::new(
-                    crate::encrypting_dlq::EncryptingDeadLetterSink::new(raw_dlq, Arc::clone(enc)),
-                ))
-            } else {
-                Some(raw_dlq)
-            }
-        } else {
-            None
-        };
-
-        // Create the executor with optional DLQ.
-        let executor = if let Some(ref dlq_sink) = dlq {
-            acteon_executor::ActionExecutor::with_dlq(self.executor_config, Arc::clone(dlq_sink))
-        } else {
-            acteon_executor::ActionExecutor::new(self.executor_config)
-        };
-
-        let executor = executor.clock(Arc::clone(&self.clock));
-
-        // Use provided group manager or create a new one.
+        let (dlq, executor) = Self::build_dlq_and_executor(
+            self.dlq_enabled,
+            self.dlq,
+            self.dlq_retention,
+            self.payload_encryptor.as_ref(),
+            self.executor_config,
+            &state,
+            &self.clock,
+        );
         let group_manager = self
             .group_manager
             .unwrap_or_else(|| Arc::new(GroupManager::with_clock(Arc::clone(&self.clock))));
-
-        // Use provided key set, or wrap a single secret, or generate a random key.
-        let approval_keys = if let Some(keys) = self.approval_keys {
-            keys
-        } else if let Some(secret) = self.approval_secret {
-            ApprovalKeySet::from_single(secret)
-        } else {
-            let a = uuid::Uuid::new_v4();
-            let b = uuid::Uuid::new_v4();
-            let mut secret = Vec::with_capacity(32);
-            secret.extend_from_slice(a.as_bytes());
-            secret.extend_from_slice(b.as_bytes());
-            ApprovalKeySet::from_single(secret)
-        };
-
-        // Build circuit breaker registry if enabled.
+        let approval_keys = Self::resolve_approval_keys(self.approval_keys, self.approval_secret);
         let circuit_breakers = Self::build_circuit_breaker_registry(
             self.circuit_breaker_default,
             &self.circuit_breaker_overrides,
@@ -846,55 +952,17 @@ impl GatewayBuilder {
             Arc::clone(&lock),
         )?
         .map(|registry| registry.clock(Arc::clone(&self.clock)));
-
-        let quota_policies = Self::validate_and_group_quota_policies(self.quota_policies)?;
-
-        // Validate the sub-chain reference graph (dangling refs + cycles).
-        let chain_graph_errors = acteon_core::validate_chain_graph(&self.chains);
-        if !chain_graph_errors.is_empty() {
-            return Err(GatewayError::Configuration(format!(
-                "invalid chain graph: {}",
-                chain_graph_errors.join("; ")
-            )));
-        }
-
-        // Pre-compute step-name → index maps for each chain config so we
-        // don't rebuild them on every step completion during chain advancement.
-        let chain_step_indices: HashMap<String, HashMap<String, usize>> = self
-            .chains
-            .iter()
-            .map(|(name, config)| (name.clone(), config.step_index_map()))
-            .collect();
-
-        // Create the broadcast channel for SSE event streaming.
+        let configuration = Self::build_configuration_caches(
+            self.quota_policies,
+            self.templates,
+            self.template_profiles,
+            self.silences,
+            self.time_intervals,
+        )?;
+        let chain_domain = Self::build_chain_domain(self.chains)?;
         let (stream_tx, _) = tokio::sync::broadcast::channel(self.stream_buffer_size);
-
-        // Wrap the audit store with compliance decorators when configured.
-        let mut hash_chain_store: Option<Arc<acteon_audit::HashChainAuditStore>> = None;
-        let audit: Option<Arc<dyn AuditStore>> = if let Some(audit_store) = self.audit {
-            if let Some(ref compliance) = self.compliance_config {
-                let store: Arc<dyn AuditStore> = if compliance.hash_chain {
-                    let hcs = Arc::new(acteon_audit::HashChainAuditStore::new(audit_store));
-                    hash_chain_store = Some(Arc::clone(&hcs));
-                    hcs
-                } else {
-                    audit_store
-                };
-                let store: Arc<dyn AuditStore> = if compliance.immutable_audit {
-                    Arc::new(acteon_audit::ComplianceAuditStore::new(
-                        store,
-                        compliance.clone(),
-                    ))
-                } else {
-                    store
-                };
-                Some(store)
-            } else {
-                Some(audit_store)
-            }
-        } else {
-            None
-        };
+        let (audit, hash_chain_store) =
+            Self::wrap_audit_store(self.audit, self.compliance_config.as_ref());
 
         Ok(Gateway {
             workflow_context_store: self.workflow_context_store,
@@ -922,7 +990,7 @@ impl GatewayBuilder {
             llm_policy: self.llm_policy,
             llm_policies: self.llm_policies,
             llm_fail_open: self.llm_fail_open,
-            chain_domain: crate::chain_domain::ChainDomain::new(self.chains, chain_step_indices),
+            chain_domain,
             completed_chain_ttl: self.completed_chain_ttl,
             embedding: self.embedding,
             default_timezone,
@@ -937,24 +1005,7 @@ impl GatewayBuilder {
             hash_chain_store,
             enrichments: self.enrichments,
             resource_lookups: self.resource_lookups,
-            configuration: crate::sync_state::ConfigurationCaches {
-                quotas: crate::sync_state::QuotaCache::new(quota_policies),
-                templates: crate::sync_state::Revisioned::new(
-                    acteon_state::SyncDomain::Templates,
-                    crate::sync_state::TemplateCatalog {
-                        templates: self.templates,
-                        profiles: self.template_profiles,
-                    },
-                ),
-                silences: crate::sync_state::Revisioned::new(
-                    acteon_state::SyncDomain::Silences,
-                    build_silence_cache(self.silences)?,
-                ),
-                time_intervals: crate::sync_state::Revisioned::new(
-                    acteon_state::SyncDomain::TimeIntervals,
-                    build_time_interval_cache(self.time_intervals)?,
-                ),
-            },
+            configuration,
             max_inline_bytes: self.max_inline_bytes,
             max_attachments_per_action: self.max_attachments_per_action,
             queue_poll_cursors: parking_lot::Mutex::new(HashMap::new()),
