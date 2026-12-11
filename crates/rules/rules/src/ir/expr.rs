@@ -155,9 +155,39 @@ pub enum Expr {
     },
 }
 
+fn join_expr_sources(exprs: &[Expr], sep: &str) -> String {
+    exprs
+        .iter()
+        .map(Expr::to_source)
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+fn binary_op_symbol(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Mod => "%",
+        BinaryOp::Eq => "==",
+        BinaryOp::Ne => "!=",
+        BinaryOp::Lt => "<",
+        BinaryOp::Le => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::Ge => ">=",
+        BinaryOp::And => "&&",
+        BinaryOp::Or => "||",
+        BinaryOp::Contains => "contains",
+        BinaryOp::StartsWith => "starts_with",
+        BinaryOp::EndsWith => "ends_with",
+        BinaryOp::Matches => "matches",
+        BinaryOp::In => "in",
+    }
+}
+
 impl Expr {
     /// Returns a human-readable pseudo-code representation of the expression.
-    #[allow(clippy::too_many_lines)]
     pub fn to_source(&self) -> String {
         match self {
             Self::Null => "null".to_owned(),
@@ -165,14 +195,7 @@ impl Expr {
             Self::Int(n) => n.to_string(),
             Self::Float(f) => f.to_string(),
             Self::String(s) => format!("\"{}\"", s.replace('"', "\\\"")),
-            Self::List(items) => {
-                let inner = items
-                    .iter()
-                    .map(Self::to_source)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("[{inner}]")
-            }
+            Self::List(items) => format!("[{}]", join_expr_sources(items, ", ")),
             Self::Map(entries) => {
                 let inner = entries
                     .iter()
@@ -192,27 +215,12 @@ impl Expr {
                 format!("{}{}", symbol, expr.to_source())
             }
             Self::Binary(op, lhs, rhs) => {
-                let symbol = match op {
-                    BinaryOp::Add => "+",
-                    BinaryOp::Sub => "-",
-                    BinaryOp::Mul => "*",
-                    BinaryOp::Div => "/",
-                    BinaryOp::Mod => "%",
-                    BinaryOp::Eq => "==",
-                    BinaryOp::Ne => "!=",
-                    BinaryOp::Lt => "<",
-                    BinaryOp::Le => "<=",
-                    BinaryOp::Gt => ">",
-                    BinaryOp::Ge => ">=",
-                    BinaryOp::And => "&&",
-                    BinaryOp::Or => "||",
-                    BinaryOp::Contains => "contains",
-                    BinaryOp::StartsWith => "starts_with",
-                    BinaryOp::EndsWith => "ends_with",
-                    BinaryOp::Matches => "matches",
-                    BinaryOp::In => "in",
-                };
-                format!("({} {} {})", lhs.to_source(), symbol, rhs.to_source())
+                format!(
+                    "({} {} {})",
+                    lhs.to_source(),
+                    binary_op_symbol(*op),
+                    rhs.to_source()
+                )
             }
             Self::Ternary(cond, then, els) => format!(
                 "({} ? {} : {})",
@@ -220,30 +228,9 @@ impl Expr {
                 then.to_source(),
                 els.to_source()
             ),
-            Self::Call(name, args) => {
-                let inner = args
-                    .iter()
-                    .map(Self::to_source)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{name}({inner})")
-            }
-            Self::All(exprs) => {
-                let inner = exprs
-                    .iter()
-                    .map(Self::to_source)
-                    .collect::<Vec<_>>()
-                    .join(" && ");
-                format!("all({inner})")
-            }
-            Self::Any(exprs) => {
-                let inner = exprs
-                    .iter()
-                    .map(Self::to_source)
-                    .collect::<Vec<_>>()
-                    .join(" || ");
-                format!("any({inner})")
-            }
+            Self::Call(name, args) => format!("{name}({})", join_expr_sources(args, ", ")),
+            Self::All(exprs) => format!("all({})", join_expr_sources(exprs, " && ")),
+            Self::Any(exprs) => format!("any({})", join_expr_sources(exprs, " || ")),
             Self::StateGet(key) => format!("StateGet(\"{key}\")"),
             Self::StateCounter(key) => format!("StateCounter(\"{key}\")"),
             Self::StateTimeSince(key) => format!("StateTimeSince(\"{key}\")"),
@@ -251,23 +238,14 @@ impl Expr {
                 event_type,
                 label_value,
             } => match label_value {
-                Some(v) => {
-                    let v_src = v.to_source();
-                    format!("HasActiveEvent(\"{event_type}\", {v_src})")
-                }
+                Some(v) => format!("HasActiveEvent(\"{event_type}\", {})", v.to_source()),
                 None => format!("HasActiveEvent(\"{event_type}\")"),
             },
-            Self::GetEventState(fp) => {
-                let fp_src = fp.to_source();
-                format!("GetEventState({fp_src})")
-            }
+            Self::GetEventState(fp) => format!("GetEventState({})", fp.to_source()),
             Self::EventInState { fingerprint, state } => {
-                let fp_src = fingerprint.to_source();
-                format!("EventInState({fp_src}, \"{state}\")")
+                format!("EventInState({}, \"{state}\")", fingerprint.to_source())
             }
-            Self::WasmCall { plugin, function } => {
-                format!("wasm(\"{plugin}\", \"{function}\")")
-            }
+            Self::WasmCall { plugin, function } => format!("wasm(\"{plugin}\", \"{function}\")"),
             Self::SemanticMatch {
                 topic,
                 threshold,
@@ -275,10 +253,7 @@ impl Expr {
             } => {
                 let text = text_field
                     .as_ref()
-                    .map(|f| {
-                        let f_src = f.to_source();
-                        format!(", text={f_src}")
-                    })
+                    .map(|f| format!(", text={}", f.to_source()))
                     .unwrap_or_default();
                 format!("SemanticMatch(\"{topic}\", threshold={threshold}{text})")
             }
