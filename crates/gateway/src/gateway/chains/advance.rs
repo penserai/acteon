@@ -18,12 +18,23 @@ use super::{
     Gateway, chain_dispatch_failure, gateway_error_is_retryable, normalize_chain_dispatch_outcome,
 };
 
+struct AdvanceStepCtx<'a> {
+    namespace: &'a str,
+    tenant: &'a str,
+    chain_id: &'a str,
+    chain_key: &'a StateKey,
+    pending_key: &'a StateKey,
+    step_idx: usize,
+    step_config: &'a acteon_core::ChainStepConfig,
+    chain_config: &'a acteon_core::ChainConfig,
+    step_index_map: &'a std::collections::HashMap<String, usize>,
+}
+
 impl Gateway {
     /// Advance a chain execution by running the next pending step.
     ///
     /// This method is called by the background processor to resume chain
     /// execution after the initial dispatch or a crash.
-    #[allow(clippy::too_many_lines)]
     #[instrument(name = "gateway.advance_chain", skip(self), fields(%namespace, %tenant, %chain_id))]
     pub async fn advance_chain(
         &self,
@@ -55,11 +66,7 @@ impl Gateway {
 
         // Check if chain is still active (running or paused on a wait).
         if !chain_state.status.is_active() {
-            guard
-                .release()
-                .await
-                .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-            return Ok(());
+            return Self::release_chain_lock(guard).await;
         }
 
         // Check timeout.
@@ -67,453 +74,595 @@ impl Gateway {
             && self.clock.now() >= expires_at
             && chain_state.status != ChainStatus::WaitingProvider
         {
-            // Stop the work, not just the chain: a parked worker task must
-            // not execute after the chain has timed out.
-            if let Some(WaitState::Worker { task_id, .. }) = &chain_state.wait_state {
-                let task_id = task_id.clone();
-                let _ = self.cancel_worker_task(namespace, tenant, &task_id).await;
-            }
-            chain_state.status = ChainStatus::TimedOut;
-            chain_state.wait_state = None;
-            chain_state.updated_at = self.clock.now();
-            self.persist_chain_state(&chain_key, &mut chain_state, self.completed_chain_ttl)
+            self.fail_timed_out_chain(namespace, tenant, chain_id, &chain_key, &mut chain_state)
                 .await?;
-            self.cleanup_pending_chain(namespace, tenant, chain_id)
-                .await?;
-            self.metrics.increment_chains_failed();
-            self.emit_chain_terminal_audit(&chain_state, "chain_timed_out")
-                .await;
-            self.emit_stream_event(StreamEvent {
-                id: uuid::Uuid::now_v7().to_string(),
-                timestamp: self.clock.now(),
-                event_type: StreamEventType::ChainCompleted {
-                    chain_id: chain_id.to_string(),
-                    status: "timed_out".to_string(),
-                    execution_path: chain_state.execution_path.clone(),
-                },
-                namespace: namespace.to_string(),
-                tenant: tenant.to_string(),
-                action_type: Some(chain_state.chain_name.clone()),
-                action_id: Some(chain_state.origin_action.id.to_string()),
-            });
-            guard
-                .release()
-                .await
-                .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-            warn!(chain_id = %chain_id, "chain timed out");
-            return Ok(());
+            return Self::release_chain_lock(guard).await;
         }
 
-        // Resolve the definition pinned at execution start (pinned store /
-        // legacy embedded snapshot / pre-pinning registry fallback) so that
-        // editing a chain never changes in-flight executions.
-        let chain_config = if self.provider_execution.requires_authority() {
-            let boundary = self
-                .chain_execution
-                .as_ref()
-                .ok_or_else(|| GatewayError::ChainError("chain authority unavailable".into()))?;
-            let job_id = uuid::Uuid::parse_str(chain_id)
-                .map_err(|_| GatewayError::ChainError("invalid chain identity".into()))?;
-            let job = boundary
-                .recover_job(namespace, tenant, job_id)
-                .await
-                .map_err(|_| {
-                    GatewayError::ChainError("chain lacks admitted durable provenance".into())
-                })?;
-            if job.root_definition().name != chain_state.chain_name
-                || acteon_executor::governed::governed_provider_input_digest(job.origin()).ok()
-                    != acteon_executor::governed::governed_provider_input_digest(
-                        &chain_state.origin_action,
-                    )
-                    .ok()
-            {
-                return Err(GatewayError::ChainError(
-                    "chain work differs from admitted provenance".into(),
-                ));
-            }
-            job.root_definition().clone()
-        } else {
-            self.execution_config(&chain_state).await?.ok_or_else(|| {
+        // Resolve the definition pinned at execution start so editing a chain
+        // never changes in-flight executions.
+        let chain_config = self
+            .resolve_pinned_chain_config(namespace, tenant, chain_id, &chain_state)
+            .await?;
+        let step_index_map = chain_config.step_index_map();
+        let step_idx = chain_state.current_step;
+
+        if step_idx >= chain_config.steps.len() || step_idx >= chain_state.step_results.len() {
+            self.fail_chain_definition_changed(
+                namespace,
+                tenant,
+                chain_id,
+                &chain_key,
+                step_idx,
+                &chain_config,
+                &mut chain_state,
+            )
+            .await?;
+            return Self::release_chain_lock(guard).await;
+        }
+
+        let ctx = AdvanceStepCtx {
+            namespace,
+            tenant,
+            chain_id,
+            chain_key: &chain_key,
+            pending_key: &pending_key,
+            step_idx,
+            step_config: &chain_config.steps[step_idx],
+            chain_config: &chain_config,
+            step_index_map: &step_index_map,
+        };
+
+        // Exhaustive step-kind dispatch. The wait-style kinds park or resume
+        // the chain and consume `guard`; only `Provider` and `Dispatch` return
+        // `Some(guard)` to continue to synthetic-action execution.
+        let Some(guard) = self
+            .dispatch_non_provider_step(&ctx, &mut chain_state, guard)
+            .await?
+        else {
+            return Ok(());
+        };
+
+        self.advance_provider_or_dispatch_step(&ctx, &mut chain_state, guard)
+            .await
+    }
+
+    async fn release_chain_lock(
+        guard: Box<dyn acteon_state::LockGuard>,
+    ) -> Result<(), GatewayError> {
+        guard
+            .release()
+            .await
+            .map_err(|e| GatewayError::LockFailed(e.to_string()))
+    }
+
+    async fn fail_timed_out_chain(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_key: &StateKey,
+        chain_state: &mut ChainState,
+    ) -> Result<(), GatewayError> {
+        // Stop the work, not just the chain: a parked worker task must
+        // not execute after the chain has timed out.
+        if let Some(WaitState::Worker { task_id, .. }) = &chain_state.wait_state {
+            let task_id = task_id.clone();
+            let _ = self.cancel_worker_task(namespace, tenant, &task_id).await;
+        }
+        chain_state.status = ChainStatus::TimedOut;
+        chain_state.wait_state = None;
+        chain_state.updated_at = self.clock.now();
+        self.persist_chain_state(chain_key, chain_state, self.completed_chain_ttl)
+            .await?;
+        self.cleanup_pending_chain(namespace, tenant, chain_id)
+            .await?;
+        self.metrics.increment_chains_failed();
+        self.emit_chain_terminal_audit(chain_state, "chain_timed_out")
+            .await;
+        self.emit_stream_event(StreamEvent {
+            id: uuid::Uuid::now_v7().to_string(),
+            timestamp: self.clock.now(),
+            event_type: StreamEventType::ChainCompleted {
+                chain_id: chain_id.to_string(),
+                status: "timed_out".to_string(),
+                execution_path: chain_state.execution_path.clone(),
+            },
+            namespace: namespace.to_string(),
+            tenant: tenant.to_string(),
+            action_type: Some(chain_state.chain_name.clone()),
+            action_id: Some(chain_state.origin_action.id.to_string()),
+        });
+        warn!(chain_id = %chain_id, "chain timed out");
+        Ok(())
+    }
+
+    async fn resolve_pinned_chain_config(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_state: &ChainState,
+    ) -> Result<acteon_core::ChainConfig, GatewayError> {
+        if !self.provider_execution.requires_authority() {
+            return self.execution_config(chain_state).await?.ok_or_else(|| {
                 GatewayError::ChainError(format!(
                     "chain configuration not found: {}",
                     chain_state.chain_name
                 ))
-            })?
-        };
-
-        // Compute the step index map from the effective (pinned) config —
-        // the registry cache may reflect a newer definition version.
-        let step_index_map = chain_config.step_index_map();
-
-        let step_idx = chain_state.current_step;
-
-        // Defensive bounds check. A chain definition can be replaced
-        // mid-flight (`PUT /v1/chains`) with FEWER steps than an in-flight
-        // chain has already advanced past — the no-back-compat policy allows
-        // shrinking a definition. The persisted `current_step` would then index
-        // the freshly-loaded (shrunk) `chain_config.steps` out of bounds and
-        // panic the background advancer. Fail the chain closed instead, in the
-        // same shape as the timeout terminal path above.
-        // A definition edited mid-flight can leave `step_idx` (the persisted
-        // `current_step`) inconsistent with the freshly-loaded config (shrunk →
-        // out of bounds on `chain_config.steps`) OR with the chain's own
-        // per-step vectors (grown → out of bounds on `step_results` /
-        // `step_attempts` / `step_history`, which are sized to the chain's
-        // ORIGINAL length). Either way, fail the chain closed instead of
-        // panicking the background advancer.
-        if step_idx >= chain_config.steps.len() || step_idx >= chain_state.step_results.len() {
-            chain_state.status = ChainStatus::Failed;
-            chain_state.terminal_outcome = Some("chain_definition_changed".to_owned());
-            chain_state.updated_at = self.clock.now();
-            self.persist_chain_state(&chain_key, &mut chain_state, self.completed_chain_ttl)
-                .await?;
-            self.cleanup_pending_chain(namespace, tenant, chain_id)
-                .await?;
-            self.metrics.increment_chains_failed();
-            self.emit_chain_terminal_audit(&chain_state, "chain_definition_changed")
-                .await;
-            self.emit_stream_event(StreamEvent {
-                id: uuid::Uuid::now_v7().to_string(),
-                timestamp: self.clock.now(),
-                event_type: StreamEventType::ChainCompleted {
-                    chain_id: chain_id.to_string(),
-                    status: "failed".to_string(),
-                    execution_path: chain_state.execution_path.clone(),
-                },
-                namespace: namespace.to_string(),
-                tenant: tenant.to_string(),
-                action_type: Some(chain_state.chain_name.clone()),
-                action_id: Some(chain_state.origin_action.id.to_string()),
             });
-            guard
-                .release()
-                .await
-                .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-            warn!(
-                chain_id = %chain_id,
-                chain_name = %chain_state.chain_name,
-                step_idx,
-                steps = chain_config.steps.len(),
-                step_results = chain_state.step_results.len(),
-                "chain definition changed incompatibly with the in-flight step index; failing the chain"
-            );
-            return Ok(());
         }
+        let boundary = self
+            .chain_execution
+            .as_ref()
+            .ok_or_else(|| GatewayError::ChainError("chain authority unavailable".into()))?;
+        let job_id = uuid::Uuid::parse_str(chain_id)
+            .map_err(|_| GatewayError::ChainError("invalid chain identity".into()))?;
+        let job = boundary
+            .recover_job(namespace, tenant, job_id)
+            .await
+            .map_err(|_| {
+                GatewayError::ChainError("chain lacks admitted durable provenance".into())
+            })?;
+        if job.root_definition().name != chain_state.chain_name
+            || acteon_executor::governed::governed_provider_input_digest(job.origin()).ok()
+                != acteon_executor::governed::governed_provider_input_digest(
+                    &chain_state.origin_action,
+                )
+                .ok()
+        {
+            return Err(GatewayError::ChainError(
+                "chain work differs from admitted provenance".into(),
+            ));
+        }
+        Ok(job.root_definition().clone())
+    }
 
-        let step_config = &chain_config.steps[step_idx];
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_chain_definition_changed(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_key: &StateKey,
+        step_idx: usize,
+        chain_config: &acteon_core::ChainConfig,
+        chain_state: &mut ChainState,
+    ) -> Result<(), GatewayError> {
+        chain_state.status = ChainStatus::Failed;
+        chain_state.terminal_outcome = Some("chain_definition_changed".to_owned());
+        chain_state.updated_at = self.clock.now();
+        self.persist_chain_state(chain_key, chain_state, self.completed_chain_ttl)
+            .await?;
+        self.cleanup_pending_chain(namespace, tenant, chain_id)
+            .await?;
+        self.metrics.increment_chains_failed();
+        self.emit_chain_terminal_audit(chain_state, "chain_definition_changed")
+            .await;
+        self.emit_stream_event(StreamEvent {
+            id: uuid::Uuid::now_v7().to_string(),
+            timestamp: self.clock.now(),
+            event_type: StreamEventType::ChainCompleted {
+                chain_id: chain_id.to_string(),
+                status: "failed".to_string(),
+                execution_path: chain_state.execution_path.clone(),
+            },
+            namespace: namespace.to_string(),
+            tenant: tenant.to_string(),
+            action_type: Some(chain_state.chain_name.clone()),
+            action_id: Some(chain_state.origin_action.id.to_string()),
+        });
+        warn!(
+            chain_id = %chain_id,
+            chain_name = %chain_state.chain_name,
+            step_idx,
+            steps = chain_config.steps.len(),
+            step_results = chain_state.step_results.len(),
+            "chain definition changed incompatibly with the in-flight step index; failing the chain"
+        );
+        Ok(())
+    }
 
-        // Exhaustive step-kind dispatch. The wait-style kinds park or resume
-        // the chain and return; only `Provider` falls through to the
-        // synthetic-action dispatch below the match.
-        match step_config.kind() {
-            // --- Durable timer step handling ---
+    async fn dispatch_non_provider_step(
+        &self,
+        ctx: &AdvanceStepCtx<'_>,
+        chain_state: &mut ChainState,
+        guard: Box<dyn acteon_state::LockGuard>,
+    ) -> Result<Option<Box<dyn acteon_state::LockGuard>>, GatewayError> {
+        match ctx.step_config.kind() {
             StepKind::Timer(_) => {
-                return self
-                    .advance_chain_timer(
-                        namespace,
-                        tenant,
-                        chain_id,
-                        &chain_key,
-                        &pending_key,
-                        step_idx,
-                        step_config,
-                        &chain_config,
-                        &mut chain_state,
-                        &step_index_map,
-                        guard,
-                    )
-                    .await;
+                self.advance_chain_timer(
+                    ctx.namespace,
+                    ctx.tenant,
+                    ctx.chain_id,
+                    ctx.chain_key,
+                    ctx.pending_key,
+                    ctx.step_idx,
+                    ctx.step_config,
+                    ctx.chain_config,
+                    chain_state,
+                    ctx.step_index_map,
+                    guard,
+                )
+                .await?;
+                Ok(None)
             }
-
-            // --- Wait-for-signal step handling ---
             StepKind::Signal(_) => {
-                return self
-                    .advance_chain_signal(
-                        namespace,
-                        tenant,
-                        chain_id,
-                        &chain_key,
-                        &pending_key,
-                        step_idx,
-                        step_config,
-                        &chain_config,
-                        &mut chain_state,
-                        &step_index_map,
-                        guard,
-                    )
-                    .await;
+                self.advance_chain_signal(
+                    ctx.namespace,
+                    ctx.tenant,
+                    ctx.chain_id,
+                    ctx.chain_key,
+                    ctx.pending_key,
+                    ctx.step_idx,
+                    ctx.step_config,
+                    ctx.chain_config,
+                    chain_state,
+                    ctx.step_index_map,
+                    guard,
+                )
+                .await?;
+                Ok(None)
             }
-
-            // --- Worker-queue step handling ---
             StepKind::Worker(_) => {
-                return self
-                    .advance_chain_worker(
-                        namespace,
-                        tenant,
-                        chain_id,
-                        &chain_key,
-                        &pending_key,
-                        step_idx,
-                        step_config,
-                        &chain_config,
-                        &mut chain_state,
-                        &step_index_map,
-                        guard,
-                    )
-                    .await;
+                self.advance_chain_worker(
+                    ctx.namespace,
+                    ctx.tenant,
+                    ctx.chain_id,
+                    ctx.chain_key,
+                    ctx.pending_key,
+                    ctx.step_idx,
+                    ctx.step_config,
+                    ctx.chain_config,
+                    chain_state,
+                    ctx.step_index_map,
+                    guard,
+                )
+                .await?;
+                Ok(None)
             }
-
-            // --- Sub-chain step handling ---
             StepKind::SubChain(_) => {
-                return self
-                    .advance_chain_sub_chain(
-                        namespace,
-                        tenant,
-                        chain_id,
-                        &chain_key,
-                        &pending_key,
-                        step_idx,
-                        step_config,
-                        &chain_config,
-                        &mut chain_state,
-                        &step_index_map,
-                        guard,
-                    )
-                    .await;
+                self.advance_chain_sub_chain(
+                    ctx.namespace,
+                    ctx.tenant,
+                    ctx.chain_id,
+                    ctx.chain_key,
+                    ctx.pending_key,
+                    ctx.step_idx,
+                    ctx.step_config,
+                    ctx.chain_config,
+                    chain_state,
+                    ctx.step_index_map,
+                    guard,
+                )
+                .await?;
+                Ok(None)
             }
-
-            // --- Parallel step handling ---
             StepKind::Parallel(_) => {
-                return self
-                    .advance_chain_parallel(
-                        namespace,
-                        tenant,
-                        chain_id,
-                        &chain_key,
-                        &pending_key,
-                        step_idx,
-                        step_config,
-                        &chain_config,
-                        &mut chain_state,
-                        &step_index_map,
-                        guard,
-                    )
-                    .await;
+                self.advance_chain_parallel(
+                    ctx.namespace,
+                    ctx.tenant,
+                    ctx.chain_id,
+                    ctx.chain_key,
+                    ctx.pending_key,
+                    ctx.step_idx,
+                    ctx.step_config,
+                    ctx.chain_config,
+                    chain_state,
+                    ctx.step_index_map,
+                    guard,
+                )
+                .await?;
+                Ok(None)
             }
-
-            // Provider and full-pipeline dispatch steps fall through to the
-            // action construction below.
-            StepKind::Provider | StepKind::Dispatch(_) => {}
+            StepKind::Provider | StepKind::Dispatch(_) => Ok(Some(guard)),
         }
+    }
 
-        let dispatch_config = match step_config.kind() {
-            StepKind::Dispatch(config) => Some(config),
-            _ => None,
-        };
-
-        // Resolve the payload template.
+    fn prepare_chain_step_attempt(
+        &self,
+        ctx: &AdvanceStepCtx<'_>,
+        chain_state: &ChainState,
+        dispatch_config: Option<&acteon_core::DispatchStepConfig>,
+    ) -> (Option<u32>, u32, Action, Option<ActionOutcome>) {
         let payload = crate::chain::resolve_template(
-            &step_config.payload_template,
+            &ctx.step_config.payload_template,
             &chain_state.origin_action,
             &chain_state.step_results,
-            &chain_config.steps,
-            chain_id,
-            step_idx,
+            &ctx.chain_config.steps,
+            ctx.chain_id,
+            ctx.step_idx,
             &chain_state.execution_path,
             &chain_state.parallel_sub_results,
         );
-
-        // Use step name + attempt number in the claim key to handle both
-        // branching chains and retries.
         let retained_attempt = match &chain_state.wait_state {
             Some(WaitState::Provider {
                 step_index,
                 attempt,
                 ..
-            }) if *step_index == step_idx => Some(*attempt),
+            }) if *step_index == ctx.step_idx => Some(*attempt),
             _ => None,
         };
         let next_attempt = retained_attempt.unwrap_or_else(|| {
             chain_state
                 .step_attempts
-                .get(step_idx)
+                .get(ctx.step_idx)
                 .copied()
                 .unwrap_or(0)
                 + 1
         });
-
-        let (mut step_action, dispatch_preflight_error) = self.build_chain_step_action(
-            namespace,
-            tenant,
-            chain_id,
-            step_idx,
-            step_config,
-            &chain_config,
-            &chain_state,
+        let (step_action, dispatch_preflight_error) = self.build_chain_step_action(
+            ctx.namespace,
+            ctx.tenant,
+            ctx.chain_id,
+            ctx.step_idx,
+            ctx.step_config,
+            ctx.chain_config,
+            chain_state,
             dispatch_config,
             next_attempt,
             payload,
         );
+        (
+            retained_attempt,
+            next_attempt,
+            step_action,
+            dispatch_preflight_error,
+        )
+    }
 
-        // Idempotency: ensure this step is not executed twice.
+    async fn claim_chain_step_dedup_key(
+        &self,
+        ctx: &AdvanceStepCtx<'_>,
+        chain_state: &mut ChainState,
+        next_attempt: u32,
+    ) -> Result<Option<StateKey>, GatewayError> {
         let step_dedup_key = StateKey::new(
-            namespace,
-            tenant,
+            ctx.namespace,
+            ctx.tenant,
             KeyKind::Dedup,
-            format!("chain-step:{chain_id}:{}:a{next_attempt}", step_config.name),
+            format!(
+                "chain-step:{}:{}:a{next_attempt}",
+                ctx.chain_id, ctx.step_config.name
+            ),
         );
-        let dedup_ttl = chain_state.expires_at.map_or(
-            Duration::from_hours(24), // 24h default
-            |ea| {
+        let dedup_ttl = chain_state
+            .expires_at
+            .map_or(Duration::from_hours(24), |ea| {
                 let remaining = ea - self.clock.now();
                 Duration::from_secs(remaining.num_seconds().max(1).cast_unsigned())
-            },
-        );
+            });
         let is_new = self
             .state
             .check_and_set(&step_dedup_key, "dispatched", Some(dedup_ttl))
             .await?;
-
         if !is_new && !self.provider_execution.requires_authority() {
-            // Step was previously dispatched. Reload chain state to check progress.
-            let already_advanced = if let Some(json) = self.state.get(&chain_key).await? {
-                serde_json::from_str::<ChainState>(&json).is_ok_and(|fresh| {
-                    // For branching chains, check if the step result is already
-                    // recorded. For linear chains, the index check is sufficient.
-                    fresh.step_results[step_idx].is_some() || fresh.current_step != step_idx
-                })
-            } else {
-                false
-            };
-
-            if already_advanced {
-                // Result was persisted; skip gracefully.
-                debug!(
-                    chain_id = %chain_id,
-                    step_idx = step_idx,
-                    "step already completed, skipping"
-                );
-                guard
-                    .release()
-                    .await
-                    .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-                return Ok(());
-            }
-
-            // Crash between execute and persist: mark as interrupted failure.
-            warn!(
-                chain_id = %chain_id,
-                step_idx = step_idx,
-                "step previously dispatched but not persisted, marking as failed"
-            );
-            chain_state.step_results[step_idx] = Some(StepResult {
-                step_name: step_config.name.clone(),
-                success: false,
-                response_body: None,
-                error: Some("step interrupted (duplicate dispatch detected)".to_string()),
-                completed_at: self.clock.now(),
-                attempt: None,
-                started_at: None,
-            });
-            chain_state.status = ChainStatus::Failed;
-            chain_state.updated_at = self.clock.now();
-            self.persist_chain_state(&chain_key, &mut chain_state, self.completed_chain_ttl)
+            self.handle_duplicate_step_dispatch(ctx, chain_state, &step_dedup_key)
                 .await?;
-            self.cleanup_pending_chain(namespace, tenant, chain_id)
-                .await?;
-            self.metrics.increment_chains_failed();
-            if let Some(ref sr) = chain_state.step_results[step_idx] {
-                self.emit_chain_step_audit(
-                    &chain_state,
-                    step_config,
-                    step_idx,
-                    "chain_step_failed",
-                    sr,
-                    Duration::ZERO,
-                    None,
-                )
-                .await;
-            }
-            self.emit_chain_terminal_audit(&chain_state, "chain_failed")
-                .await;
-            let _ = self.state.delete(&step_dedup_key).await;
-            guard
-                .release()
-                .await
-                .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-            return Ok(());
+            return Ok(None);
         }
+        Ok(Some(step_dedup_key))
+    }
 
-        // Enforce tenant quota for direct provider steps so chains cannot
-        // bypass limits. Full-pipeline dispatch steps perform this inside
-        // `dispatch_inner`.
+    async fn write_chain_step_intent_or_rearm(
+        &self,
+        ctx: &AdvanceStepCtx<'_>,
+        chain_state: &ChainState,
+        step_action: &Action,
+        step_dedup_key: &StateKey,
+    ) -> Result<(), GatewayError> {
+        if let Err(e) = self
+            .write_step_intent(step_action, ctx.chain_id, chain_state.caller.as_ref())
+            .await
+        {
+            warn!(
+                error = %e,
+                chain_id = %ctx.chain_id,
+                step_idx = ctx.step_idx,
+                "chain step intent audit write failed — failing closed before execution"
+            );
+            let _ = self.state.delete(step_dedup_key).await;
+            let retry_at = (self.clock.now() + chrono::Duration::seconds(5)).timestamp_millis();
+            let _ = self
+                .state
+                .index_chain_ready(ctx.pending_key, retry_at)
+                .await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    async fn advance_provider_or_dispatch_step(
+        &self,
+        ctx: &AdvanceStepCtx<'_>,
+        chain_state: &mut ChainState,
+        guard: Box<dyn acteon_state::LockGuard>,
+    ) -> Result<(), GatewayError> {
+        let dispatch_config = match ctx.step_config.kind() {
+            StepKind::Dispatch(config) => Some(config),
+            _ => None,
+        };
+        let (retained_attempt, next_attempt, mut step_action, dispatch_preflight_error) =
+            self.prepare_chain_step_attempt(ctx, chain_state, dispatch_config);
+
+        let Some(step_dedup_key) = self
+            .claim_chain_step_dedup_key(ctx, chain_state, next_attempt)
+            .await?
+        else {
+            return Self::release_chain_lock(guard).await;
+        };
+
         if dispatch_config.is_none()
             && !self
                 .enforce_chain_step_quota(
-                    namespace,
-                    tenant,
-                    chain_id,
-                    &chain_key,
+                    ctx.namespace,
+                    ctx.tenant,
+                    ctx.chain_id,
+                    ctx.chain_key,
                     &step_dedup_key,
-                    step_idx,
-                    step_config,
-                    &mut chain_state,
+                    ctx.step_idx,
+                    ctx.step_config,
+                    chain_state,
                     &mut step_action,
                 )
                 .await?
         {
-            guard
-                .release()
-                .await
-                .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-            return Ok(());
+            return Self::release_chain_lock(guard).await;
         }
 
         let step_payload = step_action.payload.clone();
-
-        // Increment attempt counter before execution (retry-aware).
-        if retained_attempt.is_none() && step_idx < chain_state.step_attempts.len() {
-            chain_state.step_attempts[step_idx] += 1;
+        if retained_attempt.is_none() && ctx.step_idx < chain_state.step_attempts.len() {
+            chain_state.step_attempts[ctx.step_idx] += 1;
         }
-
         let step_started_at = self.clock.now();
 
-        // Compliance fail-closed (pre-execution intent record), mirroring the
-        // single-dispatch step 3f. If the intent cannot be durably recorded we
-        // abort before any side effect: drop the per-step dedup claim so the
-        // retry re-claims, re-arm the chain in the ready index (it was removed
-        // at the top of advance_chain, and the worker only re-drives via that
-        // index — so without this the chain would be orphaned), release the
-        // lock, and return. Nothing has executed, so a transient audit outage
-        // is simply retried on a later tick.
         if dispatch_config.is_none()
             && let Err(e) = self
-                .write_step_intent(&step_action, chain_id, chain_state.caller.as_ref())
+                .write_chain_step_intent_or_rearm(ctx, chain_state, &step_action, &step_dedup_key)
                 .await
         {
-            warn!(
-                error = %e,
-                chain_id = %chain_id,
-                step_idx,
-                "chain step intent audit write failed — failing closed before execution"
-            );
-            let _ = self.state.delete(&step_dedup_key).await;
-            let retry_at = (self.clock.now() + chrono::Duration::seconds(5)).timestamp_millis();
-            let _ = self.state.index_chain_ready(&pending_key, retry_at).await;
-            guard
-                .release()
-                .await
-                .map_err(|le| GatewayError::LockFailed(le.to_string()))?;
+            Self::release_chain_lock(guard).await?;
             return Err(e);
         }
 
         let step_start = self.clock.monotonic();
-        let outcome = if let Some(error) = dispatch_preflight_error {
-            error
-        } else if dispatch_config.is_some() {
+        let outcome = self
+            .execute_chain_step_action(
+                ctx,
+                chain_state,
+                &step_action,
+                dispatch_config.is_some(),
+                dispatch_preflight_error,
+                next_attempt,
+            )
+            .await;
+        let step_duration = self.clock.monotonic().saturating_sub(step_start);
+        let now = self.clock.now();
+
+        if let ActionOutcome::ProviderPending(work) = &outcome {
+            self.park_chain_waiting_provider(ctx, chain_state, next_attempt, work, now)
+                .await?;
+            return Self::release_chain_lock(guard).await;
+        }
+        if retained_attempt.is_some() {
+            chain_state.wait_state = None;
+            chain_state.status = ChainStatus::Running;
+        }
+
+        let outcome_ctx = StepOutcomeContext {
+            namespace: ctx.namespace,
+            tenant: ctx.tenant,
+            chain_id: ctx.chain_id,
+            chain_key: ctx.chain_key,
+            pending_key: ctx.pending_key,
+            step_idx: ctx.step_idx,
+            step_config: ctx.step_config,
+            chain_config: ctx.chain_config,
+            step_index_map: ctx.step_index_map,
+            step_payload: &step_payload,
+            step_started_at,
+            step_duration,
+            now,
+        };
+        if matches!(
+            self.handle_chain_step_outcome(&outcome_ctx, chain_state, step_action, &outcome)
+                .await?,
+            OutcomeDisposition::RetryScheduled
+        ) {
+            return Ok(());
+        }
+
+        let _ = self.state.delete(&step_dedup_key).await;
+        Self::release_chain_lock(guard).await?;
+
+        // A2A bridge: best-effort projection of the authoritative chain status.
+        if let Ok(Some(chain)) = self
+            .get_chain_status(ctx.namespace, ctx.tenant, ctx.chain_id)
+            .await
+        {
+            self.project_chain_to_task(&chain).await;
+        }
+        Ok(())
+    }
+
+    async fn handle_duplicate_step_dispatch(
+        &self,
+        ctx: &AdvanceStepCtx<'_>,
+        chain_state: &mut ChainState,
+        step_dedup_key: &StateKey,
+    ) -> Result<(), GatewayError> {
+        let already_advanced = if let Some(json) = self.state.get(ctx.chain_key).await? {
+            serde_json::from_str::<ChainState>(&json).is_ok_and(|fresh| {
+                fresh.step_results[ctx.step_idx].is_some() || fresh.current_step != ctx.step_idx
+            })
+        } else {
+            false
+        };
+        if already_advanced {
+            debug!(
+                chain_id = %ctx.chain_id,
+                step_idx = ctx.step_idx,
+                "step already completed, skipping"
+            );
+            return Ok(());
+        }
+
+        // Crash between execute and persist: mark as interrupted failure.
+        warn!(
+            chain_id = %ctx.chain_id,
+            step_idx = ctx.step_idx,
+            "step previously dispatched but not persisted, marking as failed"
+        );
+        chain_state.step_results[ctx.step_idx] = Some(StepResult {
+            step_name: ctx.step_config.name.clone(),
+            success: false,
+            response_body: None,
+            error: Some("step interrupted (duplicate dispatch detected)".to_string()),
+            completed_at: self.clock.now(),
+            attempt: None,
+            started_at: None,
+        });
+        chain_state.status = ChainStatus::Failed;
+        chain_state.updated_at = self.clock.now();
+        self.persist_chain_state(ctx.chain_key, chain_state, self.completed_chain_ttl)
+            .await?;
+        self.cleanup_pending_chain(ctx.namespace, ctx.tenant, ctx.chain_id)
+            .await?;
+        self.metrics.increment_chains_failed();
+        if let Some(ref sr) = chain_state.step_results[ctx.step_idx] {
+            self.emit_chain_step_audit(
+                chain_state,
+                ctx.step_config,
+                ctx.step_idx,
+                "chain_step_failed",
+                sr,
+                Duration::ZERO,
+                None,
+            )
+            .await;
+        }
+        self.emit_chain_terminal_audit(chain_state, "chain_failed")
+            .await;
+        let _ = self.state.delete(step_dedup_key).await;
+        Ok(())
+    }
+
+    async fn execute_chain_step_action(
+        &self,
+        ctx: &AdvanceStepCtx<'_>,
+        chain_state: &mut ChainState,
+        step_action: &Action,
+        is_dispatch_step: bool,
+        dispatch_preflight_error: Option<ActionOutcome>,
+        next_attempt: u32,
+    ) -> ActionOutcome {
+        if let Some(error) = dispatch_preflight_error {
+            return error;
+        }
+        if is_dispatch_step {
             let action_id = step_action.id.to_string();
             let caller = chain_state.caller.clone();
-            match Box::pin(self.dispatch_inner(
+            return match Box::pin(self.dispatch_inner(
                 step_action.clone(),
                 caller.as_ref(),
                 false,
@@ -533,8 +682,8 @@ impl Gateway {
                 }
                 Err(error) => {
                     warn!(
-                        chain_id = %chain_id,
-                        step = %step_config.name,
+                        chain_id = %ctx.chain_id,
+                        step = %ctx.step_config.name,
                         error = %error,
                         "chain dispatch step failed before producing an outcome"
                     );
@@ -547,89 +696,43 @@ impl Gateway {
                     };
                     chain_dispatch_failure("dispatch_error", message, retryable)
                 }
-            }
-        } else {
-            self.execute_planned_chain_action(
-                &chain_state,
-                std::slice::from_ref(&step_config.name),
-                next_attempt,
-                &step_action,
-            )
-            .await
-        };
-        let step_duration = self.clock.monotonic().saturating_sub(step_start);
-        let now = self.clock.now();
-
-        if let ActionOutcome::ProviderPending(work) = &outcome {
-            let next_poll_at = now + chrono::Duration::seconds(5);
-            chain_state.status = ChainStatus::WaitingProvider;
-            chain_state.wait_state = Some(WaitState::Provider {
-                step_index: step_idx,
-                attempt: next_attempt,
-                pending: vec![acteon_core::chain::PendingProviderStep {
-                    step_path: vec![step_config.name.clone()],
-                    provider: step_config.provider.clone(),
-                    work: work.clone(),
-                }],
-                next_poll_at,
-            });
-            chain_state.updated_at = now;
-            self.persist_chain_state(&chain_key, &mut chain_state, None)
-                .await?;
-            self.state
-                .index_chain_ready(&pending_key, next_poll_at.timestamp_millis())
-                .await?;
-            guard
-                .release()
-                .await
-                .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-            return Ok(());
+            };
         }
-        if retained_attempt.is_some() {
-            chain_state.wait_state = None;
-            chain_state.status = ChainStatus::Running;
-        }
+        self.execute_planned_chain_action(
+            chain_state,
+            std::slice::from_ref(&ctx.step_config.name),
+            next_attempt,
+            step_action,
+        )
+        .await
+    }
 
-        let outcome_ctx = StepOutcomeContext {
-            namespace,
-            tenant,
-            chain_id,
-            chain_key: &chain_key,
-            pending_key: &pending_key,
-            step_idx,
-            step_config,
-            chain_config: &chain_config,
-            step_index_map: &step_index_map,
-            step_payload: &step_payload,
-            step_started_at,
-            step_duration,
-            now,
-        };
-        if matches!(
-            self.handle_chain_step_outcome(&outcome_ctx, &mut chain_state, step_action, &outcome)
-                .await?,
-            OutcomeDisposition::RetryScheduled
-        ) {
-            return Ok(());
-        }
-
-        // Clean up the dedup key after the step result has been persisted.
-        let _ = self.state.delete(&step_dedup_key).await;
-
-        guard
-            .release()
-            .await
-            .map_err(|e| GatewayError::LockFailed(e.to_string()))?;
-
-        // A2A bridge: if this chain backs an A2A Task, project the
-        // chain's current status onto the task. The chain row is
-        // authoritative — load the final state and project best-
-        // effort (a projection hiccup must not unwind the chain
-        // mutation that just succeeded).
-        if let Ok(Some(chain)) = self.get_chain_status(namespace, tenant, chain_id).await {
-            self.project_chain_to_task(&chain).await;
-        }
-
+    async fn park_chain_waiting_provider(
+        &self,
+        ctx: &AdvanceStepCtx<'_>,
+        chain_state: &mut ChainState,
+        next_attempt: u32,
+        work: &acteon_core::ProviderWorkPending,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), GatewayError> {
+        let next_poll_at = now + chrono::Duration::seconds(5);
+        chain_state.status = ChainStatus::WaitingProvider;
+        chain_state.wait_state = Some(WaitState::Provider {
+            step_index: ctx.step_idx,
+            attempt: next_attempt,
+            pending: vec![acteon_core::chain::PendingProviderStep {
+                step_path: vec![ctx.step_config.name.clone()],
+                provider: ctx.step_config.provider.clone(),
+                work: work.clone(),
+            }],
+            next_poll_at,
+        });
+        chain_state.updated_at = now;
+        self.persist_chain_state(ctx.chain_key, chain_state, None)
+            .await?;
+        self.state
+            .index_chain_ready(ctx.pending_key, next_poll_at.timestamp_millis())
+            .await?;
         Ok(())
     }
 
