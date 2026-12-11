@@ -126,8 +126,145 @@ impl Gateway {
         Ok(())
     }
 
+    /// Handle a timed-out wait-for-signal step: jump to the configured
+    /// `on_timeout` target step if valid, otherwise fail the wait step.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_chain_signal_timeout(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_key: &StateKey,
+        pending_key: &StateKey,
+        step_idx: usize,
+        step_config: &ChainStepConfig,
+        chain_config: &ChainConfig,
+        chain_state: &mut ChainState,
+        step_index_map: &HashMap<String, usize>,
+        signal_name: &str,
+        on_timeout: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), GatewayError> {
+        chain_state.wait_state = None;
+        self.append_execution_history(
+            namespace,
+            tenant,
+            chain_id,
+            ExecutionEventType::SignalTimedOut {
+                step_name: step_config.name.clone(),
+                signal_name: signal_name.to_owned(),
+            },
+            None,
+        )
+        .await;
+        let step_result = StepResult::new(
+            step_config.name.clone(),
+            false,
+            None,
+            Some(format!("signal wait timed out: {signal_name}")),
+            now,
+        );
+        let timeout_target = on_timeout.and_then(|t| step_index_map.get(t).copied());
+        if let Some(target) = timeout_target {
+            chain_state.step_results[step_idx] = Some(step_result.clone());
+            chain_state.status = ChainStatus::Running;
+            chain_state.current_step = target;
+            chain_state.updated_at = now;
+            chain_state
+                .execution_path
+                .push(chain_config.steps[target].name.clone());
+            self.persist_chain_state(chain_key, chain_state, None)
+                .await?;
+            let ready_at = chain_config.steps[target]
+                .delay_seconds
+                .map_or(0, |d| now.timestamp_millis() + (d.cast_signed() * 1000));
+            self.state.index_chain_ready(pending_key, ready_at).await?;
+            self.emit_chain_step_audit(
+                chain_state,
+                step_config,
+                step_idx,
+                "chain_step_timed_out",
+                &step_result,
+                Duration::ZERO,
+                None,
+            )
+            .await;
+        } else {
+            chain_state.status = ChainStatus::Running;
+            self.fail_wait_step(
+                namespace,
+                tenant,
+                chain_id,
+                chain_key,
+                pending_key,
+                chain_config,
+                chain_state,
+                step_idx,
+                step_config,
+                step_result,
+                step_index_map,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Park a chain in `WaitingSignal`, persist state, append history, and arm
+    /// any timeout or chain-deadline wakeup.
+    #[allow(clippy::too_many_arguments)]
+    async fn park_chain_for_signal(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_key: &StateKey,
+        pending_key: &StateKey,
+        step_idx: usize,
+        step_config: &ChainStepConfig,
+        signal_cfg: &acteon_core::chain::SignalStepConfig,
+        chain_state: &mut ChainState,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), GatewayError> {
+        #[allow(clippy::cast_possible_wrap)]
+        let timeout_at = signal_cfg
+            .timeout_seconds
+            .map(|s| now + chrono::Duration::seconds(s as i64));
+        chain_state.wait_state = Some(WaitState::Signal {
+            step_index: step_idx,
+            signal_name: signal_cfg.signal_name.clone(),
+            timeout_at,
+            on_timeout: signal_cfg.on_timeout.clone(),
+        });
+        chain_state.status = ChainStatus::WaitingSignal;
+        chain_state.updated_at = now;
+        self.persist_chain_state(chain_key, chain_state, None)
+            .await?;
+        self.append_execution_history(
+            namespace,
+            tenant,
+            chain_id,
+            ExecutionEventType::SignalAwaited {
+                step_name: step_config.name.clone(),
+                signal_name: signal_cfg.signal_name.clone(),
+                timeout_at,
+            },
+            None,
+        )
+        .await;
+        if let Some(wake) = Self::park_wake_at_ms(timeout_at, chain_state.expires_at) {
+            self.state.index_chain_ready(pending_key, wake).await?;
+        }
+        debug!(
+            chain_id = %chain_id,
+            step = %step_config.name,
+            signal = %signal_cfg.signal_name,
+            "chain waiting for signal"
+        );
+        Ok(())
+    }
+
     /// Handle a wait-for-signal step: resume on signal, handle timeout, or park.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn advance_chain_signal(
         &self,
         namespace: &str,
@@ -147,8 +284,7 @@ impl Gateway {
         };
         let now = self.clock.now();
 
-        // Consume a buffered signal if one has already been delivered
-        // (whether the chain was waiting or the signal arrived early).
+        // Consume a buffered signal if one has already been delivered.
         if let Some(payload) = self
             .peek_buffered_signal(namespace, tenant, chain_id, &signal_cfg.signal_name)
             .await?
@@ -172,9 +308,8 @@ impl Gateway {
                 "chain_step_completed",
             )
             .await?;
-            // Pop only after the consuming chain state is persisted; a
-            // crash in between re-delivers the signal (at-least-once)
-            // instead of losing it.
+            // Pop only after the consuming chain state is persisted so a crash
+            // in between re-delivers the signal instead of losing it.
             self.pop_buffered_signal(namespace, tenant, chain_id, &signal_cfg.signal_name)
                 .await;
             guard
@@ -193,112 +328,41 @@ impl Gateway {
                 on_timeout,
             }) if step_index == step_idx => {
                 if timeout_at.is_some_and(|t| now >= t) {
-                    chain_state.wait_state = None;
-                    self.append_execution_history(
+                    self.handle_chain_signal_timeout(
                         namespace,
                         tenant,
                         chain_id,
-                        ExecutionEventType::SignalTimedOut {
-                            step_name: step_config.name.clone(),
-                            signal_name: signal_name.clone(),
-                        },
-                        None,
-                    )
-                    .await;
-                    let step_result = StepResult::new(
-                        step_config.name.clone(),
-                        false,
-                        None,
-                        Some(format!("signal wait timed out: {signal_name}")),
+                        chain_key,
+                        pending_key,
+                        step_idx,
+                        step_config,
+                        chain_config,
+                        chain_state,
+                        step_index_map,
+                        &signal_name,
+                        on_timeout.as_deref(),
                         now,
-                    );
-                    let timeout_target = on_timeout
-                        .as_deref()
-                        .and_then(|t| step_index_map.get(t).copied());
-                    if let Some(target) = timeout_target {
-                        // Jump to the configured timeout step.
-                        chain_state.step_results[step_idx] = Some(step_result.clone());
-                        chain_state.status = ChainStatus::Running;
-                        chain_state.current_step = target;
-                        chain_state.updated_at = now;
-                        chain_state
-                            .execution_path
-                            .push(chain_config.steps[target].name.clone());
-                        self.persist_chain_state(chain_key, chain_state, None)
-                            .await?;
-                        let ready_at = chain_config.steps[target]
-                            .delay_seconds
-                            .map_or(0, |d| now.timestamp_millis() + (d.cast_signed() * 1000));
-                        self.state.index_chain_ready(pending_key, ready_at).await?;
-                        self.emit_chain_step_audit(
-                            chain_state,
-                            step_config,
-                            step_idx,
-                            "chain_step_timed_out",
-                            &step_result,
-                            Duration::ZERO,
-                            None,
-                        )
-                        .await;
-                    } else {
-                        chain_state.status = ChainStatus::Running;
-                        self.fail_wait_step(
-                            namespace,
-                            tenant,
-                            chain_id,
-                            chain_key,
-                            pending_key,
-                            chain_config,
-                            chain_state,
-                            step_idx,
-                            step_config,
-                            step_result,
-                            step_index_map,
-                        )
-                        .await?;
-                    }
+                    )
+                    .await?;
                 } else if let Some(wake) = Self::park_wake_at_ms(timeout_at, chain_state.expires_at)
                 {
-                    // Spurious wake — re-arm at the timeout / deadline.
                     self.state.index_chain_ready(pending_key, wake).await?;
                 }
             }
             _ => {
-                #[allow(clippy::cast_possible_wrap)]
-                let timeout_at = signal_cfg
-                    .timeout_seconds
-                    .map(|s| now + chrono::Duration::seconds(s as i64));
-                chain_state.wait_state = Some(WaitState::Signal {
-                    step_index: step_idx,
-                    signal_name: signal_cfg.signal_name.clone(),
-                    timeout_at,
-                    on_timeout: signal_cfg.on_timeout.clone(),
-                });
-                chain_state.status = ChainStatus::WaitingSignal;
-                chain_state.updated_at = now;
-                self.persist_chain_state(chain_key, chain_state, None)
-                    .await?;
-                self.append_execution_history(
+                self.park_chain_for_signal(
                     namespace,
                     tenant,
                     chain_id,
-                    ExecutionEventType::SignalAwaited {
-                        step_name: step_config.name.clone(),
-                        signal_name: signal_cfg.signal_name.clone(),
-                        timeout_at,
-                    },
-                    None,
+                    chain_key,
+                    pending_key,
+                    step_idx,
+                    step_config,
+                    signal_cfg,
+                    chain_state,
+                    now,
                 )
-                .await;
-                if let Some(wake) = Self::park_wake_at_ms(timeout_at, chain_state.expires_at) {
-                    self.state.index_chain_ready(pending_key, wake).await?;
-                }
-                debug!(
-                    chain_id = %chain_id,
-                    step = %step_config.name,
-                    signal = %signal_cfg.signal_name,
-                    "chain waiting for signal"
-                );
+                .await?;
             }
         }
         guard

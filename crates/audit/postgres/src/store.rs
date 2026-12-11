@@ -125,6 +125,96 @@ impl PostgresAuditStore {
     }
 }
 
+/// Append the keyset pagination predicate for `cursor` to `where_clause` and
+/// advance `bind_idx` accordingly.
+fn append_cursor_clause(
+    where_clause: &mut String,
+    bind_idx: &mut u32,
+    cursor: &AuditCursor,
+    sort_by_sequence_asc: bool,
+) -> Result<(), AuditError> {
+    use std::fmt::Write as _;
+
+    let prefix = if where_clause.is_empty() {
+        "WHERE"
+    } else {
+        "AND"
+    };
+    match cursor.kind {
+        CursorKind::Ts => {
+            if sort_by_sequence_asc {
+                return Err(AuditError::Serialization(
+                    "cursor kind 'ts' does not match sort_by_sequence_asc=true".into(),
+                ));
+            }
+            let ts_idx = *bind_idx;
+            let id_idx = *bind_idx + 1;
+            let _ = write!(
+                where_clause,
+                " {prefix} (dispatched_at, id) < (${ts_idx}, ${id_idx})"
+            );
+            *bind_idx += 2;
+        }
+        CursorKind::Seq => {
+            if !sort_by_sequence_asc {
+                return Err(AuditError::Serialization(
+                    "cursor kind 'seq' requires sort_by_sequence_asc=true".into(),
+                ));
+            }
+            let seq_idx = *bind_idx;
+            let _ = write!(where_clause, " {prefix} sequence_number > ${seq_idx}");
+            *bind_idx += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Run the `SELECT COUNT(*)` query for legacy offset-paginated audit queries.
+async fn count_matching_rows(
+    pool: &sqlx::PgPool,
+    table: &str,
+    where_clause: &str,
+    binds: &[String],
+    from: Option<chrono::DateTime<chrono::Utc>>,
+    to: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<u64, AuditError> {
+    let count_sql = format!("SELECT COUNT(*) as cnt FROM {table} {where_clause}");
+    let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
+    for b in binds {
+        count_q = count_q.bind(b);
+    }
+    if let Some(from_ts) = from {
+        count_q = count_q.bind(from_ts);
+    }
+    if let Some(to_ts) = to {
+        count_q = count_q.bind(to_ts);
+    }
+    let count = count_q
+        .fetch_one(pool)
+        .await
+        .map_err(|e| AuditError::Storage(e.to_string()))?;
+    #[allow(clippy::cast_sign_loss)]
+    Ok(count as u64)
+}
+
+/// Encode the next-page cursor from the last record in `records`.
+fn encode_next_cursor(
+    records: &[AuditRecord],
+    sort_by_sequence_asc: bool,
+) -> Result<Option<String>, AuditError> {
+    records
+        .last()
+        .map(|rec| {
+            if sort_by_sequence_asc {
+                AuditCursor::from_sequence(rec.sequence_number.unwrap_or(0), rec.id.clone())
+            } else {
+                AuditCursor::from_timestamp(rec.dispatched_at.timestamp_millis(), rec.id.clone())
+            }
+        })
+        .map(|c| c.encode())
+        .transpose()
+}
+
 #[async_trait]
 impl AuditStore for PostgresAuditStore {
     async fn record(&self, entry: AuditRecord) -> Result<(), AuditError> {
@@ -221,7 +311,6 @@ impl AuditStore for PostgresAuditStore {
         Ok(row.map(Into::into))
     }
 
-    #[allow(clippy::too_many_lines, clippy::similar_names)]
     async fn query(&self, query: &AuditQuery) -> Result<AuditPage, AuditError> {
         let limit = query.effective_limit();
         let (mut where_clause, binds, from_idx, to_idx, mut bind_idx) = build_where_clause(query);
@@ -233,80 +322,32 @@ impl AuditStore for PostgresAuditStore {
             .map(AuditCursor::decode)
             .transpose()?;
 
-        // Append the keyset condition for the cursor, if any.
-        let cursor_dispatched_idx;
-        let cursor_id_idx;
-        let cursor_seq_idx;
         if let Some(ref cursor) = cursor {
-            let prefix = if where_clause.is_empty() {
-                "WHERE"
-            } else {
-                "AND"
-            };
-            match cursor.kind {
-                CursorKind::Ts => {
-                    if query.sort_by_sequence_asc {
-                        return Err(AuditError::Serialization(
-                            "cursor kind 'ts' does not match sort_by_sequence_asc=true".into(),
-                        ));
-                    }
-                    let ts_idx = bind_idx;
-                    let id_idx = bind_idx + 1;
-                    where_clause = format!(
-                        "{where_clause} {prefix} (dispatched_at, id) < (${ts_idx}, ${id_idx})"
-                    );
-                    cursor_dispatched_idx = Some(ts_idx);
-                    cursor_id_idx = Some(id_idx);
-                    cursor_seq_idx = None;
-                    bind_idx += 2;
-                }
-                CursorKind::Seq => {
-                    if !query.sort_by_sequence_asc {
-                        return Err(AuditError::Serialization(
-                            "cursor kind 'seq' requires sort_by_sequence_asc=true".into(),
-                        ));
-                    }
-                    let seq_idx = bind_idx;
-                    where_clause = format!("{where_clause} {prefix} sequence_number > ${seq_idx}");
-                    cursor_dispatched_idx = None;
-                    cursor_id_idx = None;
-                    cursor_seq_idx = Some(seq_idx);
-                    bind_idx += 1;
-                }
-            }
-        } else {
-            cursor_dispatched_idx = None;
-            cursor_id_idx = None;
-            cursor_seq_idx = None;
+            append_cursor_clause(
+                &mut where_clause,
+                &mut bind_idx,
+                cursor,
+                query.sort_by_sequence_asc,
+            )?;
         }
 
         // Count query — only run when no cursor is present (offset path).
-        // Cursor pagination intentionally skips the count to keep page
-        // latency O(limit).
         let total = if cursor.is_none() {
-            let count_sql = format!("SELECT COUNT(*) as cnt FROM {} {where_clause}", self.table);
-            let mut count_q = sqlx::query_scalar::<_, i64>(&count_sql);
-            for b in &binds {
-                count_q = count_q.bind(b);
-            }
-            if from_idx.is_some() {
-                count_q = count_q.bind(query.from.unwrap());
-            }
-            if to_idx.is_some() {
-                count_q = count_q.bind(query.to.unwrap());
-            }
-            let count = count_q
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| AuditError::Storage(e.to_string()))?;
-            #[allow(clippy::cast_sign_loss)]
-            let count = count as u64;
-            Some(count)
+            Some(
+                count_matching_rows(
+                    &self.pool,
+                    &self.table,
+                    &where_clause,
+                    &binds,
+                    from_idx.and(query.from),
+                    to_idx.and(query.to),
+                )
+                .await?,
+            )
         } else {
             None
         };
 
-        // Data query.
         let order_clause = if query.sort_by_sequence_asc {
             "ORDER BY sequence_number ASC NULLS LAST, id ASC"
         } else if query.sort_by_sequence_desc {
@@ -349,12 +390,8 @@ impl AuditStore for PostgresAuditStore {
                 }
             }
         }
-        let _ = (cursor_dispatched_idx, cursor_id_idx, cursor_seq_idx);
-        // Fetch limit + 1 so we can detect whether another page exists
-        // without returning an empty trailing cursor to the caller.
+        // Fetch limit + 1 so we can detect whether another page exists.
         data_q = data_q.bind(i64::from(limit) + 1);
-        // Cursor pagination always uses offset 0; offset is only used in
-        // the legacy non-cursor path.
         let offset_value = if cursor.is_some() {
             0
         } else {
@@ -374,20 +411,7 @@ impl AuditStore for PostgresAuditStore {
         }
 
         let next_cursor = if has_more {
-            records
-                .last()
-                .map(|rec| {
-                    if query.sort_by_sequence_asc {
-                        AuditCursor::from_sequence(rec.sequence_number.unwrap_or(0), rec.id.clone())
-                    } else {
-                        AuditCursor::from_timestamp(
-                            rec.dispatched_at.timestamp_millis(),
-                            rec.id.clone(),
-                        )
-                    }
-                })
-                .map(|c| c.encode())
-                .transpose()?
+            encode_next_cursor(&records, query.sort_by_sequence_asc)?
         } else {
             None
         };
