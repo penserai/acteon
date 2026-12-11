@@ -363,7 +363,6 @@ async fn finish_turn(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)] // One durable page admission/progress protocol.
 async fn cleanup_page(
     gateway: &Gateway,
     key: &StateKey,
@@ -396,27 +395,21 @@ async fn cleanup_page(
     let mut examined = 0;
     let mut page_requests = 0;
     if intent.pending.is_empty() && !intent.scan_finished {
-        let prefix = format!("{}:", intent.owner.id);
-        let page = tokio::select! {
-            biased;
-            () = stop.cancelled() => return Ok(()),
-            result = tokio::time::timeout_at(deadline, gateway.state.scan_keys_page_bounded(
-                intent.owner.namespace.as_str(), intent.owner.tenant.as_str(), KeyKind::Custom(EXEC_HISTORY_KIND.into()),
-                Some(&prefix), intent.cursor.as_deref(), budget.page_size.min(budget.max_records))) => match result {
-                    Ok(page) => page?, Err(_) => return Ok(()),
-                },
-        };
-        examined = page.examined;
-        page_requests = page.backend_requests;
-        intent.pending = page.entries.into_iter().map(|(key, _)| key).collect();
-        intent.scan_finished = page.next_cursor.is_none();
-        intent.cursor = page.next_cursor;
-        // Publish the page before effects. A crash can replay deletes, never skip
-        // an unprocessed remainder hidden behind an opaque backend cursor.
-        if !save(gateway, key, &intent, version).await? {
+        let Some((page_examined, requests)) = scan_next_cleanup_page(
+            gateway,
+            key,
+            &mut intent,
+            &mut version,
+            budget,
+            deadline,
+            stop,
+        )
+        .await?
+        else {
             return Ok(());
-        }
-        version += 1;
+        };
+        examined = page_examined;
+        page_requests = requests;
     }
     let pending = std::mem::take(&mut intent.pending);
     let mut attempted = 0;
@@ -471,6 +464,39 @@ async fn cleanup_page(
         pending = intent.pending.len(), complete = intent.completed, cancelled = stop.is_cancelled(),
         elapsed_ms = started.elapsed().as_millis(), "history cleanup work turn");
     error.map_or(Ok(()), Err)
+}
+
+async fn scan_next_cleanup_page(
+    gateway: &Gateway,
+    key: &StateKey,
+    intent: &mut HistoryRetentionIntent,
+    version: &mut u64,
+    budget: ScanBudget,
+    deadline: tokio::time::Instant,
+    stop: &CancellationToken,
+) -> Result<Option<(usize, usize)>, GatewayError> {
+    let prefix = format!("{}:", intent.owner.id);
+    let page = tokio::select! {
+        biased;
+        () = stop.cancelled() => return Ok(None),
+        result = tokio::time::timeout_at(deadline, gateway.state.scan_keys_page_bounded(
+            intent.owner.namespace.as_str(), intent.owner.tenant.as_str(), KeyKind::Custom(EXEC_HISTORY_KIND.into()),
+            Some(&prefix), intent.cursor.as_deref(), budget.page_size.min(budget.max_records))) => match result {
+                Ok(page) => page?, Err(_) => return Ok(None),
+            },
+    };
+    let examined = page.examined;
+    let page_requests = page.backend_requests;
+    intent.pending = page.entries.into_iter().map(|(key, _)| key).collect();
+    intent.scan_finished = page.next_cursor.is_none();
+    intent.cursor = page.next_cursor;
+    // Publish the page before effects. A crash can replay deletes, never skip
+    // an unprocessed remainder hidden behind an opaque backend cursor.
+    if !save(gateway, key, intent, *version).await? {
+        return Ok(None);
+    }
+    *version += 1;
+    Ok(Some((examined, page_requests)))
 }
 
 async fn delete_event(
