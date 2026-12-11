@@ -91,7 +91,143 @@ pub enum SubscriptionsCommand {
     },
 }
 
-#[allow(clippy::too_many_lines)]
+async fn run_list(
+    ops: &OpsClient,
+    topic: Option<&str>,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let filter = BusSubscriptionFilter {
+        topic: topic.map(str::to_owned),
+    };
+    let resp = ops.client().list_bus_subscriptions(&filter).await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
+        OutputFormat::Text => {
+            info!(count = resp.count, "Bus subscriptions");
+            for s in &resp.subscriptions {
+                info!(
+                    id = %s.id,
+                    topic = %s.topic,
+                    namespace = %s.namespace,
+                    tenant = %s.tenant,
+                    starting_offset = %s.starting_offset,
+                    ack_mode = %s.ack_mode,
+                    "Subscription"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_create(
+    ops: &OpsClient,
+    id: &str,
+    topic: &str,
+    starting_offset: Option<&str>,
+    ack_mode: Option<&str>,
+    receipt_required: bool,
+    dead_letter_topic: Option<&str>,
+    ack_timeout_ms: Option<u64>,
+    description: Option<&str>,
+    labels: &[(String, String)],
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let req = CreateSubscription {
+        id: id.to_owned(),
+        topic: topic.to_owned(),
+        starting_offset: starting_offset.map(str::to_owned),
+        ack_mode: ack_mode.map(str::to_owned),
+        receipt_required,
+        dead_letter_topic: dead_letter_topic.map(str::to_owned),
+        ack_timeout_ms,
+        description: description.map(str::to_owned),
+        labels: labels.iter().cloned().collect::<HashMap<_, _>>(),
+    };
+    let sub = ops.client().create_bus_subscription(&req).await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&sub)?),
+        OutputFormat::Text => info!(
+            id = %sub.id,
+            topic = %sub.topic,
+            "Subscription created"
+        ),
+    }
+    Ok(())
+}
+
+async fn run_lag(ops: &OpsClient, id: &str, format: &OutputFormat) -> anyhow::Result<()> {
+    let lag = ops.client().get_bus_lag(id).await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&lag)?),
+        OutputFormat::Text => {
+            info!(
+                id = %lag.subscription_id,
+                topic = %lag.topic,
+                total_lag = lag.total_lag,
+                "Subscription lag"
+            );
+            for p in &lag.partitions {
+                info!(
+                    partition = p.partition,
+                    committed = p.committed,
+                    high_water = p.high_water_mark,
+                    lag = p.lag,
+                    "Partition"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_consume(
+    ops: &OpsClient,
+    id: &str,
+    topic: &str,
+    from: Option<&str>,
+    limit: Option<usize>,
+) -> anyhow::Result<()> {
+    let params = ConsumeBusTopic {
+        topic: topic.to_owned(),
+        from: from.map(str::to_owned),
+        reconnect: None,
+    };
+    let mut stream = ops.client().consume_bus_subscription(id, &params).await?;
+    let mut count = 0usize;
+    while let Some(item) = stream.next().await {
+        match item? {
+            BusConsumeItem::Message(msg) => {
+                println!("{}", serde_json::to_string(&msg)?);
+                count += 1;
+                if let Some(max) = limit
+                    && count >= max
+                {
+                    break;
+                }
+            }
+            BusConsumeItem::Error { message } => {
+                warn!(error = %message, "bus.error");
+            }
+            BusConsumeItem::KeepAlive => {}
+            BusConsumeItem::Reconnected {
+                backoff_ms,
+                attempt,
+            } => {
+                warn!(
+                    backoff_ms,
+                    attempt, "bus subscription reconnected (best-effort tail; gaps possible)"
+                );
+            }
+            other => {
+                warn!(?other, "unhandled bus consume item — bump the SDK?");
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn run(
     ops: &OpsClient,
     args: &SubscriptionsArgs,
@@ -99,32 +235,11 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     match &args.command {
         SubscriptionsCommand::List { topic } => {
-            let filter = BusSubscriptionFilter {
-                topic: topic.clone(),
-            };
-            let resp = ops.client().list_bus_subscriptions(&filter).await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
-                OutputFormat::Text => {
-                    info!(count = resp.count, "Bus subscriptions");
-                    for s in &resp.subscriptions {
-                        info!(
-                            id = %s.id,
-                            topic = %s.topic,
-                            namespace = %s.namespace,
-                            tenant = %s.tenant,
-                            starting_offset = %s.starting_offset,
-                            ack_mode = %s.ack_mode,
-                            "Subscription"
-                        );
-                    }
-                }
-            }
+            run_list(ops, topic.as_deref(), format).await?;
         }
         SubscriptionsCommand::Create {
             id,
             topic,
-
             starting_offset,
             ack_mode,
             receipt_required,
@@ -133,54 +248,27 @@ pub async fn run(
             description,
             labels,
         } => {
-            let req = CreateSubscription {
-                id: id.clone(),
-                topic: topic.clone(),
-
-                starting_offset: starting_offset.clone(),
-                ack_mode: ack_mode.clone(),
-                receipt_required: *receipt_required,
-                dead_letter_topic: dead_letter_topic.clone(),
-                ack_timeout_ms: *ack_timeout_ms,
-                description: description.clone(),
-                labels: labels.iter().cloned().collect::<HashMap<_, _>>(),
-            };
-            let sub = ops.client().create_bus_subscription(&req).await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&sub)?),
-                OutputFormat::Text => info!(
-                    id = %sub.id,
-                    topic = %sub.topic,
-                    "Subscription created"
-                ),
-            }
+            run_create(
+                ops,
+                id,
+                topic,
+                starting_offset.as_deref(),
+                ack_mode.as_deref(),
+                *receipt_required,
+                dead_letter_topic.as_deref(),
+                *ack_timeout_ms,
+                description.as_deref(),
+                labels,
+                format,
+            )
+            .await?;
         }
         SubscriptionsCommand::Delete { id } => {
             ops.client().delete_bus_subscription(id).await?;
             info!(id = %id, "Subscription deleted");
         }
         SubscriptionsCommand::Lag { id } => {
-            let lag = ops.client().get_bus_lag(id).await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&lag)?),
-                OutputFormat::Text => {
-                    info!(
-                        id = %lag.subscription_id,
-                        topic = %lag.topic,
-                        total_lag = lag.total_lag,
-                        "Subscription lag"
-                    );
-                    for p in &lag.partitions {
-                        info!(
-                            partition = p.partition,
-                            committed = p.committed,
-                            high_water = p.high_water_mark,
-                            lag = p.lag,
-                            "Partition"
-                        );
-                    }
-                }
-            }
+            run_lag(ops, id, format).await?;
         }
         SubscriptionsCommand::Ack {
             id,
@@ -209,50 +297,8 @@ pub async fn run(
             from,
             limit,
         } => {
-            let params = ConsumeBusTopic {
-                topic: topic.clone(),
-                from: from.clone(),
-                reconnect: None,
-            };
-            // JSONL on stdout regardless of `--format` — a streaming
-            // feed is awkward to surface through tracing, and JSONL is
-            // the canonical pipe-friendly shape. `info!` would
-            // interleave the prefix.
             let _ = format;
-            let mut stream = ops.client().consume_bus_subscription(id, &params).await?;
-            let mut count = 0usize;
-            while let Some(item) = stream.next().await {
-                match item? {
-                    BusConsumeItem::Message(msg) => {
-                        println!("{}", serde_json::to_string(&msg)?);
-                        count += 1;
-                        if let Some(max) = limit
-                            && count >= *max
-                        {
-                            break;
-                        }
-                    }
-                    BusConsumeItem::Error { message } => {
-                        warn!(error = %message, "bus.error");
-                    }
-                    BusConsumeItem::KeepAlive => {}
-                    BusConsumeItem::Reconnected {
-                        backoff_ms,
-                        attempt,
-                    } => {
-                        warn!(
-                            backoff_ms,
-                            attempt,
-                            "bus subscription reconnected (best-effort tail; gaps possible)"
-                        );
-                    }
-                    // The non-exhaustive arm: forwards-compat with new
-                    // BusConsumeItem variants on the client side.
-                    other => {
-                        warn!(?other, "unhandled bus consume item — bump the SDK?");
-                    }
-                }
-            }
+            run_consume(ops, id, topic, from.as_deref(), *limit).await?;
         }
     }
     Ok(())

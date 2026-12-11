@@ -200,8 +200,88 @@ impl Gateway {
         false
     }
 
+    /// Serialize, encrypt (if configured), and persist an [`ApprovalRecord`].
+    async fn persist_approval_record(
+        &self,
+        approval_key: &StateKey,
+        record: &ApprovalRecord,
+        ttl: Option<Duration>,
+    ) -> Result<(), GatewayError> {
+        let record_json = serde_json::to_string(record).map_err(|e| {
+            GatewayError::Configuration(format!("failed to serialize approval: {e}"))
+        })?;
+        let record_encrypted = self.encrypt_state_value(&record_json)?;
+        self.state.set(approval_key, &record_encrypted, ttl).await?;
+        Ok(())
+    }
+
+    /// Dispatch the approval notification directly to `notify_provider`
+    /// (bypassing rules). Returns `true` if delivery succeeded.
+    async fn send_approval_notification(
+        &self,
+        action: &Action,
+        notify_provider: &str,
+        message: Option<&str>,
+        approve_url: &str,
+        reject_url: &str,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let notification_payload = serde_json::json!({
+            "subject": format!("Approval Required: {}", action.action_type),
+            "body": format!(
+                "Action '{}' requires approval.\n\nReason: {}\n\nApprove: {}\nReject: {}",
+                action.action_type,
+                message.unwrap_or("Approval required"),
+                approve_url,
+                reject_url,
+            ),
+            "approval_url": approve_url,
+            "reject_url": reject_url,
+            "action_id": action.id.to_string(),
+            "action_type": &action.action_type,
+            "namespace": action.namespace.to_string(),
+            "tenant": action.tenant.to_string(),
+            "expires_at": expires_at.to_rfc3339(),
+        });
+
+        let Some(provider) = self.providers.get(notify_provider) else {
+            error!(
+                provider = %notify_provider,
+                "notification provider not found, approval is pending but human will not receive the link"
+            );
+            return false;
+        };
+
+        let notification = Action::new(
+            action.namespace.as_str(),
+            action.tenant.as_str(),
+            notify_provider,
+            "approval_notification",
+            notification_payload,
+        );
+        let result = self
+            .invoke_provider(
+                &notification,
+                &provider,
+                None,
+                ProviderInvocationOrigin::ApprovalNotification,
+                None,
+                None,
+            )
+            .await;
+        if let ActionOutcome::Failed(err) = &result {
+            error!(
+                error = %err.message,
+                "approval notification failed, approval is pending but human may not receive the link"
+            );
+            false
+        } else {
+            info!("approval notification sent via {notify_provider}");
+            true
+        }
+    }
+
     /// Handle the request approval verdict: store approval record, send notification, return pending.
-    #[allow(clippy::too_many_lines)]
     #[instrument(name = "gateway.handle_request_approval", skip_all, fields(%rule, %notify_provider))]
     pub(super) async fn handle_request_approval(
         &self,
@@ -211,7 +291,6 @@ impl Gateway {
         timeout_seconds: u64,
         message: Option<&str>,
     ) -> Result<ActionOutcome, GatewayError> {
-        // Generate a UUID as the approval ID
         let id = uuid::Uuid::new_v4().to_string();
 
         let now = self.clock.now();
@@ -219,7 +298,6 @@ impl Gateway {
         let expires_at = now + chrono::Duration::seconds(timeout_seconds as i64);
         let ttl = Some(Duration::from_secs(timeout_seconds));
 
-        // Compute HMAC signature (includes expires_at to bind sig to this TTL)
         let expires_ts = approval_signature_expiry(expires_at);
         let (sig, kid) = self.compute_approval_sig(
             action.namespace.as_str(),
@@ -228,8 +306,7 @@ impl Gateway {
             expires_ts,
         );
 
-        // Build the approval record
-        let record = ApprovalRecord {
+        let mut record = ApprovalRecord {
             action: action.clone(),
             token: id.clone(),
             rule: rule.to_owned(),
@@ -239,26 +316,18 @@ impl Gateway {
             decided_by: None,
             decided_at: None,
             message: message.map(String::from),
-            notification_sent: false, // updated below
+            notification_sent: false,
         };
 
-        let record_json = serde_json::to_string(&record).map_err(|e| {
-            GatewayError::Configuration(format!("failed to serialize approval: {e}"))
-        })?;
-        let record_encrypted = self.encrypt_state_value(&record_json)?;
-
-        // Store the approval record keyed by namespace:tenant:approval:id
         let approval_key = StateKey::new(
             action.namespace.as_str(),
             action.tenant.as_str(),
             KeyKind::Approval,
             &id,
         );
-        self.state
-            .set(&approval_key, &record_encrypted, ttl)
+        self.persist_approval_record(&approval_key, &record, ttl)
             .await?;
 
-        // Store pending approvals index by action ID
         let pending_key = StateKey::new(
             action.namespace.as_str(),
             action.tenant.as_str(),
@@ -274,12 +343,10 @@ impl Gateway {
             .set(&pending_key, &pending_val.to_string(), ttl)
             .await?;
 
-        // Approval routes derive context from the recipient's credential.
         let external_url = self.external_url.as_deref().unwrap_or_else(|| {
             warn!("`external_url` not configured, using http://localhost:8080");
             "http://localhost:8080"
         });
-
         if !external_url.starts_with("https://") {
             warn!(url = %external_url, "external_url is not HTTPS - approval links will not be secure");
         }
@@ -291,70 +358,20 @@ impl Gateway {
             "{external_url}/v1/approvals/{id}/reject?sig={sig}&expires_at={expires_ts}&kid={kid}"
         );
 
-        let notification_payload = serde_json::json!({
-            "subject": format!("Approval Required: {}", action.action_type),
-            "body": format!(
-                "Action '{}' requires approval.\n\nReason: {}\n\nApprove: {}\nReject: {}",
-                action.action_type,
-                message.unwrap_or("Approval required"),
-                approve_url,
-                reject_url,
-            ),
-            "approval_url": &approve_url,
-            "reject_url": &reject_url,
-            "action_id": action.id.to_string(),
-            "action_type": &action.action_type,
-            "namespace": action.namespace.to_string(),
-            "tenant": action.tenant.to_string(),
-            "expires_at": expires_at.to_rfc3339(),
-        });
-
-        // Execute notification directly via provider (bypass rules)
-        let mut notification_sent = false;
-        if let Some(provider) = self.providers.get(notify_provider) {
-            let notification = Action::new(
-                action.namespace.as_str(),
-                action.tenant.as_str(),
+        let notification_sent = self
+            .send_approval_notification(
+                action,
                 notify_provider,
-                "approval_notification",
-                notification_payload,
-            );
-            let result = self
-                .invoke_provider(
-                    &notification,
-                    &provider,
-                    None,
-                    ProviderInvocationOrigin::ApprovalNotification,
-                    None,
-                    None,
-                )
-                .await;
-            if let ActionOutcome::Failed(err) = &result {
-                error!(
-                    error = %err.message,
-                    "approval notification failed, approval is pending but human may not receive the link"
-                );
-            } else {
-                notification_sent = true;
-                info!("approval notification sent via {notify_provider}");
-            }
-        } else {
-            error!(
-                provider = %notify_provider,
-                "notification provider not found, approval is pending but human will not receive the link"
-            );
-        }
+                message,
+                &approve_url,
+                &reject_url,
+                expires_at,
+            )
+            .await;
 
-        // Update the record with notification status
         if notification_sent {
-            let mut updated = record;
-            updated.notification_sent = true;
-            let updated_json = serde_json::to_string(&updated).map_err(|e| {
-                GatewayError::Configuration(format!("failed to serialize approval: {e}"))
-            })?;
-            let updated_encrypted = self.encrypt_state_value(&updated_json)?;
-            self.state
-                .set(&approval_key, &updated_encrypted, ttl)
+            record.notification_sent = true;
+            self.persist_approval_record(&approval_key, &record, ttl)
                 .await?;
         }
 
@@ -449,15 +466,68 @@ impl Gateway {
         result
     }
 
+    /// Re-evaluate rules against an approved action for TOCTOU protection.
+    async fn reevaluate_approval_rules(
+        &self,
+        action: &Action,
+    ) -> Result<RuleVerdict, GatewayError> {
+        let mut eval_ctx = EvalContext::new(action, self.state.as_ref(), &self.environment)
+            .with_now(self.clock.now());
+        if let Some(ref emb) = self.embedding {
+            eval_ctx = eval_ctx.with_embedding(Arc::clone(emb));
+        }
+        if let Some(ref wasm) = self.wasm_runtime {
+            eval_ctx = eval_ctx.with_wasm_runtime(Arc::clone(wasm));
+        }
+        if let Some(tz) = self.default_timezone {
+            eval_ctx = eval_ctx.with_timezone(tz);
+        }
+        let engine = self.rule_snapshot();
+        Ok(engine.evaluate(&eval_ctx).await?)
+    }
+
+    /// Execute the post-approval action according to the re-evaluated verdict.
+    async fn execute_approved_verdict(
+        &self,
+        action: &Action,
+        verdict: &RuleVerdict,
+    ) -> Result<ActionOutcome, GatewayError> {
+        match verdict {
+            RuleVerdict::Suppress(rule) | RuleVerdict::Deny(rule) => {
+                info!(
+                    rule = %rule,
+                    "rules changed since approval, action suppressed on re-evaluation"
+                );
+                Ok(ActionOutcome::Suppressed { rule: rule.clone() })
+            }
+            RuleVerdict::Reroute {
+                rule: _,
+                target_provider,
+            } => self.handle_reroute(action, target_provider, None).await,
+            RuleVerdict::Throttle {
+                rule,
+                max_count,
+                window_seconds,
+            } => {
+                self.handle_throttle(action, rule, *max_count, *window_seconds, None)
+                    .await
+            }
+            RuleVerdict::Modify { rule: _, changes } => {
+                let mut modified = action.clone();
+                json_patch::merge(&mut modified.payload, changes);
+                Ok(self.execute_action(&modified, None).await)
+            }
+            _ => Ok(self.execute_action(action, None).await),
+        }
+    }
+
     /// Inner logic for `execute_approval`, called after the claim is acquired.
-    #[allow(clippy::too_many_lines)]
     async fn execute_approval_inner(
         &self,
         namespace: &str,
         tenant: &str,
         id: &str,
     ) -> Result<ActionOutcome, GatewayError> {
-        // 3. Read the approval record
         let approval_key = StateKey::new(namespace, tenant, KeyKind::Approval, id);
         let raw = self
             .state
@@ -475,42 +545,16 @@ impl Gateway {
             return Err(GatewayError::ApprovalNotFound);
         }
 
-        // 4. TOCTOU: re-evaluate rules against the stored action BEFORE
-        //    committing the approval. The status flip and the compliance intent
-        //    write are ordered *after* this re-eval so that a re-eval failure,
-        //    an intent-write failure, or a status-persist failure all leave the
-        //    record "pending" — and therefore retryable. Flipping the status to
-        //    "approved" first would strand the approval: `execute_approval`
-        //    releases the claim on Err, but a retry would then hit the
-        //    `status != "pending"` guard above and fail as already-decided. A
-        //    transient audit-store outage in compliance mode would otherwise
-        //    permanently brick the approval.
+        // TOCTOU: re-evaluate rules BEFORE committing the approval so any
+        // failure leaves the record "pending" and retryable.
         let action = &record.action;
-        let mut eval_ctx = EvalContext::new(action, self.state.as_ref(), &self.environment)
-            .with_now(self.clock.now());
-        if let Some(ref emb) = self.embedding {
-            eval_ctx = eval_ctx.with_embedding(Arc::clone(emb));
-        }
-        if let Some(ref wasm) = self.wasm_runtime {
-            eval_ctx = eval_ctx.with_wasm_runtime(Arc::clone(wasm));
-        }
-        if let Some(tz) = self.default_timezone {
-            eval_ctx = eval_ctx.with_timezone(tz);
-        }
-        let engine = self.rule_snapshot();
-        let verdict = engine.evaluate(&eval_ctx).await?;
-
-        // Suppress/Deny refuse execution; every other verdict runs the provider.
+        let verdict = self.reevaluate_approval_rules(action).await?;
         let will_execute = !matches!(&verdict, RuleVerdict::Suppress(_) | RuleVerdict::Deny(_));
 
         let dispatched_at = self.clock.now();
         let exec_start = self.clock.monotonic();
 
-        // Compliance fail-closed: durably record the INTENT to run this approved
-        // action *before* the provider side effect, mirroring single dispatch
-        // (step 3f) and chain steps. If it cannot be persisted we abort — nothing
-        // executes, so there is no unaudited side effect. Written before the
-        // status flip (below) so a failure here keeps the approval retryable.
+        // Compliance fail-closed: durably record INTENT before execution.
         if will_execute
             && self.sync_audit_writes()
             && let Some(ref audit) = self.audit
@@ -531,18 +575,11 @@ impl Gateway {
             }
         }
 
-        // 5. Commit the approval: flip status -> approved and persist. Only now,
-        //    once the intent is durable, so an audit-store outage cannot strand
-        //    the approval in an unretryable "approved" state.
+        // Commit the approval: flip status -> approved and persist.
         let mut updated = record.clone();
         updated.status = "approved".to_string();
         updated.decided_at = Some(self.clock.now());
-        let updated_json = serde_json::to_string(&updated).map_err(|e| {
-            GatewayError::Configuration(format!("failed to serialize approval: {e}"))
-        })?;
-        let updated_encrypted = self.encrypt_state_value(&updated_json)?;
-        self.state
-            .set(&approval_key, &updated_encrypted, None)
+        self.persist_approval_record(&approval_key, &updated, None)
             .await?;
 
         self.emit_stream_event(StreamEvent {
@@ -558,41 +595,8 @@ impl Gateway {
             action_id: Some(record.action.id.to_string()),
         });
 
-        let outcome = match &verdict {
-            // Rules now suppress/deny => refuse execution
-            RuleVerdict::Suppress(rule) | RuleVerdict::Deny(rule) => {
-                info!(
-                    rule = %rule,
-                    "rules changed since approval, action suppressed on re-evaluation"
-                );
-                ActionOutcome::Suppressed { rule: rule.clone() }
-            }
-            // Other verdicts (reroute, throttle, modify) => apply them
-            RuleVerdict::Reroute {
-                rule: _,
-                target_provider,
-            } => self.handle_reroute(action, target_provider, None).await?,
-            RuleVerdict::Throttle {
-                rule,
-                max_count,
-                window_seconds,
-            } => {
-                self.handle_throttle(action, rule, *max_count, *window_seconds, None)
-                    .await?
-            }
-            RuleVerdict::Modify { rule: _, changes } => {
-                let mut modified = action.clone();
-                json_patch::merge(&mut modified.payload, changes);
-                self.execute_action(&modified, None).await
-            }
-            // Allow, RequestApproval (human already approved), dedup, state machine, group => execute
-            _ => self.execute_action(action, None).await,
-        };
+        let outcome = self.execute_approved_verdict(action, &verdict).await?;
 
-        // Durably record the execution OUTCOME. Previously this path emitted no
-        // audit record at all, so an approved — and therefore side-effecting —
-        // action left no trail. Routed through `emit_audit_record` so it is
-        // awaited (durable) in compliance mode and best-effort otherwise.
         if let Some(ref audit) = self.audit {
             let record = build_audit_record(
                 self.clock.now(),

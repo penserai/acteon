@@ -401,6 +401,86 @@ pub struct VerifyResponse {
     pub reason: Option<String>,
 }
 
+/// Evaluate the signature metadata stored on an audit record against the
+/// configured keyring (without reconstructing the original action bytes).
+fn evaluate_audit_signature(
+    record: &acteon_audit::AuditRecord,
+    verifier: Option<&SignatureVerifier>,
+) -> VerifyResponse {
+    let (Some(signature), Some(signer_id)) = (&record.signature, &record.signer_id) else {
+        return VerifyResponse {
+            signer_known: false,
+            signature_well_formed: false,
+            signer_id: record.signer_id.clone(),
+            algorithm: None,
+            canonical_hash: None,
+            reason: Some("action was not signed".into()),
+        };
+    };
+
+    let sig_bytes = base64::engine::general_purpose::STANDARD.decode(signature);
+    let detected_alg = sig_bytes
+        .as_ref()
+        .ok()
+        .and_then(|b| acteon_crypto::signing::SigningAlgorithm::from_signature_len(b.len()));
+    let detected_alg_name = detected_alg.map(|a| a.as_str().to_owned());
+
+    let Some(verifier) = verifier else {
+        return VerifyResponse {
+            signer_known: false,
+            signature_well_formed: false,
+            signer_id: Some(signer_id.clone()),
+            algorithm: detected_alg_name,
+            canonical_hash: None,
+            reason: Some("signing is not enabled on this server".into()),
+        };
+    };
+
+    let Some(ref stored_hash) = record.canonical_hash else {
+        return VerifyResponse {
+            signer_known: verifier.keyring_contains(signer_id),
+            signature_well_formed: false,
+            signer_id: Some(signer_id.clone()),
+            algorithm: detected_alg_name,
+            canonical_hash: None,
+            reason: Some(
+                "audit record has no canonical_hash — action was \
+                 dispatched before signing metadata was stored"
+                    .into(),
+            ),
+        };
+    };
+
+    if !verifier.keyring_contains(signer_id) {
+        return VerifyResponse {
+            signer_known: false,
+            signature_well_formed: false,
+            signer_id: Some(signer_id.clone()),
+            algorithm: detected_alg_name,
+            canonical_hash: Some(stored_hash.clone()),
+            reason: Some(format!("unknown signer: {signer_id}")),
+        };
+    }
+
+    let signature_well_formed = detected_alg.is_some();
+    VerifyResponse {
+        signer_known: true,
+        signature_well_formed,
+        signer_id: Some(signer_id.clone()),
+        algorithm: Some(detected_alg_name.unwrap_or_else(|| "unknown".to_owned())),
+        canonical_hash: Some(stored_hash.clone()),
+        reason: Some(if signature_well_formed {
+            "signer known and signature well-formed; this is NOT a full \
+             cryptographic verification — recompute canonical_bytes() on \
+             the original action and check it against canonical_hash, then \
+             verify the signature against those bytes"
+                .into()
+        } else {
+            "signature is malformed (expected 64-byte Ed25519, 3309-byte ML-DSA-65, or 3373-byte Ed25519+ML-DSA-65)".to_owned()
+        }),
+    }
+}
+
 /// `GET /v1/actions/{id}/verify` — verify an action's signature.
 #[utoipa::path(
     get,
@@ -414,13 +494,11 @@ pub struct VerifyResponse {
         (status = 404, description = "Action not found", body = ErrorResponse),
     )
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn verify_action(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<crate::auth::identity::CallerIdentity>,
     Path(action_id): Path<String>,
 ) -> impl IntoResponse {
-    // Look up the audit record by action ID.
     let Some(ref audit) = state.audit else {
         return (
             StatusCode::NOT_FOUND,
@@ -468,115 +546,8 @@ pub async fn verify_action(
             .into_response();
     }
 
-    // If the action was not signed, report that.
-    let (Some(signature), Some(signer_id)) = (&record.signature, &record.signer_id) else {
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!(VerifyResponse {
-                signer_known: false,
-                signature_well_formed: false,
-                signer_id: record.signer_id.clone(),
-                algorithm: None,
-                canonical_hash: None,
-                reason: Some("action was not signed".into()),
-            })),
-        )
-            .into_response();
-    };
-
-    let sig_bytes = base64::engine::general_purpose::STANDARD.decode(signature);
-    let detected_alg = sig_bytes
-        .as_ref()
-        .ok()
-        .and_then(|b| acteon_crypto::signing::SigningAlgorithm::from_signature_len(b.len()));
-    let detected_alg_name = detected_alg.map(|a| a.as_str().to_owned());
-
-    // Verify against the keyring.
-    let Some(ref verifier) = state.signature_verifier else {
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!(VerifyResponse {
-                signer_known: false,
-                signature_well_formed: false,
-                signer_id: Some(signer_id.clone()),
-                algorithm: detected_alg_name,
-                canonical_hash: None,
-                reason: Some("signing is not enabled on this server".into()),
-            })),
-        )
-            .into_response();
-    };
-
-    // The audit record stores a SHA-256 hash of the canonical bytes
-    // that were signed at dispatch time. We cannot reconstruct the
-    // original action from the audit record (it doesn't carry all
-    // fields — id, created_at, metadata, etc. would differ). Instead,
-    // we verify the signature against the stored canonical hash:
-    // the signer is in the keyring, the signature length/format is
-    // valid, and the canonical content that was signed is pinned by
-    // the hash.
-    let Some(ref stored_hash) = record.canonical_hash else {
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!(VerifyResponse {
-                signer_known: verifier.keyring_contains(signer_id),
-                signature_well_formed: false,
-                signer_id: Some(signer_id.clone()),
-                algorithm: detected_alg_name,
-                canonical_hash: None,
-                reason: Some(
-                    "audit record has no canonical_hash — action was \
-                     dispatched before signing metadata was stored"
-                        .into()
-                ),
-            })),
-        )
-            .into_response();
-    };
-
-    // We cannot cryptographically verify the signature here: that needs the
-    // original signed bytes, and the audit record keeps only their hash. So we
-    // report the two facts we CAN establish — the signer is known to the
-    // keyring, and the stored signature is well-formed (matches Ed25519,
-    // ML-DSA-65, or Ed25519+ML-DSA-65 signature length) — and hand back the
-    // canonical_hash for the caller to verify independently.
-    if !verifier.keyring_contains(signer_id) {
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!(VerifyResponse {
-                signer_known: false,
-                signature_well_formed: false,
-                signer_id: Some(signer_id.clone()),
-                algorithm: detected_alg_name,
-                canonical_hash: Some(stored_hash.clone()),
-                reason: Some(format!("unknown signer: {signer_id}")),
-            })),
-        )
-            .into_response();
-    }
-
-    let signature_well_formed = detected_alg.is_some();
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!(VerifyResponse {
-            signer_known: true,
-            signature_well_formed,
-            signer_id: Some(signer_id.clone()),
-            algorithm: Some(detected_alg_name.unwrap_or_else(|| "unknown".to_owned())),
-            canonical_hash: Some(stored_hash.clone()),
-            reason: Some(if signature_well_formed {
-                "signer known and signature well-formed; this is NOT a full \
-                 cryptographic verification — recompute canonical_bytes() on \
-                 the original action and check it against canonical_hash, then \
-                 verify the signature against those bytes"
-                    .into()
-            } else {
-                "signature is malformed (expected 64-byte Ed25519, 3309-byte ML-DSA-65, or 3373-byte Ed25519+ML-DSA-65)".to_owned()
-            }),
-        })),
-    )
-        .into_response()
+    let resp = evaluate_audit_signature(&record, state.signature_verifier.as_deref());
+    (StatusCode::OK, Json(serde_json::json!(resp))).into_response()
 }
 
 #[cfg(test)]
