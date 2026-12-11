@@ -746,7 +746,7 @@ impl Gateway {
         (step_action, dispatch_preflight_error)
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     async fn enforce_chain_step_quota(
         &self,
         namespace: &str,
@@ -816,40 +816,66 @@ impl Gateway {
             }
         }
         if blocked.is_some() {
-            let now = self.clock.now();
-            chain_state.step_results[step_idx] = Some(StepResult {
-                step_name: step_config.name.clone(),
-                success: false,
-                response_body: None,
-                error: Some("quota exceeded — chain step blocked".to_string()),
-                completed_at: now,
-                attempt: None,
-                started_at: None,
-            });
-            chain_state.status = ChainStatus::Failed;
-            chain_state.updated_at = now;
-            self.persist_chain_state(chain_key, chain_state, self.completed_chain_ttl)
-                .await?;
-            self.cleanup_pending_chain(namespace, tenant, chain_id)
-                .await?;
-            self.metrics.increment_chains_failed();
-            if let Some(ref sr) = chain_state.step_results[step_idx] {
-                self.emit_chain_step_audit(
-                    chain_state,
-                    step_config,
-                    step_idx,
-                    "chain_step_quota_exceeded",
-                    sr,
-                    Duration::ZERO,
-                    None,
-                )
-                .await;
-            }
-            self.emit_chain_terminal_audit(chain_state, "chain_failed")
-                .await;
-            let _ = self.state.delete(step_dedup_key).await;
+            self.fail_chain_on_quota_exceeded(
+                namespace,
+                tenant,
+                chain_id,
+                chain_key,
+                step_dedup_key,
+                step_idx,
+                step_config,
+                chain_state,
+            )
+            .await?;
             return Ok(false);
         }
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_chain_on_quota_exceeded(
+        &self,
+        namespace: &str,
+        tenant: &str,
+        chain_id: &str,
+        chain_key: &StateKey,
+        step_dedup_key: &StateKey,
+        step_idx: usize,
+        step_config: &acteon_core::ChainStepConfig,
+        chain_state: &mut ChainState,
+    ) -> Result<(), GatewayError> {
+        let now = self.clock.now();
+        chain_state.step_results[step_idx] = Some(StepResult {
+            step_name: step_config.name.clone(),
+            success: false,
+            response_body: None,
+            error: Some("quota exceeded — chain step blocked".to_string()),
+            completed_at: now,
+            attempt: None,
+            started_at: None,
+        });
+        chain_state.status = ChainStatus::Failed;
+        chain_state.updated_at = now;
+        self.persist_chain_state(chain_key, chain_state, self.completed_chain_ttl)
+            .await?;
+        self.cleanup_pending_chain(namespace, tenant, chain_id)
+            .await?;
+        self.metrics.increment_chains_failed();
+        if let Some(ref sr) = chain_state.step_results[step_idx] {
+            self.emit_chain_step_audit(
+                chain_state,
+                step_config,
+                step_idx,
+                "chain_step_quota_exceeded",
+                sr,
+                Duration::ZERO,
+                None,
+            )
+            .await;
+        }
+        self.emit_chain_terminal_audit(chain_state, "chain_failed")
+            .await;
+        let _ = self.state.delete(step_dedup_key).await;
+        Ok(())
     }
 }
