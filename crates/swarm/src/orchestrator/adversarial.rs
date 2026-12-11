@@ -26,6 +26,70 @@ pub struct AdversarialContext<'a> {
     pub baseline_score: Option<f64>,
 }
 
+/// Run the independent evaluator against `candidate`, promoting it only if
+/// evaluation passes without regression and all above-threshold challenges are
+/// verified. Returns `Ok(true)` when promoted.
+async fn evaluate_and_promote_candidate(
+    eval_config: &EvalHarnessConfig,
+    candidate: WorkspaceCandidate,
+    rounds: &mut [AdversarialRound],
+    round_result: &mut AdversarialRound,
+    current_score: &mut Option<f64>,
+    severity_threshold: f64,
+) -> Result<bool, SwarmError> {
+    let candidate_path = candidate.path();
+    let pending: Vec<_> = rounds
+        .iter()
+        .flat_map(|round: &AdversarialRound| round.challenges.iter())
+        .chain(round_result.challenges.iter())
+        .cloned()
+        .collect();
+    let evaluation = eval::run_eval_with_challenges(eval_config, &candidate_path, &pending).await;
+    let mut verification_passed = false;
+    match evaluation {
+        Ok(result)
+            if result.passed && current_score.is_none_or(|previous| result.score >= previous) =>
+        {
+            round_result.post_eval_score = Some(result.score);
+            verify_challenges(
+                round_result,
+                &result.verified_challenges,
+                severity_threshold,
+            );
+            for previous in rounds.iter_mut() {
+                verify_challenges(previous, &result.verified_challenges, severity_threshold);
+            }
+            // Only the trusted oracle can mark challenge fixes as resolved.
+            verification_passed = pending
+                .iter()
+                .filter(|c| c.severity_score >= severity_threshold)
+                .all(|c| result.verified_challenges.contains(&c.id));
+            if verification_passed {
+                candidate.promote()?;
+                *current_score = Some(result.score);
+            }
+        }
+        Ok(result) => {
+            round_result.post_eval_score = Some(result.score);
+            tracing::warn!(score = result.score, "candidate rejected by evaluator");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "candidate evaluation failed; original workspace preserved");
+        }
+    }
+    if !verification_passed {
+        // Candidate changes were not promoted; claims cannot survive their artifact.
+        for challenge in &mut round_result.challenges {
+            challenge.resolved = false;
+        }
+        round_result.resolved_count = 0;
+        for previous in rounds.iter_mut() {
+            verify_challenges(previous, &[], severity_threshold);
+        }
+    }
+    Ok(verification_passed)
+}
+
 /// Run the adversarial challenge-recovery loop.
 ///
 /// Each round:
@@ -34,7 +98,6 @@ pub struct AdversarialContext<'a> {
 /// 3. **Recovery phase** — agents address challenges (text analysis or code-writing).
 /// 4. **Eval** — require independent checks and promote only verified candidates.
 /// 5. **Check** — if all challenges are resolved (or below threshold), stop early.
-#[allow(clippy::too_many_lines)]
 pub async fn run_adversarial_loop(
     ctx: &AdversarialContext<'_>,
     run: &mut SwarmRun,
@@ -100,61 +163,15 @@ pub async fn run_adversarial_loop(
             ));
         }
         round_result.pre_eval_score = current_score;
-        let pending: Vec<_> = rounds
-            .iter()
-            .flat_map(|round: &AdversarialRound| round.challenges.iter())
-            .chain(round_result.challenges.iter())
-            .cloned()
-            .collect();
-        let evaluation =
-            eval::run_eval_with_challenges(eval_config, &candidate_path, &pending).await;
-        verification_passed = false;
-        match evaluation {
-            Ok(result)
-                if result.passed
-                    && current_score.is_none_or(|previous| result.score >= previous) =>
-            {
-                round_result.post_eval_score = Some(result.score);
-                verify_challenges(
-                    &mut round_result,
-                    &result.verified_challenges,
-                    adv.severity_threshold,
-                );
-                for previous in &mut rounds {
-                    verify_challenges(
-                        previous,
-                        &result.verified_challenges,
-                        adv.severity_threshold,
-                    );
-                }
-                // Only the trusted oracle can mark challenge fixes as resolved.
-                verification_passed = pending
-                    .iter()
-                    .filter(|c| c.severity_score >= adv.severity_threshold)
-                    .all(|c| result.verified_challenges.contains(&c.id));
-                if verification_passed {
-                    candidate.promote()?;
-                    current_score = Some(result.score);
-                }
-            }
-            Ok(result) => {
-                round_result.post_eval_score = Some(result.score);
-                tracing::warn!(score = result.score, "candidate rejected by evaluator");
-            }
-            Err(error) => {
-                tracing::warn!(%error, "candidate evaluation failed; original workspace preserved");
-            }
-        }
-        if !verification_passed {
-            // Candidate changes were not promoted; claims cannot survive their artifact.
-            for challenge in &mut round_result.challenges {
-                challenge.resolved = false;
-            }
-            round_result.resolved_count = 0;
-            for previous in &mut rounds {
-                verify_challenges(previous, &[], adv.severity_threshold);
-            }
-        }
+        verification_passed = evaluate_and_promote_candidate(
+            eval_config,
+            candidate,
+            &mut rounds,
+            &mut round_result,
+            &mut current_score,
+            adv.severity_threshold,
+        )
+        .await?;
         rounds.push(round_result);
         if verification_passed {
             break;
@@ -162,7 +179,6 @@ pub async fn run_adversarial_loop(
     }
     run.metrics.challenges_resolved = rounds.iter().map(|r| r.resolved_count as u64).sum();
 
-    // Update final eval score in metrics.
     if let Some(score) = current_score {
         run.metrics.eval_final_score = Some(score);
     }
