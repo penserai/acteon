@@ -124,7 +124,111 @@ impl TimelineService {
         );
         result
     }
-    #[allow(clippy::too_many_lines)]
+    fn classify_change_disposition(
+        head: Option<&Head>,
+        change: &TimelineChange,
+        content_hash: &str,
+        now: chrono::DateTime<Utc>,
+        rejection: bool,
+    ) -> Result<ChangeDisposition> {
+        let base = if let Some(h) = head {
+            if change.revision == h.revision {
+                if content_hash != h.digest {
+                    return Err(Error::Conflict);
+                }
+                return Ok(ChangeDisposition::Duplicate);
+            } else if change.revision < h.revision {
+                ChangeDisposition::Stale
+            } else if h.terminal || h.expires_at <= now {
+                ChangeDisposition::Terminal
+            } else {
+                ChangeDisposition::Applied
+            }
+        } else {
+            ChangeDisposition::Applied
+        };
+        Ok(if rejection && base == ChangeDisposition::Applied {
+            ChangeDisposition::Quarantined
+        } else {
+            base
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_next_head(
+        head: Option<Head>,
+        scope: &TimelineScope,
+        change: &TimelineChange,
+        content_hash: &str,
+        raw: &serde_json::Value,
+        transport: Option<&serde_json::Value>,
+        disposition: ChangeDisposition,
+        now: chrono::DateTime<Utc>,
+        (timeline_ttl, ledger_ttl, archive_ttl): (u64, u64, u64),
+    ) -> Result<(Head, String)> {
+        let first = head.as_ref().map_or(now, |h| h.first_ingested_at);
+        let expires_at = head
+            .as_ref()
+            .map_or(add_seconds(first, timeline_ttl)?, |h| h.expires_at);
+        let event = change.after.clone().map(|event| TimelineEvent {
+            scope: scope.clone(),
+            source: change.source.clone(),
+            event_id: change.event_id.clone(),
+            revision: change.revision,
+            first_ingested_at: first,
+            updated_at: now,
+            expires_at,
+            event,
+        });
+        let projection = (disposition == ChangeDisposition::Applied).then(|| Projection {
+            scope: scope.clone(),
+            source: change.source.clone(),
+            event_id: change.event_id.clone(),
+            revision: change.revision,
+            expires_at,
+            event,
+        });
+        let entry_id = uuid::Uuid::new_v4().to_string();
+        let entry = LedgerEntry {
+            id: entry_id.clone(),
+            scope: scope.clone(),
+            received_at: now,
+            retain_until: add_seconds(now, ledger_ttl)?,
+            archive_until: add_seconds(now, archive_ttl)?,
+            change: change.clone(),
+            raw: raw.clone(),
+            transport: transport.cloned(),
+            disposition,
+            projection,
+        };
+        if serde_json::to_vec(&entry)?.len() > 2 * 1024 * 1024 {
+            return Err(Error::Invalid(
+                "CDC record including transport metadata exceeds 2 MiB".into(),
+            ));
+        }
+        let mut next = head.unwrap_or(Head {
+            revision: 0,
+            digest: String::new(),
+            first_ingested_at: first,
+            expires_at,
+            terminal: false,
+            pending: None,
+        });
+        if matches!(
+            disposition,
+            ChangeDisposition::Applied | ChangeDisposition::Quarantined
+        ) {
+            next.revision = change.revision;
+            content_hash.clone_into(&mut next.digest);
+            next.terminal = matches!(
+                change.operation,
+                ChangeOperation::Delete | ChangeOperation::Rejected
+            );
+        }
+        next.pending = Some(entry);
+        Ok((next, entry_id))
+    }
+
     async fn ingest_inner(
         &self,
         scope: &TimelineScope,
@@ -156,92 +260,33 @@ impl TimelineService {
                 continue;
             }
             let now = Utc::now();
-            let disposition = if let Some(h) = &head {
-                if change.revision == h.revision {
-                    if content_hash != h.digest {
-                        return Err(Error::Conflict);
-                    }
-                    return Ok(ChangeReceipt {
-                        change_id: change.change_id,
-                        revision: change.revision,
-                        disposition: ChangeDisposition::Duplicate,
-                    });
-                } else if change.revision < h.revision {
-                    ChangeDisposition::Stale
-                } else if h.terminal || h.expires_at <= now {
-                    ChangeDisposition::Terminal
-                } else {
-                    ChangeDisposition::Applied
-                }
-            } else {
-                ChangeDisposition::Applied
-            };
-            let disposition = if rejection && disposition == ChangeDisposition::Applied {
-                ChangeDisposition::Quarantined
-            } else {
-                disposition
-            };
-            let (timeline_ttl, ledger_ttl, archive_ttl) = self.retention(scope).await?;
-            let first = head.as_ref().map_or(now, |h| h.first_ingested_at);
-            let expires_at = head
-                .as_ref()
-                .map_or(add_seconds(first, timeline_ttl)?, |h| h.expires_at);
-            let event = change.after.clone().map(|event| TimelineEvent {
-                scope: scope.clone(),
-                source: change.source.clone(),
-                event_id: change.event_id.clone(),
-                revision: change.revision,
-                first_ingested_at: first,
-                updated_at: now,
-                expires_at,
-                event,
-            });
-            let projection = (disposition == ChangeDisposition::Applied).then(|| Projection {
-                scope: scope.clone(),
-                source: change.source.clone(),
-                event_id: change.event_id.clone(),
-                revision: change.revision,
-                expires_at,
-                event,
-            });
-            let entry = LedgerEntry {
-                id: uuid::Uuid::new_v4().to_string(),
-                scope: scope.clone(),
-                received_at: now,
-                retain_until: add_seconds(now, ledger_ttl)?,
-                archive_until: add_seconds(now, archive_ttl)?,
-                change: change.clone(),
-                raw: raw.clone(),
-                transport: transport.clone(),
-                disposition,
-                projection,
-            };
-            if serde_json::to_vec(&entry)?.len() > 2 * 1024 * 1024 {
-                return Err(Error::Invalid(
-                    "CDC record including transport metadata exceeds 2 MiB".into(),
-                ));
+            let disposition = Self::classify_change_disposition(
+                head.as_ref(),
+                &change,
+                &content_hash,
+                now,
+                rejection,
+            )?;
+            if disposition == ChangeDisposition::Duplicate {
+                return Ok(ChangeReceipt {
+                    change_id: change.change_id,
+                    revision: change.revision,
+                    disposition,
+                });
             }
-            let mut next = head.unwrap_or(Head {
-                revision: 0,
-                digest: String::new(),
-                first_ingested_at: first,
-                expires_at,
-                terminal: false,
-                pending: None,
-            });
-            if matches!(
+            let ttls = self.retention(scope).await?;
+            let (next, entry_id) = Self::build_next_head(
+                head,
+                scope,
+                &change,
+                &content_hash,
+                &raw,
+                transport.as_ref(),
                 disposition,
-                ChangeDisposition::Applied | ChangeDisposition::Quarantined
-            ) {
-                next.revision = change.revision;
-                next.digest.clone_from(&content_hash);
-                next.terminal = matches!(
-                    change.operation,
-                    ChangeOperation::Delete | ChangeOperation::Rejected
-                );
-            }
-            let pending_key = Self::pending_key(&entry.scope, &entry.id);
-            next.pending = Some(entry);
+                now,
+                ttls,
+            )?;
+            let pending_key = Self::pending_key(scope, &entry_id);
             // Persist discoverable work before admission. Recovery can complete an
             // interrupted reservation; CAS prevents a losing candidate changing the head.
             self.state
