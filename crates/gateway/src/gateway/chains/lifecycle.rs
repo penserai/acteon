@@ -241,10 +241,81 @@ impl Gateway {
         .await;
     }
 
+    fn build_chain_step_audit_details(
+        chain_state: &ChainState,
+        step_config: &ChainStepConfig,
+        step_idx: usize,
+        step_result: &StepResult,
+        parent_step_name: Option<&str>,
+    ) -> (serde_json::Value, String, String) {
+        let mut outcome_details = serde_json::json!({
+            "step_name": step_config.name,
+            "step_index": step_idx,
+            "total_steps": chain_state.total_steps,
+        });
+        if let Some(ref body) = step_result.response_body {
+            outcome_details["response_body"] = body.clone();
+        }
+        if let Some(ref err) = step_result.error {
+            outcome_details["error"] = serde_json::Value::String(err.clone());
+        }
+
+        // --- Gap 1 & 4: Parallel sub-step identification ---
+        if let Some(parent_name) = parent_step_name {
+            outcome_details["is_parallel_sub_step"] = serde_json::Value::Bool(true);
+            outcome_details["parent_step_name"] = serde_json::Value::String(parent_name.to_owned());
+            outcome_details["parent_step_index"] = serde_json::json!(step_idx);
+        }
+
+        // --- Gap 2, 4, 5: Parallel parent step identification ---
+        // Use "parallel" as provider and step name as action_type, include
+        // the join policy, and embed per-sub-step result summary.
+        let (provider, action_type) = match step_config.kind() {
+            StepKind::Parallel(group) => {
+                outcome_details["is_parallel_step"] = serde_json::Value::Bool(true);
+                let policy_str = match group.join {
+                    acteon_core::chain::ParallelJoinPolicy::All => "all",
+                    acteon_core::chain::ParallelJoinPolicy::Any => "any",
+                };
+                outcome_details["parallel_join_policy"] =
+                    serde_json::Value::String(policy_str.to_owned());
+
+                // Embed sub-step result summary for self-contained auditing.
+                let sub_results: serde_json::Value = chain_state
+                    .parallel_sub_results
+                    .iter()
+                    .map(|(name, sr)| {
+                        let mut v = serde_json::json!({
+                            "step_name": name,
+                            "success": sr.success,
+                            "completed_at": sr.completed_at.to_rfc3339(),
+                        });
+                        if let Some(ref err) = sr.error {
+                            v["error"] = serde_json::Value::String(err.clone());
+                        }
+                        v
+                    })
+                    .collect();
+                outcome_details["parallel_sub_step_results"] = sub_results;
+                ("parallel".to_owned(), step_config.name.clone())
+            }
+            StepKind::Dispatch(dispatch) => {
+                outcome_details["is_dispatch_step"] = serde_json::Value::Bool(true);
+                outcome_details["dispatch_provider"] =
+                    serde_json::Value::String(dispatch.provider.clone());
+                ("dispatch".to_owned(), dispatch.action_type.clone())
+            }
+            _ => (
+                step_config.provider.clone(),
+                step_config.action_type.clone(),
+            ),
+        };
+        (outcome_details, provider, action_type)
+    }
+
     /// Inner implementation shared by [`emit_chain_step_audit`] and
     /// [`emit_parallel_step_audit`].
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines)]
     async fn emit_chain_step_audit_inner(
         &self,
         chain_state: &ChainState,
@@ -256,130 +327,75 @@ impl Gateway {
         step_payload: Option<&serde_json::Value>,
         parent_step_name: Option<&str>,
     ) {
-        if let Some(ref audit) = self.audit {
-            let mut outcome_details = serde_json::json!({
-                "step_name": step_config.name,
-                "step_index": step_idx,
-                "total_steps": chain_state.total_steps,
-            });
-            if let Some(ref body) = step_result.response_body {
-                outcome_details["response_body"] = body.clone();
-            }
-            if let Some(ref err) = step_result.error {
-                outcome_details["error"] = serde_json::Value::String(err.clone());
-            }
+        let Some(ref audit) = self.audit else {
+            return;
+        };
+        let (outcome_details, provider, action_type) = Self::build_chain_step_audit_details(
+            chain_state,
+            step_config,
+            step_idx,
+            step_result,
+            parent_step_name,
+        );
 
-            // --- Gap 1 & 4: Parallel sub-step identification ---
-            if let Some(parent_name) = parent_step_name {
-                outcome_details["is_parallel_sub_step"] = serde_json::Value::Bool(true);
-                outcome_details["parent_step_name"] =
-                    serde_json::Value::String(parent_name.to_owned());
-                outcome_details["parent_step_index"] = serde_json::json!(step_idx);
-            }
+        #[allow(clippy::cast_possible_truncation)]
+        let dispatched_at = step_result.completed_at
+            - chrono::Duration::milliseconds(step_duration.as_millis() as i64);
 
-            // --- Gap 2, 4, 5: Parallel parent step identification ---
-            // Use "parallel" as provider and step name as action_type, include
-            // the join policy, and embed per-sub-step result summary.
-            let (provider, action_type) = match step_config.kind() {
-                StepKind::Parallel(group) => {
-                    outcome_details["is_parallel_step"] = serde_json::Value::Bool(true);
-                    let policy_str = match group.join {
-                        acteon_core::chain::ParallelJoinPolicy::All => "all",
-                        acteon_core::chain::ParallelJoinPolicy::Any => "any",
-                    };
-                    outcome_details["parallel_join_policy"] =
-                        serde_json::Value::String(policy_str.to_owned());
+        #[allow(clippy::cast_possible_wrap)]
+        let expires_at = self
+            .effective_audit_ttl(&chain_state.namespace, &chain_state.tenant)
+            .await
+            .map(|secs| dispatched_at + chrono::Duration::seconds(secs as i64));
 
-                    // Embed sub-step result summary for self-contained auditing.
-                    let sub_results: serde_json::Value = chain_state
-                        .parallel_sub_results
-                        .iter()
-                        .map(|(name, sr)| {
-                            let mut v = serde_json::json!({
-                                "step_name": name,
-                                "success": sr.success,
-                                "completed_at": sr.completed_at.to_rfc3339(),
-                            });
-                            if let Some(ref err) = sr.error {
-                                v["error"] = serde_json::Value::String(err.clone());
-                            }
-                            v
-                        })
-                        .collect();
-                    outcome_details["parallel_sub_step_results"] = sub_results;
-                    ("parallel".to_owned(), step_config.name.clone())
-                }
-                StepKind::Dispatch(dispatch) => {
-                    outcome_details["is_dispatch_step"] = serde_json::Value::Bool(true);
-                    outcome_details["dispatch_provider"] =
-                        serde_json::Value::String(dispatch.provider.clone());
-                    ("dispatch".to_owned(), dispatch.action_type.clone())
-                }
-                _ => (
-                    step_config.provider.clone(),
-                    step_config.action_type.clone(),
-                ),
-            };
+        let action_payload = if self.audit_store_payload {
+            step_payload.cloned()
+        } else {
+            None
+        };
 
-            #[allow(clippy::cast_possible_truncation)]
-            let dispatched_at = step_result.completed_at
-                - chrono::Duration::milliseconds(step_duration.as_millis() as i64);
+        let record = AuditRecord {
+            id: uuid::Uuid::now_v7().to_string(),
+            action_id: chain_state.origin_action.id.to_string(),
+            chain_id: Some(chain_state.chain_id.clone()),
+            namespace: chain_state.namespace.clone(),
+            tenant: chain_state.tenant.clone(),
+            provider,
+            action_type,
+            verdict: "chain".to_owned(),
+            matched_rule: None,
+            outcome: outcome.to_owned(),
+            action_payload,
+            verdict_details: serde_json::json!({}),
+            outcome_details,
+            metadata: enrich_audit_metadata(&chain_state.origin_action),
+            dispatched_at,
+            completed_at: step_result.completed_at,
+            duration_ms: u64::try_from(step_duration.as_millis()).unwrap_or(u64::MAX),
+            expires_at,
+            caller_id: chain_state
+                .caller
+                .as_ref()
+                .map(|c| c.id.clone())
+                .unwrap_or_default(),
+            auth_method: chain_state
+                .caller
+                .as_ref()
+                .map(|c| c.auth_method.clone())
+                .unwrap_or_default(),
+            record_hash: None,
+            previous_hash: None,
+            sequence_number: None,
+            attachment_metadata: Vec::new(),
+            signature: None,
+            signer_id: None,
+            kid: None,
+            canonical_hash: None,
+        };
 
-            #[allow(clippy::cast_possible_wrap)]
-            let expires_at = self
-                .effective_audit_ttl(&chain_state.namespace, &chain_state.tenant)
-                .await
-                .map(|secs| dispatched_at + chrono::Duration::seconds(secs as i64));
-
-            let action_payload = if self.audit_store_payload {
-                step_payload.cloned()
-            } else {
-                None
-            };
-
-            let record = AuditRecord {
-                id: uuid::Uuid::now_v7().to_string(),
-                action_id: chain_state.origin_action.id.to_string(),
-                chain_id: Some(chain_state.chain_id.clone()),
-                namespace: chain_state.namespace.clone(),
-                tenant: chain_state.tenant.clone(),
-                provider,
-                action_type,
-                verdict: "chain".to_owned(),
-                matched_rule: None,
-                outcome: outcome.to_owned(),
-                action_payload,
-                verdict_details: serde_json::json!({}),
-                outcome_details,
-                metadata: enrich_audit_metadata(&chain_state.origin_action),
-                dispatched_at,
-                completed_at: step_result.completed_at,
-                duration_ms: u64::try_from(step_duration.as_millis()).unwrap_or(u64::MAX),
-                expires_at,
-                caller_id: chain_state
-                    .caller
-                    .as_ref()
-                    .map(|c| c.id.clone())
-                    .unwrap_or_default(),
-                auth_method: chain_state
-                    .caller
-                    .as_ref()
-                    .map(|c| c.auth_method.clone())
-                    .unwrap_or_default(),
-                record_hash: None,
-                previous_hash: None,
-                sequence_number: None,
-                attachment_metadata: Vec::new(),
-                signature: None,
-                signer_id: None,
-                kid: None,
-                canonical_hash: None,
-            };
-
-            // Route through `emit_audit_record` so compliance mode
-            // (`sync_audit_writes`) makes this durable instead of best-effort.
-            self.emit_audit_record(audit, record).await;
-        }
+        // Route through `emit_audit_record` so compliance mode
+        // (`sync_audit_writes`) makes this durable instead of best-effort.
+        self.emit_audit_record(audit, record).await;
     }
 
     /// Emit a terminal summary audit record for a chain lifecycle event.
