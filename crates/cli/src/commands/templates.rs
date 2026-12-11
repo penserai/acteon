@@ -117,7 +117,6 @@ fn parse_json_data(input: &str) -> anyhow::Result<serde_json::Value> {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn run(
     ops: &OpsClient,
     args: &TemplatesArgs,
@@ -128,65 +127,8 @@ pub async fn run(
             limit,
             offset,
             cursor,
-        } => {
-            let resp = ops
-                .list_templates_page(&acteon_ops::acteon_client::TemplateQuery {
-                    limit: Some(*limit),
-                    offset: Some(*offset),
-                    cursor: cursor.clone(),
-                })
-                .await?;
-            match format {
-                OutputFormat::Json => {
-                    info!("{}", serde_json::to_string_pretty(&resp)?);
-                }
-                OutputFormat::Text => {
-                    info!(
-                        count = resp.count,
-                        examined = resp.examined,
-                        index_migration = resp.index_migration,
-                        "Templates page"
-                    );
-                    if let Some(cursor) = &resp.next_cursor {
-                        info!(cursor = %cursor, "Continue with --cursor, preserving --limit and --offset");
-                    }
-                    for t in &resp.templates {
-                        let desc = t.description.as_deref().unwrap_or("");
-                        info!(
-                            id = %&t.id[..8.min(t.id.len())],
-                            name = %t.name,
-                            namespace = %t.namespace,
-                            tenant = %t.tenant,
-                            description = %desc,
-                            "Template"
-                        );
-                    }
-                }
-            }
-        }
-        TemplatesCommand::Get { id } => {
-            let resp = ops.get_template(id).await?;
-            match resp {
-                Some(t) => match format {
-                    OutputFormat::Json => {
-                        info!("{}", serde_json::to_string_pretty(&t)?);
-                    }
-                    OutputFormat::Text => {
-                        info!(id = %t.id, "Template details");
-                        info!(name = %t.name, "  Name");
-                        info!(namespace = %t.namespace, "  Namespace");
-                        info!(tenant = %t.tenant, "  Tenant");
-                        if let Some(ref desc) = t.description {
-                            info!(description = %desc, "  Desc");
-                        }
-                        info!(content = %t.content, "  Content");
-                    }
-                },
-                None => {
-                    warn!(id = %id, "Template not found");
-                }
-            }
-        }
+        } => run_list(ops, *limit, *offset, cursor.clone(), format).await?,
+        TemplatesCommand::Get { id } => run_get(ops, id, format).await?,
         TemplatesCommand::Create { data } => {
             let value = parse_json_data(data)?;
             let req: CreateTemplateRequest = serde_json::from_value(value)?;
@@ -235,6 +177,75 @@ pub async fn run(
                     }
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+async fn run_list(
+    ops: &OpsClient,
+    limit: usize,
+    offset: usize,
+    cursor: Option<String>,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let resp = ops
+        .list_templates_page(&acteon_ops::acteon_client::TemplateQuery {
+            limit: Some(limit),
+            offset: Some(offset),
+            cursor,
+        })
+        .await?;
+    match format {
+        OutputFormat::Json => {
+            info!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        OutputFormat::Text => {
+            info!(
+                count = resp.count,
+                examined = resp.examined,
+                index_migration = resp.index_migration,
+                "Templates page"
+            );
+            if let Some(cursor) = &resp.next_cursor {
+                info!(cursor = %cursor, "Continue with --cursor, preserving --limit and --offset");
+            }
+            for t in &resp.templates {
+                let desc = t.description.as_deref().unwrap_or("");
+                info!(
+                    id = %&t.id[..8.min(t.id.len())],
+                    name = %t.name,
+                    namespace = %t.namespace,
+                    tenant = %t.tenant,
+                    description = %desc,
+                    "Template"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_get(ops: &OpsClient, id: &str, format: &OutputFormat) -> anyhow::Result<()> {
+    let resp = ops.get_template(id).await?;
+    match resp {
+        Some(t) => match format {
+            OutputFormat::Json => {
+                info!("{}", serde_json::to_string_pretty(&t)?);
+            }
+            OutputFormat::Text => {
+                info!(id = %t.id, "Template details");
+                info!(name = %t.name, "  Name");
+                info!(namespace = %t.namespace, "  Namespace");
+                info!(tenant = %t.tenant, "  Tenant");
+                if let Some(ref desc) = t.description {
+                    info!(description = %desc, "  Desc");
+                }
+                info!(content = %t.content, "  Content");
+            }
+        },
+        None => {
+            warn!(id = %id, "Template not found");
         }
     }
     Ok(())
