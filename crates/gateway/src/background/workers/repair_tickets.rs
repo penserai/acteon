@@ -11,7 +11,6 @@ use crate::{Gateway, GatewayError, execution::recovery::CHAIN_REPAIR_QUEUE};
 impl BackgroundProcessor {
     /// Rotate through scope hints, retaining each scope's opaque pending cursor.
     /// The work budget is shared across scopes; metadata has its own bounded scan.
-    #[allow(clippy::too_many_lines)] // One fair turn coordinates catalog, scope, and ticket fences.
     pub(crate) async fn process_chain_repair_tickets(&mut self) -> Result<(), GatewayError> {
         let Some(gateway) = self.gateway.clone() else {
             return Ok(());
@@ -57,19 +56,14 @@ impl BackgroundProcessor {
                     continue;
                 }
             };
-            let progress = self
-                .chain_recovery
-                .work_by_scope
-                .entry(scope.clone())
-                .or_default();
             let duration = deadline.saturating_duration_since(tokio::time::Instant::now());
             if duration.is_zero() {
                 break;
             }
-            let turn = process_scope(
+            let turn = run_repair_scope_turn(
                 &gateway,
                 &scope,
-                progress,
+                &mut self.chain_recovery.work_by_scope,
                 ScanBudget {
                     // One page is one tenant quantum. The catalog cursor then
                     // advances before any scope can consume another quantum,
@@ -79,6 +73,7 @@ impl BackgroundProcessor {
                     page_size: budget.page_size,
                     max_duration: duration,
                 },
+                deadline,
                 &self.shutdown,
             )
             .await?;
@@ -88,22 +83,9 @@ impl BackgroundProcessor {
             if let Some(error) = turn.error {
                 first_error.get_or_insert(error);
             }
-            let counts = turn.counts;
-            records_left = records_left.saturating_sub(counts.records.max(counts.examined));
-            pages_left = pages_left.saturating_sub(counts.pages);
-            tracing::debug!(worker = "chain_pending_repair", namespace = %scope.namespace, tenant = %scope.tenant,
-                records = counts.records, examined = counts.examined, pages = counts.pages,
-                backend_requests = counts.backend_requests, exhausted = ?counts.exhausted,
-                complete = counts.traversal_complete, backlog_remaining = !counts.traversal_complete,
-                max_lag_ms = turn.max_lag_ms, "pending repair scope turn");
-            if counts.traversal_complete
-                && !self.shutdown.is_cancelled()
-                && tokio::time::Instant::now() < deadline
-                && let Err(error) =
-                    retire_scope(&gateway, &scope, &mut self.chain_recovery.work_by_scope).await
-            {
-                first_error.get_or_insert(error);
-            }
+            records_left =
+                records_left.saturating_sub(turn.counts.records.max(turn.counts.examined));
+            pages_left = pages_left.saturating_sub(turn.counts.pages);
         }
         log_turn(
             scopes,
@@ -136,6 +118,41 @@ struct ScopeTurn {
     acknowledged: usize,
     max_lag_ms: i64,
     error: Option<GatewayError>,
+}
+
+async fn run_repair_scope_turn(
+    gateway: &Gateway,
+    scope: &RepairScope,
+    work_by_scope: &mut std::collections::BTreeMap<RepairScope, ScanProgress>,
+    budget: ScanBudget,
+    deadline: tokio::time::Instant,
+    stop: &CancellationToken,
+) -> Result<ScopeTurn, GatewayError> {
+    let progress = work_by_scope.entry(scope.clone()).or_default();
+    let mut turn = process_scope(gateway, scope, progress, budget, stop).await?;
+    let counts = turn.counts;
+    tracing::debug!(
+        worker = "chain_pending_repair",
+        namespace = %scope.namespace,
+        tenant = %scope.tenant,
+        records = counts.records,
+        examined = counts.examined,
+        pages = counts.pages,
+        backend_requests = counts.backend_requests,
+        exhausted = ?counts.exhausted,
+        complete = counts.traversal_complete,
+        backlog_remaining = !counts.traversal_complete,
+        max_lag_ms = turn.max_lag_ms,
+        "pending repair scope turn"
+    );
+    if counts.traversal_complete
+        && !stop.is_cancelled()
+        && tokio::time::Instant::now() < deadline
+        && let Err(error) = retire_scope(gateway, scope, work_by_scope).await
+    {
+        turn.error.get_or_insert(error);
+    }
+    Ok(turn)
 }
 
 async fn retire_scope(

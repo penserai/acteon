@@ -248,7 +248,7 @@ impl AuthorityCoordinator {
         )
         .await
     }
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     async fn change_delegation(
         &self,
         change_id: &str,
@@ -297,32 +297,19 @@ impl AuthorityCoordinator {
                 }
                 return Ok(old.clone());
             }
-            if current.as_ref().map_or(0, |(g, _)| g.revision) != expected_revision {
-                return Err(CoordinationError::Conflict);
-            }
-            if current.as_ref().is_some_and(|(_, revoked)| *revoked) {
-                return Err(CoordinationError::Restricted);
-            }
-            if let Some(grant) = proposal {
-                if grant.limits.deadline_ms <= now
-                    || !ceiling.covers(grant)
-                    || current
-                        .as_ref()
-                        .is_some_and(|(g, _)| !same_binding(g, grant))
-                {
-                    return Err(CoordinationError::Restricted);
-                }
-            } else if !current.as_ref().is_some_and(|(g, _)| ceiling.covers(g)) {
-                return Err(CoordinationError::Restricted);
-            }
-            if state.record_count()
-                >= state.limits.max_records
-                    - if proposal.is_some() {
-                        CONTROL_RECORD_RESERVE
-                    } else {
-                        0
-                    }
-            {
+            validate_delegation_proposal(
+                proposal,
+                current.as_ref(),
+                ceiling,
+                expected_revision,
+                now,
+            )?;
+            let (reserve_records, reserve_bytes) = if proposal.is_some() {
+                (CONTROL_RECORD_RESERVE, CONTROL_BYTE_RESERVE)
+            } else {
+                (0, 0)
+            };
+            if state.record_count() >= state.limits.max_records - reserve_records {
                 return Err(CoordinationError::Capacity);
             }
             state.generation = state
@@ -337,14 +324,7 @@ impl AuthorityCoordinator {
                 pending: true,
             };
             state.changes.insert(change_id.into(), event.clone());
-            if Self::encode(&state)?.len()
-                > state.limits.max_bytes
-                    - if proposal.is_some() {
-                        CONTROL_BYTE_RESERVE
-                    } else {
-                        0
-                    }
-            {
+            if Self::encode(&state)?.len() > state.limits.max_bytes - reserve_bytes {
                 return Err(CoordinationError::Capacity);
             }
             if self.commit(&state, version).await? {
@@ -353,6 +333,32 @@ impl AuthorityCoordinator {
         }
         Err(CoordinationError::Contention)
     }
+}
+
+fn validate_delegation_proposal(
+    proposal: Option<&DelegationGrant>,
+    current: Option<&(DelegationGrant, bool)>,
+    ceiling: &DelegationIssuanceCeiling,
+    expected_revision: u64,
+    now: i64,
+) -> Result<(), CoordinationError> {
+    if current.map_or(0, |(g, _)| g.revision) != expected_revision {
+        return Err(CoordinationError::Conflict);
+    }
+    if current.is_some_and(|(_, revoked)| *revoked) {
+        return Err(CoordinationError::Restricted);
+    }
+    if let Some(grant) = proposal {
+        if grant.limits.deadline_ms <= now
+            || !ceiling.covers(grant)
+            || current.is_some_and(|(g, _)| !same_binding(g, grant))
+        {
+            return Err(CoordinationError::Restricted);
+        }
+    } else if !current.is_some_and(|(g, _)| ceiling.covers(g)) {
+        return Err(CoordinationError::Restricted);
+    }
+    Ok(())
 }
 fn same_binding(a: &DelegationGrant, b: &DelegationGrant) -> bool {
     a.source == b.source
