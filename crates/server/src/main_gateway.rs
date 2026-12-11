@@ -271,7 +271,103 @@ where
     })
 }
 
-#[allow(clippy::too_many_lines)]
+fn build_chain_step_from_toml(
+    chain_name: &str,
+    step_toml: &acteon_server::config::ChainStepConfigToml,
+) -> Result<ChainStepConfig, Box<dyn std::error::Error>> {
+    if step_toml.dispatch.is_some() {
+        let mut conflicts = Vec::new();
+        if step_toml.provider.is_some() {
+            conflicts.push("provider");
+        }
+        if step_toml.action_type.is_some() {
+            conflicts.push("action_type");
+        }
+        if step_toml.sub_chain.is_some() {
+            conflicts.push("sub_chain");
+        }
+        if step_toml.parallel.is_some() {
+            conflicts.push("parallel");
+        }
+        if !conflicts.is_empty() {
+            return Err(format!(
+                "chain '{chain_name}' step '{}' sets dispatch with {}; step kinds are mutually exclusive",
+                step_toml.name,
+                conflicts.join(", ")
+            )
+            .into());
+        }
+    }
+    let mut step = if let Some(ref dispatch) = step_toml.dispatch {
+        ChainStepConfig::new_dispatch(
+            &step_toml.name,
+            DispatchStepConfig {
+                provider: dispatch.provider.clone(),
+                action_type: dispatch.action_type.clone(),
+                dedup_key: dispatch.dedup_key.clone(),
+                inherit_metadata: dispatch.inherit_metadata,
+            },
+            step_toml.payload_template.clone(),
+        )
+    } else if let Some(ref sub_chain_name) = step_toml.sub_chain {
+        ChainStepConfig::new_sub_chain(&step_toml.name, sub_chain_name)
+    } else {
+        ChainStepConfig::new(
+            &step_toml.name,
+            step_toml.provider.as_deref().unwrap_or(""),
+            step_toml.action_type.as_deref().unwrap_or(""),
+            step_toml.payload_template.clone(),
+        )
+    };
+    if let Some(ref policy) = step_toml.on_failure {
+        let step_policy = match policy.as_str() {
+            "skip" => StepFailurePolicy::Skip,
+            "dlq" => StepFailurePolicy::Dlq,
+            _ => StepFailurePolicy::Abort,
+        };
+        step = step.with_on_failure(step_policy);
+    }
+    if let Some(delay) = step_toml.delay_seconds {
+        step = step.with_delay(delay);
+    }
+    if let Some(ref retry_toml) = step_toml.retry {
+        use acteon_core::chain::{RetryBackoffStrategy, RetryPolicy};
+        let strategy = match retry_toml.strategy.as_deref() {
+            Some("linear") => RetryBackoffStrategy::Linear,
+            Some("exponential") => RetryBackoffStrategy::Exponential,
+            _ => RetryBackoffStrategy::Fixed,
+        };
+        step = step.with_retry(RetryPolicy {
+            max_retries: retry_toml.max_retries,
+            backoff_ms: retry_toml.backoff_ms.unwrap_or(1000),
+            strategy,
+            jitter_ms: retry_toml.jitter_ms,
+        });
+    }
+    for branch_toml in &step_toml.branches {
+        let operator = match branch_toml.operator.as_str() {
+            "neq" => BranchOperator::Neq,
+            "contains" => BranchOperator::Contains,
+            "exists" => BranchOperator::Exists,
+            "gt" => BranchOperator::Gt,
+            "lt" => BranchOperator::Lt,
+            "gte" => BranchOperator::Gte,
+            "lte" => BranchOperator::Lte,
+            _ => BranchOperator::Eq,
+        };
+        step = step.with_branch(BranchCondition::new(
+            &branch_toml.field,
+            operator,
+            branch_toml.value.clone(),
+            &branch_toml.target,
+        ));
+    }
+    if let Some(ref default_next) = step_toml.default_next {
+        step = step.with_default_next(default_next);
+    }
+    Ok(step)
+}
+
 fn wire_chain_definitions(
     mut builder: GatewayBuilder,
     config: &ActeonConfig,
@@ -292,97 +388,7 @@ fn wire_chain_definitions(
             });
         }
         for step_toml in &chain_toml.steps {
-            if step_toml.dispatch.is_some() {
-                let mut conflicts = Vec::new();
-                if step_toml.provider.is_some() {
-                    conflicts.push("provider");
-                }
-                if step_toml.action_type.is_some() {
-                    conflicts.push("action_type");
-                }
-                if step_toml.sub_chain.is_some() {
-                    conflicts.push("sub_chain");
-                }
-                if step_toml.parallel.is_some() {
-                    conflicts.push("parallel");
-                }
-                if !conflicts.is_empty() {
-                    return Err(format!(
-                        "chain '{}' step '{}' sets dispatch with {}; step kinds are mutually exclusive",
-                        chain_toml.name,
-                        step_toml.name,
-                        conflicts.join(", ")
-                    )
-                    .into());
-                }
-            }
-            let mut step = if let Some(ref dispatch) = step_toml.dispatch {
-                ChainStepConfig::new_dispatch(
-                    &step_toml.name,
-                    DispatchStepConfig {
-                        provider: dispatch.provider.clone(),
-                        action_type: dispatch.action_type.clone(),
-                        dedup_key: dispatch.dedup_key.clone(),
-                        inherit_metadata: dispatch.inherit_metadata,
-                    },
-                    step_toml.payload_template.clone(),
-                )
-            } else if let Some(ref sub_chain_name) = step_toml.sub_chain {
-                ChainStepConfig::new_sub_chain(&step_toml.name, sub_chain_name)
-            } else {
-                ChainStepConfig::new(
-                    &step_toml.name,
-                    step_toml.provider.as_deref().unwrap_or(""),
-                    step_toml.action_type.as_deref().unwrap_or(""),
-                    step_toml.payload_template.clone(),
-                )
-            };
-            if let Some(ref policy) = step_toml.on_failure {
-                let step_policy = match policy.as_str() {
-                    "skip" => StepFailurePolicy::Skip,
-                    "dlq" => StepFailurePolicy::Dlq,
-                    _ => StepFailurePolicy::Abort,
-                };
-                step = step.with_on_failure(step_policy);
-            }
-            if let Some(delay) = step_toml.delay_seconds {
-                step = step.with_delay(delay);
-            }
-            if let Some(ref retry_toml) = step_toml.retry {
-                use acteon_core::chain::{RetryBackoffStrategy, RetryPolicy};
-                let strategy = match retry_toml.strategy.as_deref() {
-                    Some("linear") => RetryBackoffStrategy::Linear,
-                    Some("exponential") => RetryBackoffStrategy::Exponential,
-                    _ => RetryBackoffStrategy::Fixed,
-                };
-                step = step.with_retry(RetryPolicy {
-                    max_retries: retry_toml.max_retries,
-                    backoff_ms: retry_toml.backoff_ms.unwrap_or(1000),
-                    strategy,
-                    jitter_ms: retry_toml.jitter_ms,
-                });
-            }
-            for branch_toml in &step_toml.branches {
-                let operator = match branch_toml.operator.as_str() {
-                    "neq" => BranchOperator::Neq,
-                    "contains" => BranchOperator::Contains,
-                    "exists" => BranchOperator::Exists,
-                    "gt" => BranchOperator::Gt,
-                    "lt" => BranchOperator::Lt,
-                    "gte" => BranchOperator::Gte,
-                    "lte" => BranchOperator::Lte,
-                    _ => BranchOperator::Eq,
-                };
-                step = step.with_branch(BranchCondition::new(
-                    &branch_toml.field,
-                    operator,
-                    branch_toml.value.clone(),
-                    &branch_toml.target,
-                ));
-            }
-            if let Some(ref default_next) = step_toml.default_next {
-                step = step.with_default_next(default_next);
-            }
+            let step = build_chain_step_from_toml(&chain_toml.name, step_toml)?;
             chain_config = chain_config.with_step(step);
         }
         builder = builder.chain(chain_config);

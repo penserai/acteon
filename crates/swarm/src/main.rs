@@ -299,22 +299,23 @@ fn cmd_plan_approve(path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
-async fn cmd_run(config: &SwarmConfig, args: RunArgs) -> Result<()> {
-    let mut plan = if let Some(ref plan_path) = args.plan {
+async fn load_or_gather_approved_plan(
+    config: &SwarmConfig,
+    args: &RunArgs,
+) -> Result<Option<acteon_swarm::types::plan::SwarmPlan>> {
+    let plan = if let Some(ref plan_path) = args.plan {
         let content = std::fs::read_to_string(plan_path)?;
         serde_json::from_str(&content)?
     } else if let Some(ref prompt) = args.prompt {
-        let plan = gather_plan(config, prompt).await?;
+        let mut plan = gather_plan(config, prompt).await?;
         if args.auto_approve {
-            let mut p = plan;
-            p.approved_at = Some(Utc::now());
-            p
+            plan.approved_at = Some(Utc::now());
+            plan
         } else {
             info!("plan gathered — approve with: acteon-swarm plan approve");
             let json = serde_json::to_string_pretty(&plan)?;
             std::fs::write("plan.json", json)?;
-            return Ok(());
+            return Ok(None);
         }
     } else {
         anyhow::bail!("provide --plan or --prompt");
@@ -323,9 +324,10 @@ async fn cmd_run(config: &SwarmConfig, args: RunArgs) -> Result<()> {
     if !plan.is_approved() {
         anyhow::bail!("plan is not approved. Run: acteon-swarm plan approve");
     }
+    Ok(Some(plan))
+}
 
-    // Apply CLI overrides to adversarial config.
-    let mut config = config.clone();
+fn apply_run_cli_overrides(config: &mut SwarmConfig, args: &RunArgs) -> Result<()> {
     if args.adversarial {
         config.adversarial.enabled = true;
     }
@@ -353,6 +355,17 @@ async fn cmd_run(config: &SwarmConfig, args: RunArgs) -> Result<()> {
             other => anyhow::bail!("unknown recovery mode: {other} (expected 'fix' or 'analyze')"),
         };
     }
+    Ok(())
+}
+
+async fn cmd_run(config: &SwarmConfig, args: RunArgs) -> Result<()> {
+    let Some(mut plan) = load_or_gather_approved_plan(config, &args).await? else {
+        return Ok(());
+    };
+
+    // Apply CLI overrides to adversarial config.
+    let mut config = config.clone();
+    apply_run_cli_overrides(&mut config, &args)?;
 
     let roles = RoleRegistry::with_config(config.defaults.engine, &config.roles);
     validate_plan(&plan, &roles.names())?;

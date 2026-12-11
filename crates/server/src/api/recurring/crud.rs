@@ -23,7 +23,6 @@ use super::{
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn create_recurring(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -32,9 +31,6 @@ pub async fn create_recurring(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
-    let gw = state.gateway.as_ref();
-    let state_store = gw.state_store();
-    let enc = gw.payload_encryptor();
 
     // Validate cron, timezone, and minimum interval.
     let validated = match validate_cron_input(&req.cron_expression, req.timezone.as_deref()) {
@@ -73,62 +69,8 @@ pub async fn create_recurring(
         last_execution_id: None,
     };
 
-    let json = match serde_json::to_string(&recurring) {
-        Ok(j) => j,
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("serialization failed: {e}"),
-            );
-        }
-    };
-    let encoded = if let Some(e) = enc {
-        match e.encrypt_str(&json) {
-            Ok(enc_str) => enc_str,
-            Err(err) => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("encryption failed: {err}"),
-                );
-            }
-        }
-    } else {
-        json
-    };
-
-    // Atomically enforce per-tenant limit, persist definition, and index pending.
-    let max_actions = state.config.background.max_recurring_actions_per_tenant;
-    let next_ms = first_execution.map(|dt| dt.timestamp_millis());
-    match acteon_state::create_recurring_atomic(
-        state_store.as_ref(),
-        &recurring.namespace,
-        &recurring.tenant,
-        &recurring.id,
-        &encoded,
-        next_ms,
-        max_actions,
-    )
-    .await
-    {
-        Ok(acteon_state::CreateRecurringOutcome::Created) => {}
-        Ok(acteon_state::CreateRecurringOutcome::LimitReached) => {
-            return error_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                &format!("recurring action limit reached for tenant ({max_actions})"),
-            );
-        }
-        Ok(acteon_state::CreateRecurringOutcome::Conflict) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                "concurrent recurring action mutation; retry request",
-            );
-        }
-        Err(e) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("failed to persist recurring action: {e}"),
-            );
-        }
+    if let Err(resp) = persist_new_recurring(&state, &recurring, first_execution).await {
+        return *resp;
     }
 
     // Record audit event.
@@ -149,6 +91,62 @@ pub async fn create_recurring(
         })),
     )
         .into_response()
+}
+
+async fn persist_new_recurring(
+    state: &AppState,
+    recurring: &RecurringAction,
+    first_execution: Option<chrono::DateTime<Utc>>,
+) -> Result<(), Box<axum::response::Response>> {
+    let gw = state.gateway.as_ref();
+    let state_store = gw.state_store();
+    let enc = gw.payload_encryptor();
+
+    let json = serde_json::to_string(recurring).map_err(|e| {
+        Box::new(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("serialization failed: {e}"),
+        ))
+    })?;
+    let encoded = if let Some(e) = enc {
+        e.encrypt_str(&json).map_err(|err| {
+            Box::new(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("encryption failed: {err}"),
+            ))
+        })?
+    } else {
+        json
+    };
+
+    // Atomically enforce per-tenant limit, persist definition, and index pending.
+    let max_actions = state.config.background.max_recurring_actions_per_tenant;
+    let next_ms = first_execution.map(|dt| dt.timestamp_millis());
+    match acteon_state::create_recurring_atomic(
+        state_store.as_ref(),
+        &recurring.namespace,
+        &recurring.tenant,
+        &recurring.id,
+        &encoded,
+        next_ms,
+        max_actions,
+    )
+    .await
+    {
+        Ok(acteon_state::CreateRecurringOutcome::Created) => Ok(()),
+        Ok(acteon_state::CreateRecurringOutcome::LimitReached) => Err(Box::new(error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("recurring action limit reached for tenant ({max_actions})"),
+        ))),
+        Ok(acteon_state::CreateRecurringOutcome::Conflict) => Err(Box::new(error_response(
+            StatusCode::CONFLICT,
+            "concurrent recurring action mutation; retry request",
+        ))),
+        Err(e) => Err(Box::new(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("failed to persist recurring action: {e}"),
+        ))),
+    }
 }
 
 /// `GET /v1/recurring` -- list recurring actions.
