@@ -344,14 +344,11 @@ async fn run_recovery_agents(
     Ok(summaries.join("\n"))
 }
 
-/// Spawn a single recovery agent for one challenge. Returns a `RESOLVED:` or `UNRESOLVED:` line.
-#[allow(clippy::too_many_lines)]
-async fn spawn_single_recovery_agent(
+fn build_recovery_prompt_and_subtask(
     ctx: &AdversarialContext<'_>,
     challenge: &AdversarialChallenge,
-    run: &mut SwarmRun,
-    round: usize,
-) -> String {
+    allowed_tools: &[String],
+) -> (String, SwarmSubtask) {
     let adv = &ctx.config.adversarial;
     let fix_hint = challenge
         .suggested_fix
@@ -383,15 +380,6 @@ async fn spawn_single_recovery_agent(
         desc = challenge.description,
     );
 
-    let allowed_tools = vec![
-        "Read".into(),
-        "Write".into(),
-        "Edit".into(),
-        "Bash".into(),
-        "Glob".into(),
-        "Grep".into(),
-    ];
-
     let subtask = SwarmSubtask {
         id: format!("recovery-{}", challenge.id),
         name: format!("Fix: {}", challenge.id),
@@ -400,9 +388,31 @@ async fn spawn_single_recovery_agent(
             "Fix this issue in the codebase: {}\n\nSuggested approach: {fix_hint}",
             challenge.description
         ),
-        allowed_tools: Some(allowed_tools.clone()),
+        allowed_tools: Some(allowed_tools.to_vec()),
         timeout_seconds: adv.recovery_timeout_seconds,
     };
+
+    (system_prompt, subtask)
+}
+
+/// Spawn a single recovery agent for one challenge. Returns a `RESOLVED:` or `UNRESOLVED:` line.
+async fn spawn_single_recovery_agent(
+    ctx: &AdversarialContext<'_>,
+    challenge: &AdversarialChallenge,
+    run: &mut SwarmRun,
+    round: usize,
+) -> String {
+    let adv = &ctx.config.adversarial;
+    let allowed_tools = vec![
+        "Read".into(),
+        "Write".into(),
+        "Edit".into(),
+        "Bash".into(),
+        "Glob".into(),
+        "Grep".into(),
+    ];
+    let (system_prompt, subtask) =
+        build_recovery_prompt_and_subtask(ctx, challenge, &allowed_tools);
 
     let session = AgentSession {
         id: Uuid::new_v4().to_string(),

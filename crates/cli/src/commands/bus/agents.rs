@@ -83,93 +83,22 @@ pub enum AgentsCommand {
     },
 }
 
-#[allow(clippy::too_many_lines)]
 pub async fn run(ops: &OpsClient, args: &AgentsArgs, format: &OutputFormat) -> anyhow::Result<()> {
     match &args.command {
         AgentsCommand::List { capability, status } => {
-            let filter = BusAgentFilter {
-                capability: capability.clone(),
-                status: status.clone(),
-                // CLI surface doesn't expose admin-state filtering
-                // yet — add a flag in a follow-up if operator
-                // workflows need it.
-                admin_state: None,
-            };
-            let resp = ops.client().list_bus_agents(&filter).await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
-                OutputFormat::Text => {
-                    info!(count = resp.count, "Bus agents");
-                    for a in &resp.agents {
-                        info!(
-                            agent_id = %a.agent_id,
-                            namespace = %a.namespace,
-                            tenant = %a.tenant,
-                            status = %a.status,
-                            inbox = %a.inbox_topic,
-                            capabilities = ?a.capabilities,
-                            "Agent"
-                        );
-                    }
-                }
-            }
+            run_list(ops, capability.clone(), status.clone(), format).await
         }
         AgentsCommand::Get { agent_id } => {
             let a = ops.client().get_bus_agent(agent_id).await?;
             info!("{}", serde_json::to_string_pretty(&a)?);
+            Ok(())
         }
-        AgentsCommand::Register {
-            agent_id,
-
-            display_name,
-            capabilities,
-            inbox_topic,
-            heartbeat_ttl_ms,
-            labels,
-        } => {
-            let req = RegisterBusAgent {
-                agent_id: agent_id.clone(),
-
-                display_name: display_name.clone(),
-                capabilities: capabilities.clone(),
-                inbox_topic: inbox_topic.clone(),
-                heartbeat_ttl_ms: *heartbeat_ttl_ms,
-                labels: labels.iter().cloned().collect::<HashMap<_, _>>(),
-            };
-            let a = ops.client().register_bus_agent(&req).await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&a)?),
-                OutputFormat::Text => info!(
-                    agent_id = %a.agent_id,
-                    inbox = %a.inbox_topic,
-                    "Agent registered"
-                ),
-            }
-        }
-        AgentsCommand::Update {
-            agent_id,
-            display_name,
-            capabilities,
-            heartbeat_ttl_ms,
-            labels,
-        } => {
-            let req = UpdateBusAgent {
-                display_name: display_name.clone(),
-                capabilities: capabilities.clone(),
-                heartbeat_ttl_ms: *heartbeat_ttl_ms,
-                labels: labels
-                    .as_ref()
-                    .map(|kvs| kvs.iter().cloned().collect::<HashMap<_, _>>()),
-            };
-            let a = ops.client().update_bus_agent(agent_id, &req).await?;
-            match format {
-                OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&a)?),
-                OutputFormat::Text => info!(agent_id = %a.agent_id, "Agent updated"),
-            }
-        }
+        AgentsCommand::Register { .. } => run_register(ops, &args.command, format).await,
+        AgentsCommand::Update { .. } => run_update(ops, &args.command, format).await,
         AgentsCommand::Delete { agent_id } => {
             ops.client().delete_bus_agent(agent_id).await?;
             info!(agent_id = %agent_id, "Agent deleted");
+            Ok(())
         }
         AgentsCommand::Heartbeat { agent_id } => {
             let h = ops.client().heartbeat_bus_agent(agent_id).await?;
@@ -182,6 +111,7 @@ pub async fn run(ops: &OpsClient, args: &AgentsArgs, format: &OutputFormat) -> a
                     "Heartbeat recorded"
                 ),
             }
+            Ok(())
         }
         AgentsCommand::Send {
             agent_id,
@@ -204,7 +134,109 @@ pub async fn run(ops: &OpsClient, args: &AgentsArgs, format: &OutputFormat) -> a
                     "Message sent"
                 ),
             }
+            Ok(())
         }
+    }
+}
+
+async fn run_list(
+    ops: &OpsClient,
+    capability: Option<String>,
+    status: Option<String>,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let filter = BusAgentFilter {
+        capability,
+        status,
+        // CLI surface doesn't expose admin-state filtering
+        // yet — add a flag in a follow-up if operator
+        // workflows need it.
+        admin_state: None,
+    };
+    let resp = ops.client().list_bus_agents(&filter).await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&resp)?),
+        OutputFormat::Text => {
+            info!(count = resp.count, "Bus agents");
+            for a in &resp.agents {
+                info!(
+                    agent_id = %a.agent_id,
+                    namespace = %a.namespace,
+                    tenant = %a.tenant,
+                    status = %a.status,
+                    inbox = %a.inbox_topic,
+                    capabilities = ?a.capabilities,
+                    "Agent"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_register(
+    ops: &OpsClient,
+    command: &AgentsCommand,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let AgentsCommand::Register {
+        agent_id,
+        display_name,
+        capabilities,
+        inbox_topic,
+        heartbeat_ttl_ms,
+        labels,
+    } = command
+    else {
+        unreachable!();
+    };
+    let req = RegisterBusAgent {
+        agent_id: agent_id.clone(),
+        display_name: display_name.clone(),
+        capabilities: capabilities.clone(),
+        inbox_topic: inbox_topic.clone(),
+        heartbeat_ttl_ms: *heartbeat_ttl_ms,
+        labels: labels.iter().cloned().collect::<HashMap<_, _>>(),
+    };
+    let a = ops.client().register_bus_agent(&req).await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&a)?),
+        OutputFormat::Text => info!(
+            agent_id = %a.agent_id,
+            inbox = %a.inbox_topic,
+            "Agent registered"
+        ),
+    }
+    Ok(())
+}
+
+async fn run_update(
+    ops: &OpsClient,
+    command: &AgentsCommand,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
+    let AgentsCommand::Update {
+        agent_id,
+        display_name,
+        capabilities,
+        heartbeat_ttl_ms,
+        labels,
+    } = command
+    else {
+        unreachable!();
+    };
+    let req = UpdateBusAgent {
+        display_name: display_name.clone(),
+        capabilities: capabilities.clone(),
+        heartbeat_ttl_ms: *heartbeat_ttl_ms,
+        labels: labels
+            .as_ref()
+            .map(|kvs| kvs.iter().cloned().collect::<HashMap<_, _>>()),
+    };
+    let a = ops.client().update_bus_agent(agent_id, &req).await?;
+    match format {
+        OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&a)?),
+        OutputFormat::Text => info!(agent_id = %a.agent_id, "Agent updated"),
     }
     Ok(())
 }
