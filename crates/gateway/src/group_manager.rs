@@ -172,7 +172,7 @@ impl GroupManager {
     /// The `max_group_size` cap is enforced by
     /// [`EventGroup::add_event`], which drops the oldest event when
     /// the group is at capacity.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_to_group(
         &self,
         action: &Action,
@@ -237,36 +237,16 @@ impl GroupManager {
                 group.add_event_at(grouped_event, self.clock.now());
                 group.clone()
             } else {
-                // New group. Record timing params + scope from the
-                // action so future transitions / restarts don't need
-                // to re-plumb them.
-                let group_id = Uuid::new_v4().to_string();
-                #[allow(clippy::cast_possible_wrap)]
-                let notify_at =
-                    self.clock.now() + chrono::Duration::seconds(group_wait_seconds as i64);
-                let mut group =
-                    EventGroup::new_at(&group_id, &group_key, notify_at, self.clock.now())
-                        .with_timing(
-                            group_wait_seconds,
-                            group_interval_seconds,
-                            repeat_interval_seconds,
-                            max_group_size,
-                        )
-                        .with_scope(action.namespace.as_str(), action.tenant.as_str());
-
-                // Capture trace context from the first event in the group
-                group.trace_context.clone_from(&action.trace_context);
-
-                // Extract common labels from action metadata
-                let mut labels = HashMap::new();
-                for field in group_by {
-                    if let Some(value) = extract_field_value(action, field) {
-                        labels.insert(field.clone(), value);
-                    }
-                }
-                group = group.with_labels(labels);
-                group.add_event_at(grouped_event, self.clock.now());
-
+                let group = self.build_new_group(
+                    action,
+                    &group_key,
+                    group_by,
+                    group_wait_seconds,
+                    group_interval_seconds,
+                    repeat_interval_seconds,
+                    max_group_size,
+                    grouped_event,
+                );
                 let snapshot = group.clone();
                 groups.insert(group_key.clone(), group);
                 snapshot
@@ -296,6 +276,48 @@ impl GroupManager {
             .await?;
 
         Ok((group_id, group_key, group_size, notify_at))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_new_group(
+        &self,
+        action: &Action,
+        group_key: &str,
+        group_by: &[String],
+        group_wait_seconds: u64,
+        group_interval_seconds: u64,
+        repeat_interval_seconds: Option<u64>,
+        max_group_size: usize,
+        grouped_event: GroupedEvent,
+    ) -> EventGroup {
+        // New group. Record timing params + scope from the
+        // action so future transitions / restarts don't need
+        // to re-plumb them.
+        let group_id = Uuid::new_v4().to_string();
+        #[allow(clippy::cast_possible_wrap)]
+        let notify_at = self.clock.now() + chrono::Duration::seconds(group_wait_seconds as i64);
+        let mut group = EventGroup::new_at(&group_id, group_key, notify_at, self.clock.now())
+            .with_timing(
+                group_wait_seconds,
+                group_interval_seconds,
+                repeat_interval_seconds,
+                max_group_size,
+            )
+            .with_scope(action.namespace.as_str(), action.tenant.as_str());
+
+        // Capture trace context from the first event in the group
+        group.trace_context.clone_from(&action.trace_context);
+
+        // Extract common labels from action metadata
+        let mut labels = HashMap::new();
+        for field in group_by {
+            if let Some(value) = extract_field_value(action, field) {
+                labels.insert(field.clone(), value);
+            }
+        }
+        group = group.with_labels(labels);
+        group.add_event_at(grouped_event, self.clock.now());
+        group
     }
 
     /// Rebuild the in-memory cache from the state store.
