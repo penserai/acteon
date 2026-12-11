@@ -246,7 +246,6 @@ async fn scan_pending_index_rows_page(
 /// The eventual approve handler picks up the row, re-stamps the
 /// envelope headers, and produces to Kafka.
 #[cfg(feature = "bus")]
-#[allow(clippy::too_many_lines)]
 pub(super) async fn park_tool_call_for_approval(
     state: &AppState,
     namespace: &str,
@@ -256,28 +255,68 @@ pub(super) async fn park_tool_call_for_approval(
     reason: Option<String>,
     ttl_ms: Option<u64>,
 ) -> axum::response::Response {
+    let correlation_token = envelope.call_id.clone();
+    let approval = match build_and_validate_tool_call_approval(
+        namespace,
+        tenant,
+        &conv.conversation_id,
+        envelope,
+        reason,
+        ttl_ms,
+    ) {
+        Ok(approval) => approval,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = persist_parked_approval(state, &approval).await {
+        return resp;
+    }
+    (
+        StatusCode::ACCEPTED,
+        Json(BusApprovalParkedReceipt {
+            approval_id: approval.approval_id,
+            namespace: approval.namespace,
+            tenant: approval.tenant,
+            conversation_id: conv.conversation_id.clone(),
+            correlation_token,
+            status: acteon_core::BusApprovalStatus::Pending,
+            created_at: approval.created_at,
+            expires_at: approval.expires_at,
+        }),
+    )
+        .into_response()
+}
+
+#[cfg(feature = "bus")]
+fn build_and_validate_tool_call_approval(
+    namespace: &str,
+    tenant: &str,
+    conversation_id: &str,
+    envelope: acteon_core::ToolCall,
+    reason: Option<String>,
+    ttl_ms: Option<u64>,
+) -> Result<acteon_core::BusApproval, axum::response::Response> {
     let ttl_ms = ttl_ms.unwrap_or(acteon_core::DEFAULT_APPROVAL_TTL_MS);
     if let Err(e) = acteon_core::validate_approval_ttl(ttl_ms) {
-        return (
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
                 error: e.to_string(),
             }),
         )
-            .into_response();
+            .into_response());
     }
     let approval_id = uuid::Uuid::now_v7().to_string();
     let now = Utc::now();
     let expires_at =
         now + chrono::Duration::milliseconds(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
     let approval = acteon_core::BusApproval {
-        approval_id: approval_id.clone(),
+        approval_id,
         namespace: namespace.to_string(),
         tenant: tenant.to_string(),
         kind: acteon_core::PauseKind::OperatorApproval,
-        conversation_id: Some(conv.conversation_id.clone()),
+        conversation_id: Some(conversation_id.to_string()),
         reason,
-        envelope: Some(acteon_core::BusApprovalEnvelope::ToolCall(envelope.clone())),
+        envelope: Some(acteon_core::BusApprovalEnvelope::ToolCall(envelope)),
         task_id: None,
         task_resolution: None,
         authorization_requirement: None,
@@ -294,36 +333,39 @@ pub(super) async fn park_tool_call_for_approval(
         delivery_error: None,
         labels: HashMap::new(),
     };
-    if let Err(e) = approval.validate() {
-        return (
+    approval.validate().map_err(|e| {
+        (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
                 error: e.to_string(),
             }),
         )
-            .into_response();
-    }
-    let raw = match serde_json::to_string(&approval) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response();
-        }
-    };
-    let store: std::sync::Arc<dyn acteon_state::StateStore> = {
-        let gw = state.gateway.as_ref();
-        gw.state_store().clone()
-    };
+            .into_response()
+    })?;
+    Ok(approval)
+}
+
+#[cfg(feature = "bus")]
+async fn persist_parked_approval(
+    state: &AppState,
+    approval: &acteon_core::BusApproval,
+) -> Result<(), axum::response::Response> {
+    let raw = serde_json::to_string(approval).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response()
+    })?;
+    let store: std::sync::Arc<dyn acteon_state::StateStore> =
+        state.gateway.as_ref().state_store().clone();
     let key = StateKey::new(
-        namespace.to_string(),
-        tenant.to_string(),
+        approval.namespace.clone(),
+        approval.tenant.clone(),
         KeyKind::BusApproval,
-        &approval_id,
+        &approval.approval_id,
     );
     // `check_and_set` rather than `set` so a duplicate UUID (vanishingly
     // unlikely with v7 but the contract is "do not silently
@@ -332,22 +374,22 @@ pub(super) async fn park_tool_call_for_approval(
     match store.check_and_set(&key, &raw, None).await {
         Ok(true) => {}
         Ok(false) => {
-            return (
+            return Err((
                 StatusCode::CONFLICT,
                 Json(ErrorResponse {
                     error: format!("approval id collision at {}", key.canonical()),
                 }),
             )
-                .into_response();
+                .into_response());
         }
         Err(e) => {
-            return (
+            return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
                     error: e.to_string(),
                 }),
             )
-                .into_response();
+                .into_response());
         }
     }
     // Phase 10: write the pending-index entry so listings filtered
@@ -355,27 +397,21 @@ pub(super) async fn park_tool_call_for_approval(
     // approval log. Index drift on best-effort write failure is
     // bounded — the operator can still fall back to a `status=`-less
     // list to find rows the index missed.
-    if let Err(e) = write_pending_index(&store, namespace, tenant, &approval_id).await {
+    if let Err(e) = write_pending_index(
+        &store,
+        &approval.namespace,
+        &approval.tenant,
+        &approval.approval_id,
+    )
+    .await
+    {
         tracing::warn!(
-            approval_id = %approval_id,
+            approval_id = %approval.approval_id,
             error = %e,
             "failed to write pending-approvals index entry; row exists but won't appear in pending-only listings",
         );
     }
-    (
-        StatusCode::ACCEPTED,
-        Json(BusApprovalParkedReceipt {
-            approval_id,
-            namespace: namespace.to_string(),
-            tenant: tenant.to_string(),
-            conversation_id: conv.conversation_id.clone(),
-            correlation_token: envelope.call_id,
-            status: acteon_core::BusApprovalStatus::Pending,
-            created_at: now,
-            expires_at,
-        }),
-    )
-        .into_response()
+    Ok(())
 }
 
 #[utoipa::path(

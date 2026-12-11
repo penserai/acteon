@@ -158,7 +158,6 @@ fn v1_stream_rpc_error(id: Value, error: &A2aError) -> Response {
         .into_response()
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) async fn handle_v1_streaming_rpc(
     state: &AppState,
     engine: &TaskEngine,
@@ -221,48 +220,11 @@ pub(super) async fn handle_v1_streaming_rpc(
     let gateway = state.gateway.as_ref();
     let rx = gateway.stream_tx().subscribe();
 
-    let (task, close_on_interrupt) = match method {
-        "SendStreamingMessage" => {
-            if let Err(error) = v1_return_immediately(&params) {
-                return v1_stream_rpc_error(request_id, &error);
-            }
-            match method_send_v1_immediate(Some(state), engine, scope, params, actor).await {
-                Ok(task) => (task, true),
-                Err(error) => return v1_stream_rpc_error(request_id, &error),
-            }
-        }
-        "SubscribeToTask" => {
-            let parsed = match serde_json::from_value::<V1SubscribeParams>(params) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    return v1_stream_rpc_error(
-                        request_id,
-                        &A2aError::invalid_params(format!("invalid params: {error}")),
-                    );
-                }
-            };
-            if let Err(error) = validate_v1_tenant(parsed.tenant.as_deref(), scope) {
-                return v1_stream_rpc_error(request_id, &error);
-            }
-            match engine.get_task(scope, &parsed.id).await {
-                Ok(Some(task)) if task.status.state.is_terminal() => {
-                    return v1_stream_rpc_error(
-                        request_id,
-                        &A2aError::new(
-                            UNSUPPORTED_OPERATION,
-                            "a terminal task cannot be subscribed to",
-                        ),
-                    );
-                }
-                Ok(Some(task)) => (task, false),
-                Ok(None) => {
-                    return v1_stream_rpc_error(request_id, &A2aError::task_not_found(&parsed.id));
-                }
-                Err(error) => return v1_stream_rpc_error(request_id, &error.into()),
-            }
-        }
-        _ => unreachable!("non-streaming method entered streaming dispatcher"),
-    };
+    let (task, close_on_interrupt) =
+        match resolve_v1_stream_task(state, engine, scope, method, params, actor).await {
+            Ok(pair) => pair,
+            Err(error) => return v1_stream_rpc_error(request_id, &error),
+        };
 
     let initial_task = match project_v1_task(&task) {
         Ok(task) => task,
@@ -289,4 +251,35 @@ pub(super) async fn handle_v1_streaming_rpc(
         ),
     )
         .into_response()
+}
+
+async fn resolve_v1_stream_task(
+    state: &AppState,
+    engine: &TaskEngine,
+    scope: &TaskScope,
+    method: &str,
+    params: Value,
+    actor: &str,
+) -> Result<(acteon_core::Task, bool), A2aError> {
+    match method {
+        "SendStreamingMessage" => {
+            v1_return_immediately(&params)?;
+            let task = method_send_v1_immediate(Some(state), engine, scope, params, actor).await?;
+            Ok((task, true))
+        }
+        "SubscribeToTask" => {
+            let parsed = serde_json::from_value::<V1SubscribeParams>(params)
+                .map_err(|error| A2aError::invalid_params(format!("invalid params: {error}")))?;
+            validate_v1_tenant(parsed.tenant.as_deref(), scope)?;
+            match engine.get_task(scope, &parsed.id).await? {
+                Some(task) if task.status.state.is_terminal() => Err(A2aError::new(
+                    UNSUPPORTED_OPERATION,
+                    "a terminal task cannot be subscribed to",
+                )),
+                Some(task) => Ok((task, false)),
+                None => Err(A2aError::task_not_found(&parsed.id)),
+            }
+        }
+        _ => unreachable!("non-streaming method entered streaming dispatcher"),
+    }
 }
