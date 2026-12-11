@@ -701,8 +701,183 @@ impl Gateway {
         .await
     }
 
+    async fn apply_workflow_complete(
+        &self,
+        exec: &mut WorkflowExecution,
+        namespace: &str,
+        tenant: &str,
+        execution_id: &str,
+        result: serde_json::Value,
+        close_version: &mut Option<u64>,
+    ) -> Result<Vec<FollowUp>, GatewayError> {
+        exec.status = WorkflowStatus::Completed;
+        exec.close_pending = true;
+        exec.result = Some(result.clone());
+        exec.awaiting = None;
+        exec.updated_at = self.clock.now();
+        self.persist_workflow(exec).await?;
+        *close_version = exec.state_version;
+        self.append_execution_history(
+            namespace,
+            tenant,
+            execution_id,
+            ExecutionEventType::ExecutionCompleted,
+            None,
+        )
+        .await;
+        debug!(execution_id, "workflow completed");
+        Ok(Self::close_follow_ups(
+            exec,
+            serde_json::json!({ "status": "completed", "result": result }),
+        ))
+    }
+
+    async fn apply_workflow_fail(
+        &self,
+        exec: &mut WorkflowExecution,
+        namespace: &str,
+        tenant: &str,
+        execution_id: &str,
+        error: String,
+        close_version: &mut Option<u64>,
+    ) -> Result<Vec<FollowUp>, GatewayError> {
+        exec.status = WorkflowStatus::Failed;
+        exec.close_pending = true;
+        exec.error = Some(error.clone());
+        exec.awaiting = None;
+        exec.updated_at = self.clock.now();
+        self.persist_workflow(exec).await?;
+        *close_version = exec.state_version;
+        self.append_execution_history(
+            namespace,
+            tenant,
+            execution_id,
+            ExecutionEventType::ExecutionFailed {
+                error: error.clone(),
+            },
+            None,
+        )
+        .await;
+        warn!(execution_id, error = %error, "workflow failed");
+        Ok(Self::close_follow_ups(
+            exec,
+            serde_json::json!({ "status": "failed", "error": error }),
+        ))
+    }
+
+    async fn apply_workflow_sleep(
+        &self,
+        exec: &mut WorkflowExecution,
+        namespace: &str,
+        tenant: &str,
+        execution_id: &str,
+        checkpoint: String,
+        seconds: u64,
+    ) -> Result<Vec<FollowUp>, GatewayError> {
+        if exec.checkpoint(&checkpoint).is_some() {
+            // Already slept (replayed suspend); continue at once.
+            self.enqueue_workflow_continuation(exec).await?;
+            return Ok(Vec::new());
+        }
+        #[allow(clippy::cast_possible_wrap)]
+        let fire_at = self.clock.now() + chrono::Duration::seconds(seconds.max(1) as i64);
+        exec.awaiting = Some(WorkflowAwait::Timer {
+            checkpoint: checkpoint.clone(),
+            fire_at,
+        });
+        exec.status = WorkflowStatus::WaitingTimer;
+        exec.updated_at = self.clock.now();
+        self.persist_workflow(exec).await?;
+        self.state
+            .index_timeout(
+                &timer_key(namespace, tenant, execution_id),
+                fire_at.timestamp_millis(),
+            )
+            .await?;
+        self.append_execution_history(
+            namespace,
+            tenant,
+            execution_id,
+            ExecutionEventType::TimerStarted {
+                step_name: checkpoint,
+                fire_at,
+            },
+            None,
+        )
+        .await;
+        debug!(execution_id, %fire_at, "workflow sleeping");
+        Ok(Vec::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_workflow_await_signal(
+        &self,
+        exec: &mut WorkflowExecution,
+        namespace: &str,
+        tenant: &str,
+        execution_id: &str,
+        checkpoint: String,
+        name: String,
+        timeout_seconds: Option<u64>,
+    ) -> Result<Vec<FollowUp>, GatewayError> {
+        if exec.checkpoint(&checkpoint).is_some() {
+            self.enqueue_workflow_continuation(exec).await?;
+            return Ok(Vec::new());
+        }
+        // A buffered signal satisfies the await immediately.
+        if let Some(buffered) = exec.take_buffered_signal(&name) {
+            exec.record_checkpoint_at(&checkpoint, buffered.payload, self.clock.now());
+            exec.status = WorkflowStatus::Running;
+            self.enqueue_workflow_continuation(exec).await?;
+            self.append_execution_history(
+                namespace,
+                tenant,
+                execution_id,
+                ExecutionEventType::CheckpointRecorded {
+                    name: checkpoint,
+                    seq: exec.checkpoints.len() as u64,
+                },
+                None,
+            )
+            .await;
+            return Ok(Vec::new());
+        }
+        #[allow(clippy::cast_possible_wrap)]
+        let timeout_at =
+            timeout_seconds.map(|s| self.clock.now() + chrono::Duration::seconds(s.max(1) as i64));
+        exec.awaiting = Some(WorkflowAwait::Signal {
+            checkpoint: checkpoint.clone(),
+            signal_name: name.clone(),
+            timeout_at,
+        });
+        exec.status = WorkflowStatus::WaitingSignal;
+        exec.updated_at = self.clock.now();
+        self.persist_workflow(exec).await?;
+        if let Some(t) = timeout_at {
+            self.state
+                .index_timeout(
+                    &timer_key(namespace, tenant, execution_id),
+                    t.timestamp_millis(),
+                )
+                .await?;
+        }
+        self.append_execution_history(
+            namespace,
+            tenant,
+            execution_id,
+            ExecutionEventType::SignalAwaited {
+                step_name: checkpoint,
+                signal_name: name,
+                timeout_at,
+            },
+            None,
+        )
+        .await;
+        debug!(execution_id, "workflow awaiting signal");
+        Ok(Vec::new())
+    }
+
     /// Apply a directive from a settled continuation task.
-    #[allow(clippy::too_many_lines)]
     async fn apply_workflow_directive(
         &self,
         namespace: &str,
@@ -739,150 +914,56 @@ impl Gateway {
 
             match directive {
                 WorkflowDirective::Complete { result } => {
-                    exec.status = WorkflowStatus::Completed;
-                    exec.close_pending = true;
-                    exec.result = Some(result.clone());
-                    exec.awaiting = None;
-                    exec.updated_at = self.clock.now();
-                    self.persist_workflow(&mut exec).await?;
-                    close_version = exec.state_version;
-                    self.append_execution_history(
+                    self.apply_workflow_complete(
+                        &mut exec,
                         namespace,
                         tenant,
                         execution_id,
-                        ExecutionEventType::ExecutionCompleted,
-                        None,
+                        result,
+                        &mut close_version,
                     )
-                    .await;
-                    debug!(execution_id, "workflow completed");
-                    Ok(Self::close_follow_ups(
-                        &exec,
-                        serde_json::json!({ "status": "completed", "result": result }),
-                    ))
+                    .await
                 }
                 WorkflowDirective::Fail { error } => {
-                    exec.status = WorkflowStatus::Failed;
-                    exec.close_pending = true;
-                    exec.error = Some(error.clone());
-                    exec.awaiting = None;
-                    exec.updated_at = self.clock.now();
-                    self.persist_workflow(&mut exec).await?;
-                    close_version = exec.state_version;
-                    self.append_execution_history(
+                    self.apply_workflow_fail(
+                        &mut exec,
                         namespace,
                         tenant,
                         execution_id,
-                        ExecutionEventType::ExecutionFailed {
-                            error: error.clone(),
-                        },
-                        None,
+                        error,
+                        &mut close_version,
                     )
-                    .await;
-                    warn!(execution_id, error = %error, "workflow failed");
-                    Ok(Self::close_follow_ups(
-                        &exec,
-                        serde_json::json!({ "status": "failed", "error": error }),
-                    ))
+                    .await
                 }
                 WorkflowDirective::Sleep {
                     checkpoint,
                     seconds,
                 } => {
-                    if exec.checkpoint(&checkpoint).is_some() {
-                        // Already slept (replayed suspend); continue at once.
-                        self.enqueue_workflow_continuation(&mut exec).await?;
-                        return Ok(Vec::new());
-                    }
-                    #[allow(clippy::cast_possible_wrap)]
-                    let fire_at =
-                        self.clock.now() + chrono::Duration::seconds(seconds.max(1) as i64);
-                    exec.awaiting = Some(WorkflowAwait::Timer {
-                        checkpoint: checkpoint.clone(),
-                        fire_at,
-                    });
-                    exec.status = WorkflowStatus::WaitingTimer;
-                    exec.updated_at = self.clock.now();
-                    self.persist_workflow(&mut exec).await?;
-                    self.state
-                        .index_timeout(
-                            &timer_key(namespace, tenant, execution_id),
-                            fire_at.timestamp_millis(),
-                        )
-                        .await?;
-                    self.append_execution_history(
+                    self.apply_workflow_sleep(
+                        &mut exec,
                         namespace,
                         tenant,
                         execution_id,
-                        ExecutionEventType::TimerStarted {
-                            step_name: checkpoint,
-                            fire_at,
-                        },
-                        None,
+                        checkpoint,
+                        seconds,
                     )
-                    .await;
-                    debug!(execution_id, %fire_at, "workflow sleeping");
-                    Ok(Vec::new())
+                    .await
                 }
                 WorkflowDirective::AwaitSignal {
                     checkpoint,
                     name,
                     timeout_seconds,
                 } => {
-                    if exec.checkpoint(&checkpoint).is_some() {
-                        self.enqueue_workflow_continuation(&mut exec).await?;
-                        return Ok(Vec::new());
-                    }
-                    // A buffered signal satisfies the await immediately.
-                    if let Some(buffered) = exec.take_buffered_signal(&name) {
-                        exec.record_checkpoint_at(&checkpoint, buffered.payload, self.clock.now());
-                        exec.status = WorkflowStatus::Running;
-                        self.enqueue_workflow_continuation(&mut exec).await?;
-                        self.append_execution_history(
-                            namespace,
-                            tenant,
-                            execution_id,
-                            ExecutionEventType::CheckpointRecorded {
-                                name: checkpoint,
-                                seq: exec.checkpoints.len() as u64,
-                            },
-                            None,
-                        )
-                        .await;
-                        return Ok(Vec::new());
-                    }
-                    #[allow(clippy::cast_possible_wrap)]
-                    let timeout_at = timeout_seconds
-                        .map(|s| self.clock.now() + chrono::Duration::seconds(s.max(1) as i64));
-                    exec.awaiting = Some(WorkflowAwait::Signal {
-                        checkpoint: checkpoint.clone(),
-                        signal_name: name.clone(),
-                        timeout_at,
-                    });
-                    exec.status = WorkflowStatus::WaitingSignal;
-                    exec.updated_at = self.clock.now();
-                    self.persist_workflow(&mut exec).await?;
-                    if let Some(t) = timeout_at {
-                        self.state
-                            .index_timeout(
-                                &timer_key(namespace, tenant, execution_id),
-                                t.timestamp_millis(),
-                            )
-                            .await?;
-                    }
-                    self.append_execution_history(
+                    self.apply_workflow_await_signal(
+                        &mut exec,
                         namespace,
                         tenant,
                         execution_id,
-                        ExecutionEventType::SignalAwaited {
-                            step_name: checkpoint,
-                            signal_name: name,
-                            timeout_at,
-                        },
-                        None,
+                        checkpoint,
+                        name,
+                        timeout_seconds,
                     )
-                    .await;
-                    debug!(execution_id, "workflow awaiting signal");
-                    Ok(Vec::new())
+                    .await
                 }
             }
         }

@@ -129,36 +129,21 @@ pub(super) fn glob_literal(value: &str) -> String {
     pattern
 }
 
+struct ScanTarget {
+    index: String,
+    marker: String,
+    building: String,
+    scope_base: String,
+    row_prefix: String,
+    pattern: String,
+}
+
 impl RedisStateStore {
-    #[allow(clippy::too_many_lines)]
-    pub(super) async fn bounded_scan(
+    fn resolve_scan_target(
         &self,
         scope: Option<(&str, &str, Option<&str>)>,
         kind: &KeyKind,
-        after: Option<&str>,
-        limit: usize,
-        indexed_hints: bool,
-    ) -> Result<BoundedStateScanPage, StateError> {
-        if !(1..=1_000).contains(&limit) {
-            return Err(StateError::Backend("invalid state scan page limit".into()));
-        }
-        let mut context = serde_json::to_string(&(1, &self.prefix, kind.to_string(), scope))
-            .map_err(|e| StateError::Serialization(e.to_string()))?;
-        if indexed_hints {
-            context.insert_str(0, "hints:");
-        }
-        let phase = if let Some(after) = after {
-            let cursor: Cursor = serde_json::from_str(after)
-                .map_err(|_| StateError::Backend("invalid bounded Redis scan cursor".into()))?;
-            if cursor.context != context {
-                return Err(StateError::Backend(
-                    "invalid bounded Redis scan scope".into(),
-                ));
-            }
-            cursor.phase
-        } else {
-            Phase::Rows { after: None }
-        };
+    ) -> ScanTarget {
         let (index, marker, scope_base, row_prefix, pattern) =
             if let Some((namespace, tenant, prefix)) = scope {
                 let base = format!("{namespace}:{tenant}:{kind}:");
@@ -182,9 +167,45 @@ impl RedisStateStore {
                     ),
                 )
             };
+        let building = format!("{marker}:building");
+        ScanTarget {
+            index,
+            marker,
+            building,
+            scope_base,
+            row_prefix,
+            pattern,
+        }
+    }
+
+    fn decode_and_validate_cursor(
+        &self,
+        scope: Option<(&str, &str, Option<&str>)>,
+        kind: &KeyKind,
+        after: Option<&str>,
+        indexed_hints: bool,
+        row_prefix: &str,
+    ) -> Result<(String, Phase), StateError> {
+        let mut context = serde_json::to_string(&(1, &self.prefix, kind.to_string(), scope))
+            .map_err(|e| StateError::Serialization(e.to_string()))?;
+        if indexed_hints {
+            context.insert_str(0, "hints:");
+        }
+        let phase = if let Some(after) = after {
+            let cursor: Cursor = serde_json::from_str(after)
+                .map_err(|_| StateError::Backend("invalid bounded Redis scan cursor".into()))?;
+            if cursor.context != context {
+                return Err(StateError::Backend(
+                    "invalid bounded Redis scan scope".into(),
+                ));
+            }
+            cursor.phase
+        } else {
+            Phase::Rows { after: None }
+        };
         if phase.resume_after().is_some_and(|key| {
             if scope.is_some() {
-                !key.starts_with(&row_prefix)
+                !key.starts_with(row_prefix)
             } else {
                 key != SENTINEL && !key.contains(&format!(":{kind}:"))
             }
@@ -193,96 +214,103 @@ impl RedisStateStore {
                 "invalid bounded Redis row cursor".into(),
             ));
         }
-        let building = format!("{marker}:building");
-        let mut conn = self.conn().await?;
-        let (status, generation): (String, String) = if indexed_hints {
-            ("ready".into(), String::new())
-        } else {
-            redis::cmd("EVAL")
-                .arg(PROBE)
-                .arg(3)
-                .arg(&index)
-                .arg(&marker)
-                .arg(&building)
-                .arg(uuid::Uuid::new_v4().to_string())
-                .query_async(&mut conn)
-                .await
-                .map_err(|e| StateError::Backend(e.to_string()))?
-        };
-        if status == "ready" {
-            let minimum = phase.resume_after().map_or_else(
-                || {
-                    if row_prefix.is_empty() {
-                        "-".into()
-                    } else {
-                        format!("[{row_prefix}")
-                    }
-                },
-                |key| format!("({key}"),
-            );
-            let (mut rows, examined, ready): (Vec<(String, Option<String>)>, usize, i64) =
-                redis::cmd("EVAL")
-                    .arg(READ_PAGE)
-                    .arg(2)
-                    .arg(&index)
-                    .arg(&marker)
-                    .arg(minimum)
-                    .arg(limit)
-                    .arg(format!("{}:", self.prefix))
-                    .arg(&row_prefix)
-                    .arg(i32::from(indexed_hints))
-                    .query_async(&mut conn)
-                    .await
-                    .map_err(|e| StateError::Backend(e.to_string()))?;
-            if ready == 0 {
-                if indexed_hints {
-                    return Ok(BoundedStateScanPage {
-                        entries: Vec::new(),
-                        next_cursor: None,
-                        examined: 0,
-                        backend_requests: 1,
-                        index_migration: false,
-                    });
+        Ok((context, phase))
+    }
+
+    async fn read_indexed_page(
+        &self,
+        conn: &mut deadpool_redis::Connection,
+        target: &ScanTarget,
+        context: String,
+        phase: &Phase,
+        limit: usize,
+        indexed_hints: bool,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        let minimum = phase.resume_after().map_or_else(
+            || {
+                if target.row_prefix.is_empty() {
+                    "-".into()
+                } else {
+                    format!("[{}", target.row_prefix)
                 }
+            },
+            |key| format!("({key}"),
+        );
+        let (mut rows, examined, ready): (Vec<(String, Option<String>)>, usize, i64) =
+            redis::cmd("EVAL")
+                .arg(READ_PAGE)
+                .arg(2)
+                .arg(&target.index)
+                .arg(&target.marker)
+                .arg(minimum)
+                .arg(limit)
+                .arg(format!("{}:", self.prefix))
+                .arg(&target.row_prefix)
+                .arg(i32::from(indexed_hints))
+                .query_async(conn)
+                .await
+                .map_err(|e| StateError::Backend(e.to_string()))?;
+        if ready == 0 {
+            if indexed_hints {
                 return Ok(BoundedStateScanPage {
                     entries: Vec::new(),
-                    next_cursor: Some(encode(
-                        context,
-                        Phase::Building {
-                            generation: String::new(),
-                            scan: 0,
-                            resume_after: phase.resume_after().map(str::to_owned),
-                        },
-                    )?),
+                    next_cursor: None,
                     examined: 0,
-                    backend_requests: 2,
-                    index_migration: true,
+                    backend_requests: 1,
+                    index_migration: false,
                 });
             }
-            let has_more = rows.len() > limit;
-            rows.truncate(limit);
-            let next_cursor = if has_more {
-                Some(encode(
-                    context,
-                    Phase::Rows {
-                        after: rows.last().map(|row| row.0.clone()),
-                    },
-                )?)
-            } else {
-                None
-            };
-            let entries = rows
-                .into_iter()
-                .filter_map(|(key, value)| value.map(|value| (key, value)))
-                .collect();
             return Ok(BoundedStateScanPage {
-                entries,
-                next_cursor,
-                examined,
-                backend_requests: if indexed_hints { 1 } else { 2 },
-                index_migration: false,
+                entries: Vec::new(),
+                next_cursor: Some(encode(
+                    context,
+                    Phase::Building {
+                        generation: String::new(),
+                        scan: 0,
+                        resume_after: phase.resume_after().map(str::to_owned),
+                    },
+                )?),
+                examined: 0,
+                backend_requests: 2,
+                index_migration: true,
             });
         }
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        let next_cursor = if has_more {
+            Some(encode(
+                context,
+                Phase::Rows {
+                    after: rows.last().map(|row| row.0.clone()),
+                },
+            )?)
+        } else {
+            None
+        };
+        let entries = rows
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+            .collect();
+        Ok(BoundedStateScanPage {
+            entries,
+            next_cursor,
+            examined,
+            backend_requests: if indexed_hints { 1 } else { 2 },
+            index_migration: false,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn advance_discovery_scan(
+        &self,
+        conn: &mut deadpool_redis::Connection,
+        target: &ScanTarget,
+        kind: &KeyKind,
+        context: String,
+        phase: Phase,
+        generation: String,
+        limit: usize,
+    ) -> Result<BoundedStateScanPage, StateError> {
         let resume_after = phase.resume_after().map(str::to_owned);
         let scan_from = match phase {
             Phase::Building {
@@ -297,25 +325,25 @@ impl RedisStateStore {
         let (scan_next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
             .arg(scan_from)
             .arg("MATCH")
-            .arg(pattern)
+            .arg(&target.pattern)
             .arg("COUNT")
             .arg(limit)
-            .query_async(&mut conn)
+            .query_async(conn)
             .await
             .map_err(|e| StateError::Backend(e.to_string()))?;
         let applied: i64 = redis::cmd("EVAL")
             .arg(APPLY_DISCOVERY)
             .arg(3)
-            .arg(&index)
-            .arg(&marker)
-            .arg(&building)
+            .arg(&target.index)
+            .arg(&target.marker)
+            .arg(&target.building)
             .arg(&generation)
             .arg(format!("{}:", self.prefix))
             .arg(kind.to_string())
-            .arg(scope_base)
+            .arg(&target.scope_base)
             .arg(i32::from(scan_next == 0))
             .arg(&keys)
-            .query_async(&mut conn)
+            .query_async(conn)
             .await
             .map_err(|e| StateError::Backend(e.to_string()))?;
         let phase = if applied == 1 && scan_next == 0 {
@@ -336,5 +364,43 @@ impl RedisStateStore {
             backend_requests: 3,
             index_migration: true,
         })
+    }
+
+    pub(super) async fn bounded_scan(
+        &self,
+        scope: Option<(&str, &str, Option<&str>)>,
+        kind: &KeyKind,
+        after: Option<&str>,
+        limit: usize,
+        indexed_hints: bool,
+    ) -> Result<BoundedStateScanPage, StateError> {
+        if !(1..=1_000).contains(&limit) {
+            return Err(StateError::Backend("invalid state scan page limit".into()));
+        }
+        let target = self.resolve_scan_target(scope, kind);
+        let (context, phase) =
+            self.decode_and_validate_cursor(scope, kind, after, indexed_hints, &target.row_prefix)?;
+        let mut conn = self.conn().await?;
+        let (status, generation): (String, String) = if indexed_hints {
+            ("ready".into(), String::new())
+        } else {
+            redis::cmd("EVAL")
+                .arg(PROBE)
+                .arg(3)
+                .arg(&target.index)
+                .arg(&target.marker)
+                .arg(&target.building)
+                .arg(uuid::Uuid::new_v4().to_string())
+                .query_async(&mut conn)
+                .await
+                .map_err(|e| StateError::Backend(e.to_string()))?
+        };
+        if status == "ready" {
+            return self
+                .read_indexed_page(&mut conn, &target, context, &phase, limit, indexed_hints)
+                .await;
+        }
+        self.advance_discovery_scan(&mut conn, &target, kind, context, phase, generation, limit)
+            .await
     }
 }
