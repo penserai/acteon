@@ -487,7 +487,6 @@ pub async fn post_stream_end(
         (status = 503, description = "Bus feature disabled", body = ErrorResponse),
     ),
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn consume_stream(
     State(state): State<AppState>,
     #[cfg(feature = "bus")] axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -530,32 +529,9 @@ pub async fn consume_stream(
             return resp;
         }
         let events_topic = conv.effective_events_topic();
-        // Resolve scan position. Cursor wins; otherwise honor `from`;
-        // default `Latest`. Same DoS reasoning as `lookup_tool_result`.
-        let scan_from = match (&params.cursor, params.from.as_deref()) {
-            (Some(c), _) => match decode_replay_cursor(c) {
-                Ok(offsets) => acteon_bus::ScanFrom::FromOffsets(offsets),
-                Err(msg) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorResponse {
-                            error: format!("invalid stream cursor: {msg}"),
-                        }),
-                    )
-                        .into_response();
-                }
-            },
-            (None, Some("earliest")) => acteon_bus::ScanFrom::Earliest,
-            (None, Some("latest") | None) => acteon_bus::ScanFrom::Latest,
-            (None, Some(other)) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ErrorResponse {
-                        error: format!("unknown 'from' value '{other}' (expected earliest|latest)"),
-                    }),
-                )
-                    .into_response();
-            }
+        let scan_from = match resolve_stream_scan_from(&params) {
+            Ok(sf) => sf,
+            Err(resp) => return resp,
         };
         let inner = match backend.scan_topic(&events_topic, scan_from).await {
             Ok(s) => s,
@@ -597,6 +573,36 @@ pub async fn consume_stream(
     {
         let _ = (state, namespace, tenant, conversation_id, stream_id, params);
         service_unavailable("bus feature not compiled")
+    }
+}
+
+#[cfg(feature = "bus")]
+fn resolve_stream_scan_from(
+    params: &StreamConsumeParams,
+) -> Result<acteon_bus::ScanFrom, axum::response::Response> {
+    // Resolve scan position. Cursor wins; otherwise honor `from`;
+    // default `Latest`. Same DoS reasoning as `lookup_tool_result`.
+    match (&params.cursor, params.from.as_deref()) {
+        (Some(c), _) => decode_replay_cursor(c)
+            .map(acteon_bus::ScanFrom::FromOffsets)
+            .map_err(|msg| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!("invalid stream cursor: {msg}"),
+                    }),
+                )
+                    .into_response()
+            }),
+        (None, Some("earliest")) => Ok(acteon_bus::ScanFrom::Earliest),
+        (None, Some("latest") | None) => Ok(acteon_bus::ScanFrom::Latest),
+        (None, Some(other)) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: format!("unknown 'from' value '{other}' (expected earliest|latest)"),
+            }),
+        )
+            .into_response()),
     }
 }
 
