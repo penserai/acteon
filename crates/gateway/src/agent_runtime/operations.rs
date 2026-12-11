@@ -698,7 +698,6 @@ impl AgentProviderRuntime {
 
     /// Recover original accepted work. Provider execution retains its existing
     /// immutable operation/attempt journal and coordinator start checkpoint.
-    #[allow(clippy::too_many_lines)]
     pub async fn resume(&self, task_id: uuid::Uuid) -> Result<AgentTaskReceipt, AgentRuntimeError> {
         let accepted = self.load_acceptance(task_id).await?;
         if accepted.federation_invocation.is_some() {
@@ -735,31 +734,15 @@ impl AgentProviderRuntime {
         // Terminal/paused Task projections do not authorize additional work.
         let future_starts_blocked = self.future_starts_blocked(&accepted).await?;
         if task.status.state != TaskState::Submitted && task.status.state != TaskState::Working {
-            if task.status.state.is_terminal()
-                && !(task.status.state == TaskState::Canceled
-                    && previous.is_none()
-                    && future_starts_blocked)
-                && !previous.as_ref().is_some_and(|r| match &r.status {
-                    GovernedProviderStatus::Completed { outcome } => {
-                        task.status.state == terminal_state(outcome, future_starts_blocked)
-                    }
-                    _ => false,
-                })
-            {
-                return Err(AgentRuntimeError::Conflict);
-            }
-            return match previous {
-                Some(execution) if task.status.state.is_terminal() => {
-                    self.project_execution(&scope, &accepted.initial_task, task, execution)
-                        .await
-                }
-                execution => Ok(AgentTaskReceipt {
+            return self
+                .finish_non_runnable_resume(
+                    &scope,
+                    &accepted.initial_task,
                     task,
-                    execution,
-                    future_starts_blocked: self.future_starts_blocked(&accepted).await?,
-                    continuation_pending: false,
-                }),
-            };
+                    previous,
+                    future_starts_blocked,
+                )
+                .await;
         }
         if task.status.state == TaskState::Submitted {
             task = self
@@ -772,32 +755,13 @@ impl AgentProviderRuntime {
                 .executor
                 .inspect(current.reference, self.binding.target())
                 .await?;
-            let confirmed_local_cancel = task.status.state == TaskState::Canceled
-                && latest.is_none()
-                && future_starts_blocked;
-            let matching_completion = latest.as_ref().is_some_and(|r| match &r.status {
-                GovernedProviderStatus::Completed { outcome } => {
-                    task.status.state == terminal_state(outcome, future_starts_blocked)
-                }
-                _ => false,
-            });
-            if !confirmed_local_cancel && !matching_completion {
-                return Err(AgentRuntimeError::Conflict);
-            }
-            if latest.is_none() {
-                return Ok(AgentTaskReceipt {
-                    task,
-                    execution: None,
-                    future_starts_blocked,
-                    continuation_pending: false,
-                });
-            }
             return self
-                .project_execution(
+                .finish_non_runnable_resume(
                     &scope,
                     &accepted.initial_task,
                     task,
-                    latest.ok_or(AgentRuntimeError::Conflict)?,
+                    latest,
+                    future_starts_blocked,
                 )
                 .await;
         }
@@ -825,6 +789,42 @@ impl AgentProviderRuntime {
         };
         self.project_execution(&scope, &accepted.initial_task, task, execution)
             .await
+    }
+
+    async fn finish_non_runnable_resume(
+        &self,
+        scope: &TaskScope,
+        initial_task: &Task,
+        task: Task,
+        execution: Option<GovernedProviderReceipt>,
+        future_starts_blocked: bool,
+    ) -> Result<AgentTaskReceipt, AgentRuntimeError> {
+        if task.status.state.is_terminal() {
+            let confirmed_local_cancel = task.status.state == TaskState::Canceled
+                && execution.is_none()
+                && future_starts_blocked;
+            let matching_completion = execution.as_ref().is_some_and(|r| match &r.status {
+                GovernedProviderStatus::Completed { outcome } => {
+                    task.status.state == terminal_state(outcome, future_starts_blocked)
+                }
+                _ => false,
+            });
+            if !confirmed_local_cancel && !matching_completion {
+                return Err(AgentRuntimeError::Conflict);
+            }
+        }
+        match execution {
+            Some(execution) if task.status.state.is_terminal() => {
+                self.project_execution(scope, initial_task, task, execution)
+                    .await
+            }
+            execution => Ok(AgentTaskReceipt {
+                task,
+                execution,
+                future_starts_blocked,
+                continuation_pending: false,
+            }),
+        }
     }
 
     pub(super) async fn project_execution(
