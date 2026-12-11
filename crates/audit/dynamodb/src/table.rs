@@ -4,6 +4,40 @@ use aws_sdk_dynamodb::types::{
     ProjectionType, ScalarAttributeType, TimeToLiveSpecification,
 };
 
+fn attr_def(name: &str, attr_type: ScalarAttributeType) -> AttributeDefinition {
+    AttributeDefinition::builder()
+        .attribute_name(name)
+        .attribute_type(attr_type)
+        .build()
+        .expect("valid attribute definition")
+}
+
+fn gsi_all(index_name: &str, pk: &str, sk: &str) -> GlobalSecondaryIndex {
+    GlobalSecondaryIndex::builder()
+        .index_name(index_name)
+        .key_schema(
+            KeySchemaElement::builder()
+                .attribute_name(pk)
+                .key_type(KeyType::Hash)
+                .build()
+                .expect("valid key schema"),
+        )
+        .key_schema(
+            KeySchemaElement::builder()
+                .attribute_name(sk)
+                .key_type(KeyType::Range)
+                .build()
+                .expect("valid key schema"),
+        )
+        .projection(
+            Projection::builder()
+                .projection_type(ProjectionType::All)
+                .build(),
+        )
+        .build()
+        .expect("valid GSI")
+}
+
 /// Create the `DynamoDB` audit table programmatically.
 ///
 /// The table uses a single partition key `id` (String) with three Global
@@ -22,7 +56,6 @@ use aws_sdk_dynamodb::types::{
 ///
 /// Returns an error if the `CreateTable` call fails for reasons other than
 /// the table already existing.
-#[allow(clippy::too_many_lines)]
 #[allow(
     clippy::result_large_err,
     reason = "preserve the public AWS SDK error type for this provisioning helper"
@@ -34,7 +67,6 @@ pub async fn create_audit_table(
     let result = client
         .create_table()
         .table_name(table_name)
-        // Primary key: id (String)
         .key_schema(
             KeySchemaElement::builder()
                 .attribute_name("id")
@@ -42,120 +74,22 @@ pub async fn create_audit_table(
                 .build()
                 .expect("valid key schema"),
         )
-        // Attribute definitions for all keys used in table + GSIs
-        .attribute_definitions(
-            AttributeDefinition::builder()
-                .attribute_name("id")
-                .attribute_type(ScalarAttributeType::S)
-                .build()
-                .expect("valid attribute definition"),
-        )
-        .attribute_definitions(
-            AttributeDefinition::builder()
-                .attribute_name("ns_tenant")
-                .attribute_type(ScalarAttributeType::S)
-                .build()
-                .expect("valid attribute definition"),
-        )
-        .attribute_definitions(
-            AttributeDefinition::builder()
-                .attribute_name("dispatched_at_ms")
-                .attribute_type(ScalarAttributeType::N)
-                .build()
-                .expect("valid attribute definition"),
-        )
-        .attribute_definitions(
-            AttributeDefinition::builder()
-                .attribute_name("sequence_number")
-                .attribute_type(ScalarAttributeType::N)
-                .build()
-                .expect("valid attribute definition"),
-        )
-        .attribute_definitions(
-            AttributeDefinition::builder()
-                .attribute_name("action_id")
-                .attribute_type(ScalarAttributeType::S)
-                .build()
-                .expect("valid attribute definition"),
-        )
-        // GSI 1: ns_tenant_dispatched (query by namespace+tenant sorted by time)
-        .global_secondary_indexes(
-            GlobalSecondaryIndex::builder()
-                .index_name("ns_tenant_dispatched")
-                .key_schema(
-                    KeySchemaElement::builder()
-                        .attribute_name("ns_tenant")
-                        .key_type(KeyType::Hash)
-                        .build()
-                        .expect("valid key schema"),
-                )
-                .key_schema(
-                    KeySchemaElement::builder()
-                        .attribute_name("dispatched_at_ms")
-                        .key_type(KeyType::Range)
-                        .build()
-                        .expect("valid key schema"),
-                )
-                .projection(
-                    Projection::builder()
-                        .projection_type(ProjectionType::All)
-                        .build(),
-                )
-                .build()
-                .expect("valid GSI"),
-        )
-        // GSI 2: ns_tenant_sequence (hash chain tip + ascending seq queries)
-        .global_secondary_indexes(
-            GlobalSecondaryIndex::builder()
-                .index_name("ns_tenant_sequence")
-                .key_schema(
-                    KeySchemaElement::builder()
-                        .attribute_name("ns_tenant")
-                        .key_type(KeyType::Hash)
-                        .build()
-                        .expect("valid key schema"),
-                )
-                .key_schema(
-                    KeySchemaElement::builder()
-                        .attribute_name("sequence_number")
-                        .key_type(KeyType::Range)
-                        .build()
-                        .expect("valid key schema"),
-                )
-                .projection(
-                    Projection::builder()
-                        .projection_type(ProjectionType::All)
-                        .build(),
-                )
-                .build()
-                .expect("valid GSI"),
-        )
-        // GSI 3: action_id_index (get_by_action_id lookups)
-        .global_secondary_indexes(
-            GlobalSecondaryIndex::builder()
-                .index_name("action_id_index")
-                .key_schema(
-                    KeySchemaElement::builder()
-                        .attribute_name("action_id")
-                        .key_type(KeyType::Hash)
-                        .build()
-                        .expect("valid key schema"),
-                )
-                .key_schema(
-                    KeySchemaElement::builder()
-                        .attribute_name("dispatched_at_ms")
-                        .key_type(KeyType::Range)
-                        .build()
-                        .expect("valid key schema"),
-                )
-                .projection(
-                    Projection::builder()
-                        .projection_type(ProjectionType::All)
-                        .build(),
-                )
-                .build()
-                .expect("valid GSI"),
-        )
+        .attribute_definitions(attr_def("id", ScalarAttributeType::S))
+        .attribute_definitions(attr_def("ns_tenant", ScalarAttributeType::S))
+        .attribute_definitions(attr_def("dispatched_at_ms", ScalarAttributeType::N))
+        .attribute_definitions(attr_def("sequence_number", ScalarAttributeType::N))
+        .attribute_definitions(attr_def("action_id", ScalarAttributeType::S))
+        .global_secondary_indexes(gsi_all(
+            "ns_tenant_dispatched",
+            "ns_tenant",
+            "dispatched_at_ms",
+        ))
+        .global_secondary_indexes(gsi_all(
+            "ns_tenant_sequence",
+            "ns_tenant",
+            "sequence_number",
+        ))
+        .global_secondary_indexes(gsi_all("action_id_index", "action_id", "dispatched_at_ms"))
         .billing_mode(BillingMode::PayPerRequest)
         .send()
         .await;

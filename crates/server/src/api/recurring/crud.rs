@@ -301,8 +301,62 @@ pub async fn get_recurring(
     }
 }
 
+/// Apply patch fields from `req` onto `rec`, validating any updated cron
+/// expression or timezone and recalculating `next_execution_at` when active.
+/// Returns `Ok(cron_changed)` or `Err(validation_error)`.
+fn apply_recurring_updates(
+    rec: &mut RecurringAction,
+    req: UpdateRecurringRequest,
+) -> Result<bool, String> {
+    let mut cron_changed = false;
+
+    if let Some(name) = req.name {
+        rec.description = Some(name);
+    }
+    if let Some(desc) = req.description {
+        rec.description = Some(desc);
+    }
+    if let Some(payload) = req.payload {
+        rec.action_template.payload = payload;
+    }
+    if let Some(metadata) = req.metadata {
+        rec.action_template.metadata = metadata;
+    }
+    if let Some(cron_expr) = req.cron_expression {
+        validate_cron_expr(&cron_expr).map_err(|e| e.to_string())?;
+        rec.cron_expr = cron_expr;
+        cron_changed = true;
+    }
+    if let Some(tz) = req.timezone {
+        validate_timezone(&tz).map_err(|e| e.to_string())?;
+        rec.timezone = tz;
+        cron_changed = true;
+    }
+    if let Some(end_date) = req.end_date {
+        rec.ends_at = Some(end_date);
+    }
+    if let Some(max) = req.max_executions {
+        rec.max_executions = Some(max);
+    }
+    if let Some(dedup_key) = req.dedup_key {
+        rec.action_template.dedup_key = Some(dedup_key);
+    }
+    if let Some(labels) = req.labels {
+        rec.labels = labels;
+    }
+
+    if cron_changed && rec.enabled {
+        let cron = validate_cron_expr(&rec.cron_expr).map_err(|e| e.to_string())?;
+        let tz = validate_timezone(&rec.timezone).map_err(|e| e.to_string())?;
+        validate_min_interval(&cron, tz, DEFAULT_MIN_INTERVAL_SECONDS)
+            .map_err(|e| e.to_string())?;
+        rec.next_execution_at = next_occurrence(&cron, tz, &Utc::now());
+    }
+
+    Ok(cron_changed)
+}
+
 /// `PUT /v1/recurring/{id}` -- update a recurring action.
-#[allow(clippy::too_many_lines)]
 #[utoipa::path(
     put,
     path = "/v1/recurring/{id}",
@@ -353,104 +407,19 @@ pub async fn update_recurring(
             }
         };
 
-    let mut cron_changed = false;
-
-    // Apply updates.
-    if let Some(name) = req.name {
-        rec.description = Some(name);
-    }
-    if let Some(desc) = req.description {
-        rec.description = Some(desc);
-    }
-    if let Some(payload) = req.payload {
-        rec.action_template.payload = payload;
-    }
-    if let Some(metadata) = req.metadata {
-        rec.action_template.metadata = metadata;
-    }
-    if let Some(cron_expr) = req.cron_expression {
-        // Validate the new cron expression.
-        if let Err(e) = validate_cron_expr(&cron_expr) {
+    let cron_changed = match apply_recurring_updates(&mut rec, req) {
+        Ok(changed) => changed,
+        Err(error) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!(ErrorResponse {
-                    error: e.to_string(),
-                })),
+                Json(serde_json::json!(ErrorResponse { error })),
             )
                 .into_response();
         }
-        rec.cron_expr = cron_expr;
-        cron_changed = true;
-    }
-    if let Some(tz) = req.timezone {
-        if let Err(e) = validate_timezone(&tz) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!(ErrorResponse {
-                    error: e.to_string(),
-                })),
-            )
-                .into_response();
-        }
-        rec.timezone = tz;
-        cron_changed = true;
-    }
-    if let Some(end_date) = req.end_date {
-        rec.ends_at = Some(end_date);
-    }
-    if let Some(max) = req.max_executions {
-        rec.max_executions = Some(max);
-    }
-    if let Some(dedup_key) = req.dedup_key {
-        rec.action_template.dedup_key = Some(dedup_key);
-    }
-    if let Some(labels) = req.labels {
-        rec.labels = labels;
-    }
-
-    // Recalculate next execution if cron/timezone changed.
-    if cron_changed && rec.enabled {
-        let cron = match validate_cron_expr(&rec.cron_expr) {
-            Ok(c) => c,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!(ErrorResponse {
-                        error: e.to_string(),
-                    })),
-                )
-                    .into_response();
-            }
-        };
-        let tz = match validate_timezone(&rec.timezone) {
-            Ok(t) => t,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!(ErrorResponse {
-                        error: e.to_string(),
-                    })),
-                )
-                    .into_response();
-            }
-        };
-
-        if let Err(e) = validate_min_interval(&cron, tz, DEFAULT_MIN_INTERVAL_SECONDS) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!(ErrorResponse {
-                    error: e.to_string(),
-                })),
-            )
-                .into_response();
-        }
-
-        rec.next_execution_at = next_occurrence(&cron, tz, &Utc::now());
-    }
+    };
 
     rec.updated_at = Utc::now();
 
-    // Save and re-index.
     if let Err(e) = save_recurring(state_store.as_ref(), &rec, enc).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -470,7 +439,6 @@ pub async fn update_recurring(
         }
     }
 
-    // Record audit event.
     if let Some(audit) = &state.audit {
         let record = build_audit_record(&rec, "update", "system");
         if let Err(e) = audit.record(record).await {
