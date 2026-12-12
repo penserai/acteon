@@ -93,7 +93,6 @@ pub async fn run(ops: &OpsClient, args: &AuditArgs, format: &OutputFormat) -> an
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_query(
     ops: &OpsClient,
     provider: Option<&String>,

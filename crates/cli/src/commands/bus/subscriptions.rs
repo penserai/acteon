@@ -120,32 +120,12 @@ async fn run_list(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_create(
     ops: &OpsClient,
-    id: &str,
-    topic: &str,
-    starting_offset: Option<&str>,
-    ack_mode: Option<&str>,
-    receipt_required: bool,
-    dead_letter_topic: Option<&str>,
-    ack_timeout_ms: Option<u64>,
-    description: Option<&str>,
-    labels: &[(String, String)],
+    req: &CreateSubscription,
     format: &OutputFormat,
 ) -> anyhow::Result<()> {
-    let req = CreateSubscription {
-        id: id.to_owned(),
-        topic: topic.to_owned(),
-        starting_offset: starting_offset.map(str::to_owned),
-        ack_mode: ack_mode.map(str::to_owned),
-        receipt_required,
-        dead_letter_topic: dead_letter_topic.map(str::to_owned),
-        ack_timeout_ms,
-        description: description.map(str::to_owned),
-        labels: labels.iter().cloned().collect::<HashMap<_, _>>(),
-    };
-    let sub = ops.client().create_bus_subscription(&req).await?;
+    let sub = ops.client().create_bus_subscription(req).await?;
     match format {
         OutputFormat::Json => info!("{}", serde_json::to_string_pretty(&sub)?),
         OutputFormat::Text => info!(
@@ -248,20 +228,18 @@ pub async fn run(
             description,
             labels,
         } => {
-            run_create(
-                ops,
-                id,
-                topic,
-                starting_offset.as_deref(),
-                ack_mode.as_deref(),
-                *receipt_required,
-                dead_letter_topic.as_deref(),
-                *ack_timeout_ms,
-                description.as_deref(),
-                labels,
-                format,
-            )
-            .await?;
+            let req = CreateSubscription {
+                id: id.clone(),
+                topic: topic.clone(),
+                starting_offset: starting_offset.clone(),
+                ack_mode: ack_mode.clone(),
+                receipt_required: *receipt_required,
+                dead_letter_topic: dead_letter_topic.clone(),
+                ack_timeout_ms: *ack_timeout_ms,
+                description: description.clone(),
+                labels: labels.iter().cloned().collect::<HashMap<_, _>>(),
+            };
+            run_create(ops, &req, format).await?;
         }
         SubscriptionsCommand::Delete { id } => {
             ops.client().delete_bus_subscription(id).await?;

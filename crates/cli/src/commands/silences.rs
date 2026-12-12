@@ -128,7 +128,6 @@ pub async fn run(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn create_silence(
     ops: &OpsClient,
     format: &OutputFormat,
