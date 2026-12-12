@@ -300,14 +300,12 @@ impl RedisStateStore {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn advance_discovery_scan(
         &self,
         conn: &mut deadpool_redis::Connection,
         target: &ScanTarget,
         kind: &KeyKind,
-        context: String,
-        phase: Phase,
+        (context, phase): (String, Phase),
         generation: String,
         limit: usize,
     ) -> Result<BoundedStateScanPage, StateError> {
@@ -400,7 +398,14 @@ impl RedisStateStore {
                 .read_indexed_page(&mut conn, &target, context, &phase, limit, indexed_hints)
                 .await;
         }
-        self.advance_discovery_scan(&mut conn, &target, kind, context, phase, generation, limit)
-            .await
+        self.advance_discovery_scan(
+            &mut conn,
+            &target,
+            kind,
+            (context, phase),
+            generation,
+            limit,
+        )
+        .await
     }
 }

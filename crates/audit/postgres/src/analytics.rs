@@ -195,54 +195,55 @@ fn convert_bucket_rows(
     (buckets, total_count)
 }
 
-/// Run the Top-N `action_type` aggregation for [`AnalyticsMetric::TopActionTypes`].
-#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
-async fn query_top_action_types(
-    pool: &sqlx::PgPool,
-    table: &str,
-    where_clause: &str,
-    binds: &[String],
-    from: chrono::DateTime<chrono::Utc>,
-    to: chrono::DateTime<chrono::Utc>,
-    top_n: usize,
-    total_count: u64,
-) -> Result<Vec<AnalyticsTopEntry>, AuditError> {
-    let top_sql = format!(
-        "SELECT action_type AS label, COUNT(*) AS cnt \
-         FROM {table} {where_clause} \
-         GROUP BY action_type \
-         ORDER BY cnt DESC \
-         LIMIT {top_n}"
-    );
+impl PostgresAnalyticsStore {
+    /// Run the Top-N `action_type` aggregation for [`AnalyticsMetric::TopActionTypes`].
+    #[allow(clippy::cast_precision_loss)]
+    async fn query_top_action_types(
+        &self,
+        where_clause: &str,
+        binds: &[String],
+        (from, to): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
+        top_n: usize,
+        total_count: u64,
+    ) -> Result<Vec<AnalyticsTopEntry>, AuditError> {
+        let table = self.table_name();
+        let top_sql = format!(
+            "SELECT action_type AS label, COUNT(*) AS cnt \
+             FROM {table} {where_clause} \
+             GROUP BY action_type \
+             ORDER BY cnt DESC \
+             LIMIT {top_n}"
+        );
 
-    let mut tq = sqlx::query_as::<_, TopRow>(&top_sql);
-    for b in binds {
-        tq = tq.bind(b);
+        let mut tq = sqlx::query_as::<_, TopRow>(&top_sql);
+        for b in binds {
+            tq = tq.bind(b);
+        }
+        tq = tq.bind(from).bind(to);
+
+        let top_rows: Vec<TopRow> = tq
+            .fetch_all(self.pool())
+            .await
+            .map_err(|e| AuditError::Storage(e.to_string()))?;
+
+        Ok(top_rows
+            .into_iter()
+            .map(|row| {
+                #[allow(clippy::cast_sign_loss)]
+                let count = row.cnt as u64;
+                let pct = if total_count > 0 {
+                    (count as f64 / total_count as f64) * 100.0
+                } else {
+                    0.0
+                };
+                AnalyticsTopEntry {
+                    label: row.label,
+                    count,
+                    percentage: pct,
+                }
+            })
+            .collect())
     }
-    tq = tq.bind(from).bind(to);
-
-    let top_rows: Vec<TopRow> = tq
-        .fetch_all(pool)
-        .await
-        .map_err(|e| AuditError::Storage(e.to_string()))?;
-
-    Ok(top_rows
-        .into_iter()
-        .map(|row| {
-            #[allow(clippy::cast_sign_loss)]
-            let count = row.cnt as u64;
-            let pct = if total_count > 0 {
-                (count as f64 / total_count as f64) * 100.0
-            } else {
-                0.0
-            };
-            AnalyticsTopEntry {
-                label: row.label,
-                count,
-                percentage: pct,
-            }
-        })
-        .collect())
 }
 
 #[async_trait]
@@ -314,17 +315,8 @@ impl AnalyticsStore for PostgresAnalyticsStore {
         let (buckets, total_count) = convert_bucket_rows(rows, query.metric);
 
         let top_entries = if query.metric == AnalyticsMetric::TopActionTypes {
-            query_top_action_types(
-                self.pool(),
-                self.table_name(),
-                &where_clause,
-                &binds,
-                from,
-                to,
-                top_n,
-                total_count,
-            )
-            .await?
+            self.query_top_action_types(&where_clause, &binds, (from, to), top_n, total_count)
+                .await?
         } else {
             Vec::new()
         };
