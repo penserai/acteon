@@ -12,6 +12,13 @@ use acteon_audit::store::AuditStore;
 
 use crate::config::DynamoDbAuditConfig;
 
+/// Filter expression components assembled for a `DynamoDB` audit query or scan.
+struct DynamoFilter {
+    parts: Vec<String>,
+    values: HashMap<String, AttributeValue>,
+    names: HashMap<String, String>,
+}
+
 /// `DynamoDB`-backed implementation of [`AuditStore`].
 ///
 /// Uses a single `DynamoDB` table with `id` as the partition key, three Global
@@ -332,26 +339,21 @@ impl DynamoDbAuditStore {
     }
 
     /// Execute a tenant-pinned audit query against the appropriate GSI.
-    #[allow(clippy::too_many_arguments)]
     async fn query_via_gsi(
         &self,
         query: &AuditQuery,
-        ns: &str,
-        t: &str,
-        filter_parts: Vec<String>,
-        filter_values: HashMap<String, AttributeValue>,
-        filter_names: HashMap<String, String>,
+        ns_tenant: &str,
+        filter: DynamoFilter,
         cursor: Option<&AuditCursor>,
         limit: u32,
         probe_limit: i32,
     ) -> Result<(Vec<HashMap<String, AttributeValue>>, bool), AuditError> {
-        let ns_tenant = Self::ns_tenant(ns, t);
         let (index_name, key_condition, mut expr_values) =
-            Self::build_gsi_key_condition(&ns_tenant, query);
-        expr_values.extend(filter_values);
+            Self::build_gsi_key_condition(ns_tenant, query);
+        expr_values.extend(filter.values);
 
-        let filter_expression = (!filter_parts.is_empty()).then(|| filter_parts.join(" AND "));
-        let exclusive_start_key = Self::build_gsi_exclusive_start_key(&ns_tenant, query, cursor)?;
+        let filter_expression = (!filter.parts.is_empty()).then(|| filter.parts.join(" AND "));
+        let exclusive_start_key = Self::build_gsi_exclusive_start_key(ns_tenant, query, cursor)?;
 
         let scan_forward = query.sort_by_sequence_asc;
         let target = limit as usize + 1;
@@ -377,7 +379,7 @@ impl DynamoDbAuditStore {
             for (k, v) in &expr_values {
                 q = q.expression_attribute_values(k, v.clone());
             }
-            for (k, v) in &filter_names {
+            for (k, v) in &filter.names {
                 q = q.expression_attribute_names(k, v);
             }
             if let Some(ref fe) = filter_expression {
@@ -410,13 +412,10 @@ impl DynamoDbAuditStore {
     }
 
     /// Execute a cross-tenant or hierarchical-scope audit query via a table Scan.
-    #[allow(clippy::too_many_arguments)]
     async fn query_via_scan(
         &self,
         query: &AuditQuery,
-        mut scan_parts: Vec<String>,
-        mut scan_values: HashMap<String, AttributeValue>,
-        mut scan_names: HashMap<String, String>,
+        mut filter: DynamoFilter,
         cursor: Option<&AuditCursor>,
         limit: u32,
         probe_limit: i32,
@@ -429,20 +428,24 @@ impl DynamoDbAuditStore {
         );
 
         if let Some(ref ns) = query.namespace {
-            scan_parts.push("#namespace = :ns".to_owned());
-            scan_values.insert(":ns".to_owned(), AttributeValue::S(ns.clone()));
-            scan_names.insert("#namespace".to_owned(), "namespace".to_owned());
+            filter.parts.push("#namespace = :ns".to_owned());
+            filter
+                .values
+                .insert(":ns".to_owned(), AttributeValue::S(ns.clone()));
+            filter
+                .names
+                .insert("#namespace".to_owned(), "namespace".to_owned());
         }
 
         let (scope_group, scope_values, scope_names) =
             Self::build_scope_filter(&query.tenant_scope);
         if let Some(group) = scope_group {
-            scan_parts.push(group);
-            scan_values.extend(scope_values);
-            scan_names.extend(scope_names);
+            filter.parts.push(group);
+            filter.values.extend(scope_values);
+            filter.names.extend(scope_names);
         }
 
-        let filter_expression = (!scan_parts.is_empty()).then(|| scan_parts.join(" AND "));
+        let filter_expression = (!filter.parts.is_empty()).then(|| filter.parts.join(" AND "));
         let target = limit as usize + 1;
         let initial_start: Option<HashMap<String, AttributeValue>> = cursor.map(|c| {
             HashMap::from([(
@@ -462,10 +465,10 @@ impl DynamoDbAuditStore {
                 .table_name(&self.table_name)
                 .limit(page_limit);
 
-            for (k, v) in &scan_values {
+            for (k, v) in &filter.values {
                 s = s.expression_attribute_values(k, v.clone());
             }
-            for (k, v) in &scan_names {
+            for (k, v) in &filter.names {
                 s = s.expression_attribute_names(k, v);
             }
             if let Some(ref fe) = filter_expression {
@@ -634,7 +637,12 @@ impl AuditStore for DynamoDbAuditStore {
             }
         };
 
-        let (filter_parts, filter_values, filter_names) = Self::build_filters(query);
+        let (parts, values, names) = Self::build_filters(query);
+        let filter = DynamoFilter {
+            parts,
+            values,
+            names,
+        };
         let cursor = query
             .cursor
             .as_deref()
@@ -645,29 +653,19 @@ impl AuditStore for DynamoDbAuditStore {
         let probe_limit = i32::try_from(limit).unwrap_or(50).saturating_add(1);
 
         let (items, more_pages_exist) = if let (Some(ns), Some(t)) = (namespace, tenant) {
+            let ns_tenant = Self::ns_tenant(&ns, &t);
             self.query_via_gsi(
                 query,
-                &ns,
-                &t,
-                filter_parts,
-                filter_values,
-                filter_names,
+                &ns_tenant,
+                filter,
                 cursor.as_ref(),
                 limit,
                 probe_limit,
             )
             .await?
         } else {
-            self.query_via_scan(
-                query,
-                filter_parts,
-                filter_values,
-                filter_names,
-                cursor.as_ref(),
-                limit,
-                probe_limit,
-            )
-            .await?
+            self.query_via_scan(query, filter, cursor.as_ref(), limit, probe_limit)
+                .await?
         };
 
         Self::build_audit_page(query, &items, more_pages_exist, limit)

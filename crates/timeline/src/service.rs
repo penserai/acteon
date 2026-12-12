@@ -24,6 +24,13 @@ struct PendingCandidate {
     head: Head,
     expected_version: u64,
 }
+struct NextHeadInput<'a> {
+    scope: &'a TimelineScope,
+    change: &'a TimelineChange,
+    content_hash: &'a str,
+    raw: &'a serde_json::Value,
+    transport: Option<&'a serde_json::Value>,
+}
 pub struct TimelineService {
     pub metrics: crate::metrics::TimelineMetrics,
     pub store: Arc<dyn TimelineStore>,
@@ -154,14 +161,9 @@ impl TimelineService {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_next_head(
         head: Option<Head>,
-        scope: &TimelineScope,
-        change: &TimelineChange,
-        content_hash: &str,
-        raw: &serde_json::Value,
-        transport: Option<&serde_json::Value>,
+        input: &NextHeadInput<'_>,
         disposition: ChangeDisposition,
         now: chrono::DateTime<Utc>,
         (timeline_ttl, ledger_ttl, archive_ttl): (u64, u64, u64),
@@ -170,34 +172,34 @@ impl TimelineService {
         let expires_at = head
             .as_ref()
             .map_or(add_seconds(first, timeline_ttl)?, |h| h.expires_at);
-        let event = change.after.clone().map(|event| TimelineEvent {
-            scope: scope.clone(),
-            source: change.source.clone(),
-            event_id: change.event_id.clone(),
-            revision: change.revision,
+        let event = input.change.after.clone().map(|event| TimelineEvent {
+            scope: input.scope.clone(),
+            source: input.change.source.clone(),
+            event_id: input.change.event_id.clone(),
+            revision: input.change.revision,
             first_ingested_at: first,
             updated_at: now,
             expires_at,
             event,
         });
         let projection = (disposition == ChangeDisposition::Applied).then(|| Projection {
-            scope: scope.clone(),
-            source: change.source.clone(),
-            event_id: change.event_id.clone(),
-            revision: change.revision,
+            scope: input.scope.clone(),
+            source: input.change.source.clone(),
+            event_id: input.change.event_id.clone(),
+            revision: input.change.revision,
             expires_at,
             event,
         });
         let entry_id = uuid::Uuid::new_v4().to_string();
         let entry = LedgerEntry {
             id: entry_id.clone(),
-            scope: scope.clone(),
+            scope: input.scope.clone(),
             received_at: now,
             retain_until: add_seconds(now, ledger_ttl)?,
             archive_until: add_seconds(now, archive_ttl)?,
-            change: change.clone(),
-            raw: raw.clone(),
-            transport: transport.cloned(),
+            change: input.change.clone(),
+            raw: input.raw.clone(),
+            transport: input.transport.cloned(),
             disposition,
             projection,
         };
@@ -218,10 +220,10 @@ impl TimelineService {
             disposition,
             ChangeDisposition::Applied | ChangeDisposition::Quarantined
         ) {
-            next.revision = change.revision;
-            content_hash.clone_into(&mut next.digest);
+            next.revision = input.change.revision;
+            input.content_hash.clone_into(&mut next.digest);
             next.terminal = matches!(
-                change.operation,
+                input.change.operation,
                 ChangeOperation::Delete | ChangeOperation::Rejected
             );
         }
@@ -275,17 +277,14 @@ impl TimelineService {
                 });
             }
             let ttls = self.retention(scope).await?;
-            let (next, entry_id) = Self::build_next_head(
-                head,
+            let input = NextHeadInput {
                 scope,
-                &change,
-                &content_hash,
-                &raw,
-                transport.as_ref(),
-                disposition,
-                now,
-                ttls,
-            )?;
+                change: &change,
+                content_hash: &content_hash,
+                raw: &raw,
+                transport: transport.as_ref(),
+            };
+            let (next, entry_id) = Self::build_next_head(head, &input, disposition, now, ttls)?;
             let pending_key = Self::pending_key(scope, &entry_id);
             // Persist discoverable work before admission. Recovery can complete an
             // interrupted reservation; CAS prevents a losing candidate changing the head.
