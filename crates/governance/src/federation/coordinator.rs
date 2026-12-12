@@ -155,12 +155,11 @@ impl AuthorityCoordinator {
             return Err(CoordinationError::Restricted);
         }
         self.change_federation_trust(
-            change_id,
+            (change_id, reason),
             AuthorityChange::PublishFederationTrust { trust },
             expected_revision,
             ceiling,
             evaluated_authority,
-            reason,
             clock,
         )
         .await
@@ -180,7 +179,7 @@ impl AuthorityCoordinator {
         clock: &dyn Clock,
     ) -> Result<ChangeRecord, CoordinationError> {
         self.change_federation_trust(
-            change_id,
+            (change_id, reason),
             AuthorityChange::RevokeFederationTrust {
                 trust_id: trust_id.into(),
                 expected_revision,
@@ -188,21 +187,18 @@ impl AuthorityCoordinator {
             expected_revision,
             ceiling,
             evaluated_authority,
-            reason,
             clock,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn change_federation_trust(
         &self,
-        change_id: &str,
+        (change_id, reason): (&str, &str),
         change: AuthorityChange,
         expected_revision: u64,
         ceiling: &FederationTrustIssuanceCeiling,
         evaluated_authority: &AuthorityStamp,
-        reason: &str,
         clock: &dyn Clock,
     ) -> Result<ChangeRecord, CoordinationError> {
         if !valid_text(change_id) || !valid_text(reason) || ceiling.validate().is_err() {

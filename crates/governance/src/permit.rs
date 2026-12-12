@@ -298,14 +298,12 @@ impl AuthorityCoordinator {
         now_ms: i64,
     ) -> Result<ChangeRecord, CoordinationError> {
         self.publish_permit_internal(
-            change_id,
+            (change_id, reason),
             permit,
             expected_revision,
             ceiling,
             evaluated_authority,
-            reason,
-            now_ms,
-            None,
+            (now_ms, None),
         )
         .await
     }
@@ -315,29 +313,24 @@ impl AuthorityCoordinator {
         request: EvaluatedPermitPublication<'_>,
     ) -> Result<ChangeRecord, CoordinationError> {
         self.publish_permit_internal(
-            request.change_id,
+            (request.change_id, request.reason),
             request.permit,
             request.expected_revision,
             request.ceiling,
             request.evaluated_authority,
-            request.reason,
-            request.clock.now().timestamp_millis(),
-            Some(request.clock),
+            (request.clock.now().timestamp_millis(), Some(request.clock)),
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn publish_permit_internal(
         &self,
-        change_id: &str,
+        (change_id, reason): (&str, &str),
         permit: ExecutionPermit,
         expected_revision: u64,
         ceiling: &PermitIssuanceCeiling,
         evaluated_authority: &AuthorityStamp,
-        reason: &str,
-        now_ms: i64,
-        clock: Option<&dyn acteon_time::Clock>,
+        (now_ms, clock): (i64, Option<&dyn acteon_time::Clock>),
     ) -> Result<ChangeRecord, CoordinationError> {
         if ![change_id, reason].into_iter().all(valid_text)
             || !self.valid_permit(&permit)
