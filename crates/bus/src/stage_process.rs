@@ -15,6 +15,17 @@ use super::{
     quarantine_fits, validate_batch,
 };
 
+struct BatchCheckpointCommit<'a, S, O> {
+    token: Uuid,
+    revision: u64,
+    transition: &'a StreamStageTransition<S, O>,
+    positions: &'a [StreamPosition],
+    quarantined: &'a [StreamQuarantinedInput],
+    fresh_len: usize,
+    recovered: usize,
+    elapsed: u64,
+}
+
 impl<S, O> ManagedStreamStage<S, O>
 where
     S: Clone + Serialize + DeserializeOwned + Send + Sync,
@@ -96,16 +107,16 @@ where
         let revision = self.managed().revision;
         let durable = if let Some(t) = transition {
             match self
-                .commit_batch_checkpoint(
+                .commit_batch_checkpoint(BatchCheckpointCommit {
                     token,
                     revision,
-                    &t,
-                    &positions,
-                    &quarantined,
-                    fresh.len(),
+                    transition: &t,
+                    positions: &positions,
+                    quarantined: &quarantined,
+                    fresh_len: fresh.len(),
                     recovered,
                     elapsed,
-                )
+                })
                 .await?
             {
                 Ok(gen_id) => Some(gen_id),
@@ -373,18 +384,20 @@ where
         Ok(positions)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn commit_batch_checkpoint(
         &mut self,
-        token: Uuid,
-        revision: u64,
-        t: &StreamStageTransition<S, O>,
-        positions: &[StreamPosition],
-        quarantined: &[StreamQuarantinedInput],
-        fresh_len: usize,
-        recovered: usize,
-        elapsed: u64,
+        commit: BatchCheckpointCommit<'_, S, O>,
     ) -> Result<Result<u64, StreamStageResult>, StreamStageError> {
+        let BatchCheckpointCommit {
+            token,
+            revision,
+            transition: t,
+            positions,
+            quarantined,
+            fresh_len,
+            recovered,
+            elapsed,
+        } = commit;
         for attempt in 0..CAS_RETRIES {
             self.reload().await?;
             self.owned(token)?;

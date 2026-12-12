@@ -1,5 +1,16 @@
 use super::*;
 
+struct ContinuationReplayCheck<'a> {
+    binding: &'a ApprovedPeerBinding,
+    reference: &'a ExecutionContextReference,
+    submission_id: Uuid,
+    existing_id: Uuid,
+    source_context: &'a ExecutionContextReference,
+    current_task_id: &'a str,
+    challenge_id: &'a str,
+    normalized: &'a TaskMessage,
+}
+
 impl DurablePeerTransport {
     /// Respond once to the exact active `InputRequired` challenge recorded for
     /// an accepted peer task. Callers supply message content only: task,
@@ -72,16 +83,16 @@ impl DurablePeerTransport {
         let existing_id = continuation_id(submission_id, &challenge_id);
         if current_task.status.state != TaskState::InputRequired {
             return self
-                .replay_existing_continuation(
+                .replay_existing_continuation(&ContinuationReplayCheck {
                     binding,
-                    &reference,
+                    reference: &reference,
                     submission_id,
                     existing_id,
                     source_context,
-                    &current_task.id,
-                    &challenge_id,
-                    &normalized,
-                )
+                    current_task_id: &current_task.id,
+                    challenge_id: &challenge_id,
+                    normalized: &normalized,
+                })
                 .await;
         }
         let requested_at_ms = self.dependencies.clock.now().timestamp_millis();
@@ -145,18 +156,20 @@ impl DurablePeerTransport {
         Ok(receipt)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn replay_existing_continuation(
         &self,
-        binding: &ApprovedPeerBinding,
-        reference: &ExecutionContextReference,
-        submission_id: Uuid,
-        existing_id: Uuid,
-        source_context: &ExecutionContextReference,
-        current_task_id: &str,
-        challenge_id: &str,
-        normalized: &TaskMessage,
+        check: &ContinuationReplayCheck<'_>,
     ) -> Result<PeerContinuationReceipt, PeerTransportError> {
+        let ContinuationReplayCheck {
+            binding,
+            reference,
+            submission_id,
+            existing_id,
+            source_context,
+            current_task_id,
+            challenge_id,
+            normalized,
+        } = *check;
         let key = Self::continuation_key(reference, existing_id);
         let (record, _) = self
             .load_continuation_versioned(&key)

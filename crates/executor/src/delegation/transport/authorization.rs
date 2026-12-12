@@ -49,7 +49,11 @@ impl DurablePeerTransport {
             if matches!(receipt.status, PeerAuthorizationStatus::Uncertain) {
                 receipt = self
                     .reconcile_authorization(
-                        registry, agent_id, skill, parent, permits, &key, &record,
+                        registry,
+                        (agent_id, skill),
+                        parent,
+                        permits,
+                        (&key, &record),
                     )
                     .await?;
             }
@@ -231,16 +235,13 @@ impl DurablePeerTransport {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn reconcile_authorization(
         &self,
         registry: &ApprovedPeerRegistry,
-        agent_id: &str,
-        skill: &str,
+        (agent_id, skill): (&str, &str),
         parent: &VerifiedExecutionContext,
         permits: &[PermitReference],
-        key: &StateKey,
-        expected: &AuthorizationRecord,
+        (key, expected): (&StateKey, &AuthorizationRecord),
     ) -> Result<PeerAuthorizationReceipt, PeerTransportError> {
         let _ = self
             .refresh_task(
