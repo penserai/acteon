@@ -92,6 +92,16 @@ fn timer_key(namespace: &str, tenant: &str, execution_id: &str) -> StateKey {
     )
 }
 
+struct StartWorkflowParams<'a> {
+    namespace: &'a str,
+    tenant: &'a str,
+    workflow: &'a str,
+    queue: &'a str,
+    input: serde_json::Value,
+    search_attributes: HashMap<String, serde_json::Value>,
+    context: Option<&'a acteon_governance::context::VerifiedExecutionContext>,
+}
+
 impl Gateway {
     fn workflow_listing_key(exec: &WorkflowExecution) -> StateKey {
         let rank =
@@ -135,15 +145,15 @@ impl Gateway {
         input: serde_json::Value,
         search_attributes: HashMap<String, serde_json::Value>,
     ) -> Result<WorkflowExecution, GatewayError> {
-        self.start_workflow_inner(
+        self.start_workflow_inner(StartWorkflowParams {
             namespace,
             tenant,
             workflow,
             queue,
             input,
             search_attributes,
-            None,
-        )
+            context: None,
+        })
         .await
     }
 
@@ -160,29 +170,31 @@ impl Gateway {
         search_attributes: HashMap<String, serde_json::Value>,
         context: &acteon_governance::context::VerifiedExecutionContext,
     ) -> Result<WorkflowExecution, GatewayError> {
-        self.start_workflow_inner(
+        self.start_workflow_inner(StartWorkflowParams {
             namespace,
             tenant,
             workflow,
             queue,
             input,
             search_attributes,
-            Some(context),
-        )
+            context: Some(context),
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn start_workflow_inner(
         &self,
-        namespace: &str,
-        tenant: &str,
-        workflow: &str,
-        queue: &str,
-        input: serde_json::Value,
-        search_attributes: HashMap<String, serde_json::Value>,
-        context: Option<&acteon_governance::context::VerifiedExecutionContext>,
+        params: StartWorkflowParams<'_>,
     ) -> Result<WorkflowExecution, GatewayError> {
+        let StartWorkflowParams {
+            namespace,
+            tenant,
+            workflow,
+            queue,
+            input,
+            search_attributes,
+            context,
+        } = params;
         if workflow.is_empty() || queue.is_empty() {
             return Err(GatewayError::TaskQueue(
                 "workflow and queue names must not be empty".into(),
@@ -505,7 +517,6 @@ impl Gateway {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn signal_workflow_delivery(
         &self,
         namespace: &str,
@@ -809,13 +820,9 @@ impl Gateway {
         Ok(Vec::new())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn apply_workflow_await_signal(
         &self,
         exec: &mut WorkflowExecution,
-        namespace: &str,
-        tenant: &str,
-        execution_id: &str,
         checkpoint: String,
         name: String,
         timeout_seconds: Option<u64>,
@@ -830,9 +837,9 @@ impl Gateway {
             exec.status = WorkflowStatus::Running;
             self.enqueue_workflow_continuation(exec).await?;
             self.append_execution_history(
-                namespace,
-                tenant,
-                execution_id,
+                &exec.namespace,
+                &exec.tenant,
+                &exec.execution_id,
                 ExecutionEventType::CheckpointRecorded {
                     name: checkpoint,
                     seq: exec.checkpoints.len() as u64,
@@ -856,15 +863,15 @@ impl Gateway {
         if let Some(t) = timeout_at {
             self.state
                 .index_timeout(
-                    &timer_key(namespace, tenant, execution_id),
+                    &timer_key(&exec.namespace, &exec.tenant, &exec.execution_id),
                     t.timestamp_millis(),
                 )
                 .await?;
         }
         self.append_execution_history(
-            namespace,
-            tenant,
-            execution_id,
+            &exec.namespace,
+            &exec.tenant,
+            &exec.execution_id,
             ExecutionEventType::SignalAwaited {
                 step_name: checkpoint,
                 signal_name: name,
@@ -873,7 +880,7 @@ impl Gateway {
             None,
         )
         .await;
-        debug!(execution_id, "workflow awaiting signal");
+        debug!(execution_id = %exec.execution_id, "workflow awaiting signal");
         Ok(Vec::new())
     }
 
@@ -954,16 +961,8 @@ impl Gateway {
                     name,
                     timeout_seconds,
                 } => {
-                    self.apply_workflow_await_signal(
-                        &mut exec,
-                        namespace,
-                        tenant,
-                        execution_id,
-                        checkpoint,
-                        name,
-                        timeout_seconds,
-                    )
-                    .await
+                    self.apply_workflow_await_signal(&mut exec, checkpoint, name, timeout_seconds)
+                        .await
                 }
             }
         }

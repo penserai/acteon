@@ -32,6 +32,17 @@ impl Default for GroupManager {
     }
 }
 
+struct NewGroupParams<'a> {
+    action: &'a Action,
+    group_key: &'a str,
+    group_by: &'a [String],
+    group_wait_seconds: u64,
+    group_interval_seconds: u64,
+    repeat_interval_seconds: Option<u64>,
+    max_group_size: usize,
+    grouped_event: GroupedEvent,
+}
+
 impl GroupManager {
     pub(crate) fn decode_sync_record(
         &self,
@@ -237,16 +248,16 @@ impl GroupManager {
                 group.add_event_at(grouped_event, self.clock.now());
                 group.clone()
             } else {
-                let group = self.build_new_group(
+                let group = self.build_new_group(NewGroupParams {
                     action,
-                    &group_key,
+                    group_key: &group_key,
                     group_by,
                     group_wait_seconds,
                     group_interval_seconds,
                     repeat_interval_seconds,
                     max_group_size,
                     grouped_event,
-                );
+                });
                 let snapshot = group.clone();
                 groups.insert(group_key.clone(), group);
                 snapshot
@@ -278,18 +289,17 @@ impl GroupManager {
         Ok((group_id, group_key, group_size, notify_at))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_new_group(
-        &self,
-        action: &Action,
-        group_key: &str,
-        group_by: &[String],
-        group_wait_seconds: u64,
-        group_interval_seconds: u64,
-        repeat_interval_seconds: Option<u64>,
-        max_group_size: usize,
-        grouped_event: GroupedEvent,
-    ) -> EventGroup {
+    fn build_new_group(&self, params: NewGroupParams<'_>) -> EventGroup {
+        let NewGroupParams {
+            action,
+            group_key,
+            group_by,
+            group_wait_seconds,
+            group_interval_seconds,
+            repeat_interval_seconds,
+            max_group_size,
+            grouped_event,
+        } = params;
         // New group. Record timing params + scope from the
         // action so future transitions / restarts don't need
         // to re-plumb them.
