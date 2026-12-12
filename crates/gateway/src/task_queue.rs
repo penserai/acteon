@@ -137,6 +137,16 @@ fn validate_worker_scope(
     Ok(())
 }
 
+struct LeaseCandidateRequest<'a> {
+    namespace: &'a str,
+    tenant: &'a str,
+    queue: &'a str,
+    task_id: &'a str,
+    lease_seconds: u64,
+    worker_id: Option<&'a str>,
+    allow_lease: bool,
+}
+
 impl Gateway {
     /// Enqueue a new task. Existing IDs are never overwritten, including when
     /// an earlier call persisted its task but lost the index-write response.
@@ -374,15 +384,15 @@ impl Gateway {
                     continue;
                 };
                 if let Some(task) = self
-                    .try_lease_pending_candidate(
+                    .try_lease_pending_candidate(LeaseCandidateRequest {
                         namespace,
                         tenant,
                         queue,
                         task_id,
                         lease_seconds,
                         worker_id,
-                        leased.len() < max_tasks,
-                    )
+                        allow_lease: leased.len() < max_tasks,
+                    })
                     .await?
                 {
                     leased.push(task);
@@ -404,17 +414,19 @@ impl Gateway {
         Ok(leased)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn try_lease_pending_candidate(
         &self,
-        namespace: &str,
-        tenant: &str,
-        queue: &str,
-        task_id: &str,
-        lease_seconds: u64,
-        worker_id: Option<&str>,
-        allow_lease: bool,
+        req: LeaseCandidateRequest<'_>,
     ) -> Result<Option<WorkerTask>, GatewayError> {
+        let LeaseCandidateRequest {
+            namespace,
+            tenant,
+            queue,
+            task_id,
+            lease_seconds,
+            worker_id,
+            allow_lease,
+        } = req;
         let key = task_key(namespace, tenant, task_id);
         let Some((raw, version)) = self.state.get_versioned(&key).await? else {
             let _ = self

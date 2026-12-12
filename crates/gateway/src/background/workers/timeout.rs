@@ -5,6 +5,17 @@ use acteon_state::{DueIndex, KeyKind, StateKey};
 
 use super::super::{BackgroundProcessor, TimeoutEvent};
 
+struct TimeoutNotification {
+    namespace: String,
+    tenant: String,
+    fingerprint: String,
+    state_machine: String,
+    previous_state: String,
+    new_state: String,
+    now: chrono::DateTime<chrono::Utc>,
+    trace_context: std::collections::HashMap<String, String>,
+}
+
 impl BackgroundProcessor {
     /// Collect one bounded turn of expired `EventTimeout` keys from the shared
     /// due index.
@@ -43,18 +54,17 @@ impl BackgroundProcessor {
     }
 
     /// Emit stream and channel notifications for an expired state-machine timeout.
-    #[allow(clippy::too_many_arguments)]
-    async fn notify_timeout_fired(
-        &self,
-        namespace: String,
-        tenant: String,
-        fingerprint: String,
-        state_machine: String,
-        previous_state: String,
-        new_state: String,
-        now: chrono::DateTime<chrono::Utc>,
-        trace_context: std::collections::HashMap<String, String>,
-    ) {
+    async fn notify_timeout_fired(&self, notif: TimeoutNotification) {
+        let TimeoutNotification {
+            namespace,
+            tenant,
+            fingerprint,
+            state_machine,
+            previous_state,
+            new_state,
+            now,
+            trace_context,
+        } = notif;
         self.emit_stream_event(StreamEvent {
             id: uuid::Uuid::now_v7().to_string(),
             timestamp: now,
@@ -184,16 +194,16 @@ impl BackgroundProcessor {
         self.state.delete(&timeout_key).await?;
         self.state.remove_timeout_index(&timeout_key).await?;
 
-        self.notify_timeout_fired(
+        self.notify_timeout_fired(TimeoutNotification {
             namespace,
             tenant,
             fingerprint,
-            state_machine_name,
-            current_state,
-            transition_to,
+            state_machine: state_machine_name,
+            previous_state: current_state,
+            new_state: transition_to,
             now,
             trace_context,
-        )
+        })
         .await;
         Ok(())
     }

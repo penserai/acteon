@@ -401,20 +401,33 @@ fn compute_canonical_hash(action: &Action) -> Option<String> {
     }
 }
 
+pub(crate) struct AuditRecordInput<'a> {
+    pub(crate) completed_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) id: String,
+    pub(crate) action: &'a Action,
+    pub(crate) verdict: &'a RuleVerdict,
+    pub(crate) outcome: &'a ActionOutcome,
+    pub(crate) dispatched_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) elapsed: Duration,
+    pub(crate) ttl_seconds: Option<u64>,
+    pub(crate) store_payload: bool,
+    pub(crate) caller: Option<&'a Caller>,
+}
+
 /// Build an `AuditRecord` from the dispatch context.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_audit_record(
-    completed_at: chrono::DateTime<chrono::Utc>,
-    id: String,
-    action: &Action,
-    verdict: &RuleVerdict,
-    outcome: &ActionOutcome,
-    dispatched_at: chrono::DateTime<chrono::Utc>,
-    elapsed: Duration,
-    ttl_seconds: Option<u64>,
-    store_payload: bool,
-    caller: Option<&Caller>,
-) -> AuditRecord {
+pub(crate) fn build_audit_record(input: AuditRecordInput<'_>) -> AuditRecord {
+    let AuditRecordInput {
+        completed_at,
+        id,
+        action,
+        verdict,
+        outcome,
+        dispatched_at,
+        elapsed,
+        ttl_seconds,
+        store_payload,
+        caller,
+    } = input;
     #[allow(clippy::cast_possible_wrap)]
     let expires_at = ttl_seconds.map(|secs| dispatched_at + chrono::Duration::seconds(secs as i64));
 

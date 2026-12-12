@@ -7,7 +7,9 @@ use acteon_core::{Action, ActionOutcome, Caller, StreamEvent, StreamEventType, s
 use acteon_executor::ProviderExecutionAdmission;
 use acteon_rules::{EvalContext, RuleEngine, RuleVerdict};
 
-use crate::audit_helpers::{build_audit_record, build_intent_audit_record, matched_rule_name};
+use crate::audit_helpers::{
+    AuditRecordInput, build_audit_record, build_intent_audit_record, matched_rule_name,
+};
 use crate::error::GatewayError;
 
 use super::chains::{
@@ -247,16 +249,8 @@ impl Gateway {
             return Ok(None);
         };
         let dummy_verdict = RuleVerdict::Allow(None);
-        self.emit_dispatch_audit_and_stream(
-            telemetry.event_id.clone(),
-            action,
-            &dummy_verdict,
-            &outcome,
-            telemetry.dispatched_at,
-            telemetry.start,
-            telemetry.caller,
-        )
-        .await;
+        self.emit_dispatch_audit_and_stream(telemetry, action, &dummy_verdict, &outcome)
+            .await;
         if let Some(g) = guard.take() {
             let _ = g.release().await;
         }
@@ -272,16 +266,8 @@ impl Gateway {
         guard: &mut DispatchLockGuard,
         log_message: &str,
     ) -> Result<ActionOutcome, GatewayError> {
-        self.emit_dispatch_audit_and_stream(
-            telemetry.event_id,
-            action,
-            verdict,
-            &outcome,
-            telemetry.dispatched_at,
-            telemetry.start,
-            telemetry.caller,
-        )
-        .await;
+        self.emit_dispatch_audit_and_stream(&telemetry, action, verdict, &outcome)
+            .await;
         Self::release_dispatch_guard(guard).await?;
         info!(?outcome, "{log_message}");
         Ok(outcome)
@@ -558,7 +544,6 @@ impl Gateway {
     }
 
     /// Execute the resolved `RuleVerdict` and return the resulting `ActionOutcome`.
-    #[allow(clippy::too_many_arguments)]
     async fn execute_dispatch_verdict(
         &self,
         action: &Action,
@@ -668,36 +653,33 @@ impl Gateway {
     }
 
     /// Emit the dispatch audit record (if configured) and sanitized SSE stream event.
-    #[allow(clippy::too_many_arguments)]
     async fn emit_dispatch_audit_and_stream(
         &self,
-        event_id: String,
+        telemetry: &DispatchTelemetry<'_>,
         action: &Action,
         verdict: &RuleVerdict,
         outcome: &ActionOutcome,
-        dispatched_at: chrono::DateTime<chrono::Utc>,
-        start: Duration,
-        caller: Option<&Caller>,
     ) {
         if let Some(ref audit) = self.audit {
-            let record = build_audit_record(
-                self.clock.now(),
-                event_id.clone(),
+            let record = build_audit_record(AuditRecordInput {
+                completed_at: self.clock.now(),
+                id: telemetry.event_id.clone(),
                 action,
                 verdict,
                 outcome,
-                dispatched_at,
-                self.clock.monotonic().saturating_sub(start),
-                self.effective_audit_ttl(&action.namespace, &action.tenant)
+                dispatched_at: telemetry.dispatched_at,
+                elapsed: self.clock.monotonic().saturating_sub(telemetry.start),
+                ttl_seconds: self
+                    .effective_audit_ttl(&action.namespace, &action.tenant)
                     .await,
-                self.audit_store_payload,
-                caller,
-            );
+                store_payload: self.audit_store_payload,
+                caller: telemetry.caller,
+            });
             self.emit_audit_record(audit, record).await;
         }
         let stream_event = StreamEvent {
-            id: event_id,
-            timestamp: dispatched_at,
+            id: telemetry.event_id.clone(),
+            timestamp: telemetry.dispatched_at,
             event_type: StreamEventType::ActionDispatched {
                 outcome: sanitize_outcome(outcome),
                 provider: action.provider.to_string(),

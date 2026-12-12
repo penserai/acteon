@@ -12,7 +12,7 @@ use acteon_executor::ProviderInvocationOrigin;
 use acteon_rules::{EvalContext, RuleVerdict};
 use acteon_state::{KeyKind, StateKey};
 
-use crate::audit_helpers::{build_audit_record, build_intent_audit_record};
+use crate::audit_helpers::{AuditRecordInput, build_audit_record, build_intent_audit_record};
 use crate::error::GatewayError;
 
 use super::{Gateway, GatewayListPage};
@@ -122,6 +122,17 @@ pub struct ApprovalStatus {
     pub message: Option<String>,
 }
 
+struct ApprovalNotification<'a> {
+    action: &'a Action,
+    namespace: &'a str,
+    tenant: &'a str,
+    notify_provider: &'a str,
+    message: Option<&'a str>,
+    approve_url: &'a str,
+    reject_url: &'a str,
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
 impl Gateway {
     /// Compute the HMAC-SHA256 signature for an approval using a specific key.
     ///
@@ -227,32 +238,36 @@ impl Gateway {
         expires_at: chrono::DateTime<chrono::Utc>,
     ) -> bool {
         self.send_approval_notification_with_origin(
-            action,
-            action.namespace.as_str(),
-            action.tenant.as_str(),
-            notify_provider,
-            message,
-            approve_url,
-            reject_url,
-            expires_at,
+            &ApprovalNotification {
+                action,
+                namespace: action.namespace.as_str(),
+                tenant: action.tenant.as_str(),
+                notify_provider,
+                message,
+                approve_url,
+                reject_url,
+                expires_at,
+            },
             ProviderInvocationOrigin::ApprovalNotification,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_approval_notification_with_origin(
         &self,
-        action: &Action,
-        namespace: &str,
-        tenant: &str,
-        notify_provider: &str,
-        message: Option<&str>,
-        approve_url: &str,
-        reject_url: &str,
-        expires_at: chrono::DateTime<chrono::Utc>,
+        notif: &ApprovalNotification<'_>,
         origin: ProviderInvocationOrigin,
     ) -> bool {
+        let ApprovalNotification {
+            action,
+            namespace,
+            tenant,
+            notify_provider,
+            message,
+            approve_url,
+            reject_url,
+            expires_at,
+        } = *notif;
         let notification_payload = serde_json::json!({
             "subject": format!("Approval Required: {}", action.action_type),
             "body": format!(
@@ -618,19 +633,20 @@ impl Gateway {
         let outcome = self.execute_approved_verdict(action, &verdict).await?;
 
         if let Some(ref audit) = self.audit {
-            let record = build_audit_record(
-                self.clock.now(),
-                uuid::Uuid::now_v7().to_string(),
+            let record = build_audit_record(AuditRecordInput {
+                completed_at: self.clock.now(),
+                id: uuid::Uuid::now_v7().to_string(),
                 action,
-                &verdict,
-                &outcome,
+                verdict: &verdict,
+                outcome: &outcome,
                 dispatched_at,
-                self.clock.monotonic().saturating_sub(exec_start),
-                self.effective_audit_ttl(&action.namespace, &action.tenant)
+                elapsed: self.clock.monotonic().saturating_sub(exec_start),
+                ttl_seconds: self
+                    .effective_audit_ttl(&action.namespace, &action.tenant)
                     .await,
-                self.audit_store_payload,
-                None,
-            );
+                store_payload: self.audit_store_payload,
+                caller: None,
+            });
             self.emit_audit_record(audit, record).await;
         }
 
@@ -803,14 +819,16 @@ impl Gateway {
 
         let sent = self
             .send_approval_notification_with_origin(
-                &record.action,
-                namespace,
-                tenant,
-                notify_provider,
-                record.message.as_deref(),
-                &approve_url,
-                &reject_url,
-                record.expires_at,
+                &ApprovalNotification {
+                    action: &record.action,
+                    namespace,
+                    tenant,
+                    notify_provider,
+                    message: record.message.as_deref(),
+                    approve_url: &approve_url,
+                    reject_url: &reject_url,
+                    expires_at: record.expires_at,
+                },
                 ProviderInvocationOrigin::ApprovalRetry,
             )
             .await;
