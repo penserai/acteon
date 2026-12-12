@@ -840,21 +840,19 @@ impl Gateway {
                     None,
                     now,
                 );
-                self.complete_wait_step(
+                let ctx = crate::gateway::AdvanceStepCtx {
                     namespace,
                     tenant,
                     chain_id,
-                    &chain_key,
-                    &pending_key,
-                    chain_config,
-                    chain_state,
+                    chain_key: &chain_key,
+                    pending_key: &pending_key,
                     step_idx,
-                    &step_config,
-                    step_result,
-                    &step_index_map,
-                    "chain_step_completed",
-                )
-                .await
+                    step_config: &step_config,
+                    chain_config,
+                    step_index_map: &step_index_map,
+                };
+                self.complete_wait_step(&ctx, chain_state, step_result, "chain_step_completed")
+                    .await
             }
             Err(error) => {
                 self.append_execution_history(
@@ -872,20 +870,18 @@ impl Gateway {
                 .await;
                 let step_result =
                     StepResult::new(step_config.name.clone(), false, None, Some(error), now);
-                self.fail_wait_step(
+                let ctx = crate::gateway::AdvanceStepCtx {
                     namespace,
                     tenant,
                     chain_id,
-                    &chain_key,
-                    &pending_key,
-                    chain_config,
-                    chain_state,
+                    chain_key: &chain_key,
+                    pending_key: &pending_key,
                     step_idx,
-                    &step_config,
-                    step_result,
-                    &step_index_map,
-                )
-                .await
+                    step_config: &step_config,
+                    chain_config,
+                    step_index_map: &step_index_map,
+                };
+                self.fail_wait_step(&ctx, chain_state, step_result).await
             }
         }
     }
