@@ -12,41 +12,59 @@ const DEFAULT_PROVIDER_SUCCESS_RATE: f64 = 95.0;
 const DEFAULT_PROVIDER_P99_LATENCY_MS: u64 = 5_000;
 const RETENTION_WARNING_SECONDS: u64 = 86_400;
 
+struct AlertRuleSpec<'a> {
+    alert: &'a str,
+    expr: &'a str,
+    duration: &'a str,
+    severity: &'a str,
+    summary: &'a str,
+    description: &'a str,
+    provider: Option<&'a str>,
+}
+
 fn append_provider_rules(out: &mut String, config: &ConfigSnapshot) {
     for provider in &config.providers {
         let provider_label = prom_label(&provider.name);
         let expr = format!(
             "acteon_provider_success_rate{{provider=\"{provider_label}\"}} < {DEFAULT_PROVIDER_SUCCESS_RATE}"
         );
+        let summary = format!("Provider {} success rate is low", provider.name);
+        let description = format!(
+            "Provider {} has remained below {:.0}% success rate for ten minutes.",
+            provider.name, DEFAULT_PROVIDER_SUCCESS_RATE
+        );
         append_rule(
             out,
-            "ActeonProviderLowSuccessRate",
-            &expr,
-            "10m",
-            "warning",
-            &format!("Provider {} success rate is low", provider.name),
-            &format!(
-                "Provider {} has remained below {:.0}% success rate for ten minutes.",
-                provider.name, DEFAULT_PROVIDER_SUCCESS_RATE
-            ),
-            Some(&provider.name),
+            &AlertRuleSpec {
+                alert: "ActeonProviderLowSuccessRate",
+                expr: &expr,
+                duration: "10m",
+                severity: "warning",
+                summary: &summary,
+                description: &description,
+                provider: Some(&provider.name),
+            },
         );
 
         let expr = format!(
             "acteon_provider_p99_latency_ms{{provider=\"{provider_label}\"}} > {DEFAULT_PROVIDER_P99_LATENCY_MS}"
         );
+        let summary = format!("Provider {} latency is high", provider.name);
+        let description = format!(
+            "Provider {} p99 latency has exceeded {} ms for ten minutes.",
+            provider.name, DEFAULT_PROVIDER_P99_LATENCY_MS
+        );
         append_rule(
             out,
-            "ActeonProviderHighLatency",
-            &expr,
-            "10m",
-            "warning",
-            &format!("Provider {} latency is high", provider.name),
-            &format!(
-                "Provider {} p99 latency has exceeded {} ms for ten minutes.",
-                provider.name, DEFAULT_PROVIDER_P99_LATENCY_MS
-            ),
-            Some(&provider.name),
+            &AlertRuleSpec {
+                alert: "ActeonProviderHighLatency",
+                expr: &expr,
+                duration: "10m",
+                severity: "warning",
+                summary: &summary,
+                description: &description,
+                provider: Some(&provider.name),
+            },
         );
     }
 }
@@ -55,39 +73,45 @@ fn append_feature_rules(out: &mut String, config: &ConfigSnapshot) {
     if config.circuit_breaker.enabled {
         append_rule(
             out,
-            "ActeonCircuitBreakerTrips",
-            "increase(acteon_circuit_open_total[5m]) > 0",
-            "5m",
-            "warning",
-            "Acteon circuit breakers are opening",
-            "A provider circuit breaker has rejected traffic during the last five minutes.",
-            None,
+            &AlertRuleSpec {
+                alert: "ActeonCircuitBreakerTrips",
+                expr: "increase(acteon_circuit_open_total[5m]) > 0",
+                duration: "5m",
+                severity: "warning",
+                summary: "Acteon circuit breakers are opening",
+                description: "A provider circuit breaker has rejected traffic during the last five minutes.",
+                provider: None,
+            },
         );
     }
 
     if config.quotas.enabled {
         append_rule(
             out,
-            "ActeonQuotaExceeded",
-            "increase(acteon_quota_exceeded_total[5m]) > 0",
-            "5m",
-            "warning",
-            "Acteon quota limits are being exceeded",
-            "At least one action has been blocked by a tenant quota during the last five minutes.",
-            None,
+            &AlertRuleSpec {
+                alert: "ActeonQuotaExceeded",
+                expr: "increase(acteon_quota_exceeded_total[5m]) > 0",
+                duration: "5m",
+                severity: "warning",
+                summary: "Acteon quota limits are being exceeded",
+                description: "At least one action has been blocked by a tenant quota during the last five minutes.",
+                provider: None,
+            },
         );
     }
 
     if !config.compliance.mode.is_empty() && config.compliance.mode != "none" {
         append_rule(
             out,
-            "ActeonComplianceRetentionErrors",
-            "increase(acteon_retention_errors_total[5m]) > 0",
-            "5m",
-            "critical",
-            "Acteon compliance retention processing is failing",
-            "The retention reaper has reported an error while compliance mode is enabled.",
-            None,
+            &AlertRuleSpec {
+                alert: "ActeonComplianceRetentionErrors",
+                expr: "increase(acteon_retention_errors_total[5m]) > 0",
+                duration: "5m",
+                severity: "critical",
+                summary: "Acteon compliance retention processing is failing",
+                description: "The retention reaper has reported an error while compliance mode is enabled.",
+                provider: None,
+            },
         );
     }
 
@@ -97,17 +121,20 @@ fn append_feature_rules(out: &mut String, config: &ConfigSnapshot) {
             .ttl_seconds
             .is_some_and(|ttl| ttl > 0 && ttl < RETENTION_WARNING_SECONDS)
     {
+        let expr = format!(
+            "acteon_audit_retention_ttl_seconds > 0 and acteon_audit_retention_ttl_seconds < {RETENTION_WARNING_SECONDS}"
+        );
         append_rule(
             out,
-            "ActeonAuditRetentionTooShort",
-            &format!(
-                "acteon_audit_retention_ttl_seconds > 0 and acteon_audit_retention_ttl_seconds < {RETENTION_WARNING_SECONDS}"
-            ),
-            "15m",
-            "warning",
-            "Acteon audit retention is short",
-            "The configured audit retention window is less than one day.",
-            None,
+            &AlertRuleSpec {
+                alert: "ActeonAuditRetentionTooShort",
+                expr: &expr,
+                duration: "15m",
+                severity: "warning",
+                summary: "Acteon audit retention is short",
+                description: "The configured audit retention window is less than one day.",
+                provider: None,
+            },
         );
     }
 
@@ -117,17 +144,20 @@ fn append_feature_rules(out: &mut String, config: &ConfigSnapshot) {
             .dlq_retention_seconds
             .is_some_and(|ttl| ttl > 0 && ttl < RETENTION_WARNING_SECONDS)
     {
+        let expr = format!(
+            "acteon_dlq_retention_ttl_seconds > 0 and acteon_dlq_retention_ttl_seconds < {RETENTION_WARNING_SECONDS}"
+        );
         append_rule(
             out,
-            "ActeonDlqRetentionTooShort",
-            &format!(
-                "acteon_dlq_retention_ttl_seconds > 0 and acteon_dlq_retention_ttl_seconds < {RETENTION_WARNING_SECONDS}"
-            ),
-            "15m",
-            "warning",
-            "Acteon dead-letter retention is short",
-            "The configured dead-letter retention window is less than one day.",
-            None,
+            &AlertRuleSpec {
+                alert: "ActeonDlqRetentionTooShort",
+                expr: &expr,
+                duration: "15m",
+                severity: "warning",
+                summary: "Acteon dead-letter retention is short",
+                description: "The configured dead-letter retention window is less than one day.",
+                provider: None,
+            },
         );
     }
 }
@@ -143,23 +173,27 @@ pub fn render_alert_rules(config: &ConfigSnapshot) -> String {
 
     append_rule(
         &mut out,
-        "ActeonMetricsUnavailable",
-        "absent(acteon_actions_dispatched_total)",
-        "5m",
-        "critical",
-        "Acteon metrics are unavailable",
-        "The Acteon metrics endpoint has not exposed its dispatch counter for five minutes.",
-        None,
+        &AlertRuleSpec {
+            alert: "ActeonMetricsUnavailable",
+            expr: "absent(acteon_actions_dispatched_total)",
+            duration: "5m",
+            severity: "critical",
+            summary: "Acteon metrics are unavailable",
+            description: "The Acteon metrics endpoint has not exposed its dispatch counter for five minutes.",
+            provider: None,
+        },
     );
     append_rule(
         &mut out,
-        "ActeonDispatchFailures",
-        "increase(acteon_actions_failed_total[5m]) > 0",
-        "10m",
-        "warning",
-        "Acteon dispatches are failing",
-        "At least one action has failed after retries during the last five minutes.",
-        None,
+        &AlertRuleSpec {
+            alert: "ActeonDispatchFailures",
+            expr: "increase(acteon_actions_failed_total[5m]) > 0",
+            duration: "10m",
+            severity: "warning",
+            summary: "Acteon dispatches are failing",
+            description: "At least one action has failed after retries during the last five minutes.",
+            provider: None,
+        },
     );
 
     append_provider_rules(&mut out, config);
@@ -168,29 +202,23 @@ pub fn render_alert_rules(config: &ConfigSnapshot) -> String {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn append_rule(
-    out: &mut String,
-    alert: &str,
-    expr: &str,
-    duration: &str,
-    severity: &str,
-    summary: &str,
-    description: &str,
-    provider: Option<&str>,
-) {
-    let _ = writeln!(out, "      - alert: {alert}");
-    let _ = writeln!(out, "        expr: {}", yaml_quote(expr));
-    let _ = writeln!(out, "        for: {duration}");
+fn append_rule(out: &mut String, spec: &AlertRuleSpec<'_>) {
+    let _ = writeln!(out, "      - alert: {}", spec.alert);
+    let _ = writeln!(out, "        expr: {}", yaml_quote(spec.expr));
+    let _ = writeln!(out, "        for: {}", spec.duration);
     out.push_str("        labels:\n");
-    let _ = writeln!(out, "          severity: {severity}");
+    let _ = writeln!(out, "          severity: {}", spec.severity);
     out.push_str("          service: acteon\n");
-    if let Some(provider) = provider {
+    if let Some(provider) = spec.provider {
         let _ = writeln!(out, "          provider: {}", yaml_quote(provider));
     }
     out.push_str("        annotations:\n");
-    let _ = writeln!(out, "          summary: {}", yaml_quote(summary));
-    let _ = writeln!(out, "          description: {}", yaml_quote(description));
+    let _ = writeln!(out, "          summary: {}", yaml_quote(spec.summary));
+    let _ = writeln!(
+        out,
+        "          description: {}",
+        yaml_quote(spec.description)
+    );
 }
 
 fn yaml_quote(value: &str) -> String {

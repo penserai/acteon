@@ -17,7 +17,6 @@ pub(crate) type BackgroundHandle = (mpsc::Sender<()>, tokio::task::JoinHandle<()
 
 /// Build and spawn the background processor and all event consumer tasks
 /// when `[background].enabled = true`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_background_processor(
     config: &ActeonConfig,
     gateway: &Arc<Gateway>,

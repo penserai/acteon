@@ -309,15 +309,17 @@ pub async fn export_message(
 ) -> Response {
     export_operation(
         &state,
-        &identity,
-        proof.as_ref().map(|Extension(proof)| proof),
-        &namespace,
-        &tenant,
-        &agent,
-        task_id,
-        &profile,
-        &headers,
-        &request.message,
+        &ExportOperationRequest {
+            identity: &identity,
+            proof: proof.as_ref().map(|Extension(proof)| proof),
+            namespace: &namespace,
+            tenant: &tenant,
+            agent: &agent,
+            task_id,
+            profile: &profile,
+            headers: &headers,
+            message: &request.message,
+        },
         ExportOperation::Submit,
     )
     .await
@@ -354,15 +356,17 @@ pub async fn observe_export_message(
 ) -> Response {
     export_operation(
         &state,
-        &identity,
-        proof.as_ref().map(|Extension(proof)| proof),
-        &namespace,
-        &tenant,
-        &agent,
-        task_id,
-        &profile,
-        &headers,
-        &request.message,
+        &ExportOperationRequest {
+            identity: &identity,
+            proof: proof.as_ref().map(|Extension(proof)| proof),
+            namespace: &namespace,
+            tenant: &tenant,
+            agent: &agent,
+            task_id,
+            profile: &profile,
+            headers: &headers,
+            message: &request.message,
+        },
         ExportOperation::Observe,
     )
     .await
@@ -399,34 +403,50 @@ pub async fn replay_export_message(
 ) -> Response {
     export_operation(
         &state,
-        &identity,
-        proof.as_ref().map(|Extension(proof)| proof),
-        &namespace,
-        &tenant,
-        &agent,
-        task_id,
-        &profile,
-        &headers,
-        &request.message,
+        &ExportOperationRequest {
+            identity: &identity,
+            proof: proof.as_ref().map(|Extension(proof)| proof),
+            namespace: &namespace,
+            tenant: &tenant,
+            agent: &agent,
+            task_id,
+            profile: &profile,
+            headers: &headers,
+            message: &request.message,
+        },
         ExportOperation::Replay,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ExportOperationRequest<'a> {
+    identity: &'a CallerIdentity,
+    proof: Option<&'a AuthenticatedExecutionConfiguration>,
+    namespace: &'a str,
+    tenant: &'a str,
+    agent: &'a str,
+    task_id: uuid::Uuid,
+    profile: &'a str,
+    headers: &'a HeaderMap,
+    message: &'a acteon_core::TaskMessage,
+}
+
 async fn export_operation(
     state: &AppState,
-    identity: &CallerIdentity,
-    proof: Option<&AuthenticatedExecutionConfiguration>,
-    namespace: &str,
-    tenant: &str,
-    agent: &str,
-    task_id: uuid::Uuid,
-    profile: &str,
-    headers: &HeaderMap,
-    message: &acteon_core::TaskMessage,
+    req: &ExportOperationRequest<'_>,
     operation: ExportOperation,
 ) -> Response {
+    let ExportOperationRequest {
+        identity,
+        proof,
+        namespace,
+        tenant,
+        agent,
+        task_id,
+        profile,
+        headers,
+        message,
+    } = *req;
     if headers
         .get("a2a-version")
         .is_some_and(|value| value != A2A_PROTOCOL_VERSION)

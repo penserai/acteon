@@ -408,31 +408,35 @@ struct BootstrappedRuntime {
     server_signing_key: Option<Arc<acteon_crypto::signing::ActionSigningKey>>,
 }
 
-#[allow(clippy::too_many_arguments)]
+struct StartupSecurity {
+    secret_resolver: Arc<acteon_secrets::SecretResolver>,
+    finality_verifiers: FinalityVerifiers,
+}
+
 async fn bootstrap_runtime_and_workers<F>(
     config: &ActeonConfig,
     storage: &mut StorageAndSecurity,
     mut built: BuiltGateway,
     exec_config: &ExecutorConfig,
     loaded_outbound_tls: Option<&Arc<acteon_crypto::tls::LoadedTlsClientConfig>>,
-    finality_verifiers: FinalityVerifiers,
+    startup_security: StartupSecurity,
     http_builder: &F,
-    secret_resolver: Arc<acteon_secrets::SecretResolver>,
 ) -> Result<BootstrappedRuntime, Box<dyn std::error::Error>>
 where
     F: Fn() -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError>,
 {
-    let (reconciliation_installations, federation_finality_installations) = finality_verifiers;
+    let StartupSecurity {
+        secret_resolver,
+        finality_verifiers,
+    } = startup_security;
     let execution_runtime = install_execution_authority(
         config,
         &built.execution_providers,
         &mut built.gateway,
-        &storage.store,
+        storage,
         exec_config,
-        storage.payload_encryptor.as_ref(),
         loaded_outbound_tls,
-        reconciliation_installations,
-        federation_finality_installations,
+        finality_verifiers,
     )
     .await?;
 
@@ -548,7 +552,7 @@ async fn bind_and_serve(
 fn validate_startup_config(
     cli: &Cli,
     config: &ActeonConfig,
-) -> Result<(Arc<acteon_secrets::SecretResolver>, FinalityVerifiers), Box<dyn std::error::Error>> {
+) -> Result<StartupSecurity, Box<dyn std::error::Error>> {
     config.server.validate_exposure(
         cli.host.as_deref().unwrap_or(&config.server.host),
         config.auth.enabled,
@@ -563,7 +567,10 @@ fn validate_startup_config(
 
     // Resolve every external finality trust root before publishing any authority.
     let finality_verifiers = prepare_finality_verifiers(config)?;
-    Ok((secret_resolver, finality_verifiers))
+    Ok(StartupSecurity {
+        secret_resolver,
+        finality_verifiers,
+    })
 }
 
 #[tokio::main]
@@ -581,7 +588,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return run_subcommand(command, &config).await;
     }
 
-    let (secret_resolver, finality_verifiers) = validate_startup_config(&cli, &config)?;
+    let startup_security = validate_startup_config(&cli, &config)?;
 
     // Initialize tracing subscriber (with optional OpenTelemetry layer).
     // Must happen after config is loaded so we know whether OTel is enabled,
@@ -623,9 +630,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         built,
         &exec_config,
         loaded_outbound_tls.as_ref(),
-        finality_verifiers,
+        startup_security,
         &http_builder,
-        secret_resolver,
     )
     .await?;
 
@@ -1102,25 +1108,21 @@ fn decorate_audit_store(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn install_execution_authority(
     config: &ActeonConfig,
     execution_providers: &acteon_server::execution_authority::ExecutionProviderRegistry,
     gateway: &mut acteon_gateway::Gateway,
-    store: &Arc<dyn acteon_state::StateStore>,
+    storage: &StorageAndSecurity,
     exec_config: &ExecutorConfig,
-    payload_encryptor: Option<&Arc<acteon_crypto::PayloadEncryptor>>,
     loaded_outbound_tls: Option<&Arc<acteon_crypto::tls::LoadedTlsClientConfig>>,
-    reconciliation_installations: Vec<
-        acteon_server::execution_authority::TrustedReconciliationInstallation,
-    >,
-    federation_finality_installations: Vec<
-        acteon_server::execution_authority::TrustedFederationFinalityInstallation,
-    >,
+    finality_verifiers: FinalityVerifiers,
 ) -> Result<
     Option<Arc<acteon_server::execution_authority::ExecutionAuthorityRuntime>>,
     Box<dyn std::error::Error>,
 > {
+    let store = &storage.store;
+    let payload_encryptor = storage.payload_encryptor.as_ref();
+    let (reconciliation_installations, federation_finality_installations) = finality_verifiers;
     let Some(execution_config) = &config.execution_authority else {
         return Ok(None);
     };
