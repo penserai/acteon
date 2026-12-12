@@ -228,7 +228,7 @@ google-cloud-auth = { version = "1", default-features = false }
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "uuid", "tls-rustls-aws-lc-rs"] }
 
 # ClickHouse
-clickhouse = "0.13"
+clickhouse = "0.15"
 
 # Email / SMTP
 lettre = { version = "0.11", default-features = false, features = ["builder", "tokio1-rustls-tls", "smtp-transport"] }
