@@ -18,16 +18,16 @@ use super::{
     Gateway, chain_dispatch_failure, gateway_error_is_retryable, normalize_chain_dispatch_outcome,
 };
 
-struct AdvanceStepCtx<'a> {
-    namespace: &'a str,
-    tenant: &'a str,
-    chain_id: &'a str,
-    chain_key: &'a StateKey,
-    pending_key: &'a StateKey,
-    step_idx: usize,
-    step_config: &'a acteon_core::ChainStepConfig,
-    chain_config: &'a acteon_core::ChainConfig,
-    step_index_map: &'a std::collections::HashMap<String, usize>,
+pub(super) struct AdvanceStepCtx<'a> {
+    pub(super) namespace: &'a str,
+    pub(super) tenant: &'a str,
+    pub(super) chain_id: &'a str,
+    pub(super) chain_key: &'a StateKey,
+    pub(super) pending_key: &'a StateKey,
+    pub(super) step_idx: usize,
+    pub(super) step_config: &'a acteon_core::ChainStepConfig,
+    pub(super) chain_config: &'a acteon_core::ChainConfig,
+    pub(super) step_index_map: &'a std::collections::HashMap<String, usize>,
 }
 
 impl Gateway {
@@ -271,88 +271,24 @@ impl Gateway {
     ) -> Result<Option<Box<dyn acteon_state::LockGuard>>, GatewayError> {
         match ctx.step_config.kind() {
             StepKind::Timer(_) => {
-                self.advance_chain_timer(
-                    ctx.namespace,
-                    ctx.tenant,
-                    ctx.chain_id,
-                    ctx.chain_key,
-                    ctx.pending_key,
-                    ctx.step_idx,
-                    ctx.step_config,
-                    ctx.chain_config,
-                    chain_state,
-                    ctx.step_index_map,
-                    guard,
-                )
-                .await?;
+                self.advance_chain_timer(ctx, chain_state, guard).await?;
                 Ok(None)
             }
             StepKind::Signal(_) => {
-                self.advance_chain_signal(
-                    ctx.namespace,
-                    ctx.tenant,
-                    ctx.chain_id,
-                    ctx.chain_key,
-                    ctx.pending_key,
-                    ctx.step_idx,
-                    ctx.step_config,
-                    ctx.chain_config,
-                    chain_state,
-                    ctx.step_index_map,
-                    guard,
-                )
-                .await?;
+                self.advance_chain_signal(ctx, chain_state, guard).await?;
                 Ok(None)
             }
             StepKind::Worker(_) => {
-                self.advance_chain_worker(
-                    ctx.namespace,
-                    ctx.tenant,
-                    ctx.chain_id,
-                    ctx.chain_key,
-                    ctx.pending_key,
-                    ctx.step_idx,
-                    ctx.step_config,
-                    ctx.chain_config,
-                    chain_state,
-                    ctx.step_index_map,
-                    guard,
-                )
-                .await?;
+                self.advance_chain_worker(ctx, chain_state, guard).await?;
                 Ok(None)
             }
             StepKind::SubChain(_) => {
-                self.advance_chain_sub_chain(
-                    ctx.namespace,
-                    ctx.tenant,
-                    ctx.chain_id,
-                    ctx.chain_key,
-                    ctx.pending_key,
-                    ctx.step_idx,
-                    ctx.step_config,
-                    ctx.chain_config,
-                    chain_state,
-                    ctx.step_index_map,
-                    guard,
-                )
-                .await?;
+                self.advance_chain_sub_chain(ctx, chain_state, guard)
+                    .await?;
                 Ok(None)
             }
             StepKind::Parallel(_) => {
-                self.advance_chain_parallel(
-                    ctx.namespace,
-                    ctx.tenant,
-                    ctx.chain_id,
-                    ctx.chain_key,
-                    ctx.pending_key,
-                    ctx.step_idx,
-                    ctx.step_config,
-                    ctx.chain_config,
-                    chain_state,
-                    ctx.step_index_map,
-                    guard,
-                )
-                .await?;
+                self.advance_chain_parallel(ctx, chain_state, guard).await?;
                 Ok(None)
             }
             StepKind::Provider | StepKind::Dispatch(_) => Ok(Some(guard)),
@@ -391,18 +327,8 @@ impl Gateway {
                 .unwrap_or(0)
                 + 1
         });
-        let (step_action, dispatch_preflight_error) = self.build_chain_step_action(
-            ctx.namespace,
-            ctx.tenant,
-            ctx.chain_id,
-            ctx.step_idx,
-            ctx.step_config,
-            ctx.chain_config,
-            chain_state,
-            dispatch_config,
-            next_attempt,
-            payload,
-        );
+        let (step_action, dispatch_preflight_error) =
+            self.build_chain_step_action(ctx, chain_state, dispatch_config, next_attempt, payload);
         (
             retained_attempt,
             next_attempt,
@@ -494,17 +420,7 @@ impl Gateway {
 
         if dispatch_config.is_none()
             && !self
-                .enforce_chain_step_quota(
-                    ctx.namespace,
-                    ctx.tenant,
-                    ctx.chain_id,
-                    ctx.chain_key,
-                    &step_dedup_key,
-                    ctx.step_idx,
-                    ctx.step_config,
-                    chain_state,
-                    &mut step_action,
-                )
+                .enforce_chain_step_quota(ctx, &step_dedup_key, chain_state, &mut step_action)
                 .await?
         {
             return Self::release_chain_lock(guard).await;
@@ -736,15 +652,9 @@ impl Gateway {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_chain_step_action(
         &self,
-        namespace: &str,
-        tenant: &str,
-        chain_id: &str,
-        step_idx: usize,
-        step_config: &acteon_core::ChainStepConfig,
-        chain_config: &acteon_core::ChainConfig,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &ChainState,
         dispatch_config: Option<&acteon_core::DispatchStepConfig>,
         next_attempt: u32,
@@ -755,19 +665,20 @@ impl Gateway {
         let (provider, action_type) = dispatch_config.map_or_else(
             || {
                 (
-                    step_config.provider.as_str(),
-                    step_config.action_type.as_str(),
+                    ctx.step_config.provider.as_str(),
+                    ctx.step_config.action_type.as_str(),
                 )
             },
             |config| (config.provider.as_str(), config.action_type.as_str()),
         );
-        let mut step_action = Action::new(namespace, tenant, provider, action_type, payload);
+        let mut step_action =
+            Action::new(ctx.namespace, ctx.tenant, provider, action_type, payload);
         let mut dispatch_preflight_error = None;
 
         if let Some(config) = dispatch_config {
             let stable_identity = format!(
-                "{namespace}\0{tenant}\0{chain_id}\0{}\0{next_attempt}",
-                step_config.name
+                "{}\0{}\0{}\0{}\0{next_attempt}",
+                ctx.namespace, ctx.tenant, ctx.chain_id, ctx.step_config.name
             );
             step_action.id = ActionId::new(format!(
                 "chain-dispatch-{}",
@@ -804,11 +715,11 @@ impl Gateway {
             step_action
                 .metadata
                 .labels
-                .insert(CHAIN_PARENT_ID_LABEL.to_owned(), chain_id.to_owned());
+                .insert(CHAIN_PARENT_ID_LABEL.to_owned(), ctx.chain_id.to_owned());
             step_action
                 .metadata
                 .labels
-                .insert(CHAIN_PARENT_STEP_LABEL.to_owned(), step_idx.to_string());
+                .insert(CHAIN_PARENT_STEP_LABEL.to_owned(), ctx.step_idx.to_string());
             step_action
                 .metadata
                 .labels
@@ -820,9 +731,9 @@ impl Gateway {
                     &serde_json::Value::String(template.clone()),
                     &chain_state.origin_action,
                     &chain_state.step_results,
-                    &chain_config.steps,
-                    chain_id,
-                    step_idx,
+                    &ctx.chain_config.steps,
+                    ctx.chain_id,
+                    ctx.step_idx,
                     &chain_state.execution_path,
                     &chain_state.parallel_sub_results,
                 );
@@ -840,8 +751,8 @@ impl Gateway {
                 }
             } else {
                 Some(format!(
-                    "chain-dispatch:{chain_id}:{}:a{next_attempt}",
-                    step_config.name
+                    "chain-dispatch:{}:{}:a{next_attempt}",
+                    ctx.chain_id, ctx.step_config.name
                 ))
             };
         }
@@ -849,16 +760,10 @@ impl Gateway {
         (step_action, dispatch_preflight_error)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn enforce_chain_step_quota(
         &self,
-        namespace: &str,
-        tenant: &str,
-        chain_id: &str,
-        chain_key: &StateKey,
+        ctx: &AdvanceStepCtx<'_>,
         step_dedup_key: &StateKey,
-        step_idx: usize,
-        step_config: &acteon_core::ChainStepConfig,
         chain_state: &mut ChainState,
         step_action: &mut Action,
     ) -> Result<bool, GatewayError> {
@@ -890,8 +795,8 @@ impl Gateway {
                 } if overage_behavior.starts_with("degrade:") && hops < MAX_QUOTA_DEGRADE_HOPS => {
                     if let Some(fallback) = overage_behavior.strip_prefix("degrade:") {
                         info!(
-                            chain_id = %chain_id,
-                            step = %step_config.name,
+                            chain_id = %ctx.chain_id,
+                            step = %ctx.step_config.name,
                             from = %step_action.provider,
                             to = %fallback,
                             "quota exceeded — degrading chain step to fallback provider"
@@ -919,37 +824,22 @@ impl Gateway {
             }
         }
         if blocked.is_some() {
-            self.fail_chain_on_quota_exceeded(
-                namespace,
-                tenant,
-                chain_id,
-                chain_key,
-                step_dedup_key,
-                step_idx,
-                step_config,
-                chain_state,
-            )
-            .await?;
+            self.fail_chain_on_quota_exceeded(ctx, step_dedup_key, chain_state)
+                .await?;
             return Ok(false);
         }
         Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn fail_chain_on_quota_exceeded(
         &self,
-        namespace: &str,
-        tenant: &str,
-        chain_id: &str,
-        chain_key: &StateKey,
+        ctx: &AdvanceStepCtx<'_>,
         step_dedup_key: &StateKey,
-        step_idx: usize,
-        step_config: &acteon_core::ChainStepConfig,
         chain_state: &mut ChainState,
     ) -> Result<(), GatewayError> {
         let now = self.clock.now();
-        chain_state.step_results[step_idx] = Some(StepResult {
-            step_name: step_config.name.clone(),
+        chain_state.step_results[ctx.step_idx] = Some(StepResult {
+            step_name: ctx.step_config.name.clone(),
             success: false,
             response_body: None,
             error: Some("quota exceeded — chain step blocked".to_string()),
@@ -959,16 +849,16 @@ impl Gateway {
         });
         chain_state.status = ChainStatus::Failed;
         chain_state.updated_at = now;
-        self.persist_chain_state(chain_key, chain_state, self.completed_chain_ttl)
+        self.persist_chain_state(ctx.chain_key, chain_state, self.completed_chain_ttl)
             .await?;
-        self.cleanup_pending_chain(namespace, tenant, chain_id)
+        self.cleanup_pending_chain(ctx.namespace, ctx.tenant, ctx.chain_id)
             .await?;
         self.metrics.increment_chains_failed();
-        if let Some(ref sr) = chain_state.step_results[step_idx] {
+        if let Some(ref sr) = chain_state.step_results[ctx.step_idx] {
             self.emit_chain_step_audit(
                 chain_state,
-                step_config,
-                step_idx,
+                ctx.step_config,
+                ctx.step_idx,
                 "chain_step_quota_exceeded",
                 sr,
                 Duration::ZERO,
