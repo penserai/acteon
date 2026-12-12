@@ -5,27 +5,15 @@ use tracing::{info, warn};
 
 use acteon_core::chain::WaitState;
 use acteon_core::{
-    Action, ActionOutcome, ChainConfig, ChainState, ChainStatus, ChainStepConfig, StepKind,
-    StepResult, StreamEvent, StreamEventType,
+    Action, ActionOutcome, ChainState, ChainStatus, ChainStepConfig, StepKind, StepResult,
+    StreamEvent, StreamEventType,
 };
 use acteon_state::{KeyKind, StateKey};
 
 use crate::error::GatewayError;
 
+use super::advance::AdvanceStepCtx;
 use super::{Gateway, chain_step_action_type};
-
-/// Shared immutable context for advancing a parallel chain step.
-struct ParallelStepCtx<'a> {
-    namespace: &'a str,
-    tenant: &'a str,
-    chain_id: &'a str,
-    chain_key: &'a StateKey,
-    pending_key: &'a StateKey,
-    step_idx: usize,
-    step_config: &'a ChainStepConfig,
-    chain_config: &'a ChainConfig,
-    step_index_map: &'a HashMap<String, usize>,
-}
 
 /// Aggregated outcomes from executing a parallel group's sub-steps.
 struct ParallelAggregation {
@@ -41,38 +29,18 @@ impl Gateway {
     ///
     /// Extracted from `advance_chain()` to keep the async state machine smaller
     /// (avoids stack overflows in debug builds).
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn advance_chain_parallel(
         &self,
-        namespace: &str,
-        tenant: &str,
-        chain_id: &str,
-        chain_key: &StateKey,
-        pending_key: &StateKey,
-        step_idx: usize,
-        step_config: &ChainStepConfig,
-        chain_config: &ChainConfig,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &mut ChainState,
-        step_index_map: &HashMap<String, usize>,
         guard: Box<dyn acteon_state::LockGuard>,
     ) -> Result<(), GatewayError> {
-        let ctx = ParallelStepCtx {
-            namespace,
-            tenant,
-            chain_id,
-            chain_key,
-            pending_key,
-            step_idx,
-            step_config,
-            chain_config,
-            step_index_map,
-        };
-        let StepKind::Parallel(group) = step_config.kind() else {
+        let StepKind::Parallel(group) = ctx.step_config.kind() else {
             unreachable!("advance_chain_parallel called on a non-parallel step")
         };
 
         let result = self
-            .advance_chain_parallel_inner(&ctx, group, chain_state)
+            .advance_chain_parallel_inner(ctx, group, chain_state)
             .await;
         if result.is_ok() {
             guard
@@ -87,7 +55,7 @@ impl Gateway {
 
     async fn advance_chain_parallel_inner(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         group: &acteon_core::chain::ParallelStepGroup,
         chain_state: &mut ChainState,
     ) -> Result<(), GatewayError> {
@@ -217,7 +185,7 @@ impl Gateway {
 
     async fn claim_parallel_sub_step_dedup_keys(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &ChainState,
         pending_sub_steps: &[&ChainStepConfig],
     ) -> Result<Vec<StateKey>, GatewayError> {
@@ -249,7 +217,7 @@ impl Gateway {
 
     async fn init_parallel_execution_state(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         group: &acteon_core::chain::ParallelStepGroup,
         chain_state: &mut ChainState,
     ) -> Result<(), GatewayError> {
@@ -280,7 +248,7 @@ impl Gateway {
     }
 
     fn resolve_parallel_sub_payloads(
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &ChainState,
         pending_sub_steps: &[&ChainStepConfig],
     ) -> Vec<serde_json::Value> {
@@ -305,7 +273,7 @@ impl Gateway {
     /// pending sub-step before any provider runs.
     async fn write_parallel_sub_step_intents(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &ChainState,
         pending_sub_steps: &[&ChainStepConfig],
         sub_payloads: &[serde_json::Value],
@@ -373,7 +341,7 @@ impl Gateway {
 
     async fn run_parallel_sub_steps(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         group: &acteon_core::chain::ParallelStepGroup,
         chain_state: &ChainState,
         pending_sub_steps: &[&ChainStepConfig],
@@ -439,7 +407,7 @@ impl Gateway {
 
     async fn handle_parallel_group_timeout(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &mut ChainState,
         group_timeout: Duration,
         sub_dedup_keys: &[StateKey],
@@ -466,7 +434,7 @@ impl Gateway {
 
     async fn park_parallel_waiting_provider(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &mut ChainState,
         pending_provider: Vec<acteon_core::chain::PendingProviderStep>,
         now: chrono::DateTime<chrono::Utc>,
@@ -490,7 +458,7 @@ impl Gateway {
 
     async fn finalize_parallel_step(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         group: &acteon_core::chain::ParallelStepGroup,
         chain_state: &mut ChainState,
         aggregation: ParallelAggregation,
@@ -558,7 +526,7 @@ impl Gateway {
     /// already-registered provider attempts before declaring sub-steps failed.
     async fn observe_parallel_timeout_authority(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &ChainState,
         pending_sub_steps: &[&ChainStepConfig],
         sub_payloads: &[serde_json::Value],
@@ -598,7 +566,7 @@ impl Gateway {
     #[allow(clippy::too_many_arguments)]
     async fn aggregate_parallel_results(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         group: &acteon_core::chain::ParallelStepGroup,
         chain_state: &mut ChainState,
         pending_sub_steps: &[&ChainStepConfig],
@@ -710,7 +678,7 @@ impl Gateway {
     #[allow(clippy::too_many_arguments)]
     async fn advance_or_complete_parallel_step(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &mut ChainState,
         parent_result: &StepResult,
         parent_duration: Duration,
@@ -791,7 +759,7 @@ impl Gateway {
     /// Apply the parent parallel step's `on_failure` policy (`Abort`, `Skip`, or `Dlq`).
     async fn handle_parallel_step_failure(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &mut ChainState,
         parent_result: &StepResult,
         parent_duration: Duration,
@@ -875,7 +843,7 @@ impl Gateway {
     /// Persist terminal chain failure, clean up pending state, and emit audit + stream events.
     async fn fail_parallel_chain(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &mut ChainState,
         parent_result: &StepResult,
         duration: Duration,
@@ -910,7 +878,7 @@ impl Gateway {
     /// Emit a `ChainStepCompleted` stream event for a parallel parent step.
     fn emit_parallel_step_stream_event(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &ChainState,
         now: chrono::DateTime<chrono::Utc>,
         success: bool,
@@ -936,7 +904,7 @@ impl Gateway {
     /// Emit a `ChainCompleted` stream event for a terminal parallel chain transition.
     fn emit_parallel_chain_completed_event(
         &self,
-        ctx: &ParallelStepCtx<'_>,
+        ctx: &AdvanceStepCtx<'_>,
         chain_state: &ChainState,
         now: chrono::DateTime<chrono::Utc>,
         status: &str,
