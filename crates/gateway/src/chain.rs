@@ -19,6 +19,16 @@ use acteon_core::chain::{ChainStepConfig, StepResult};
 /// The `execution_path` parameter tracks the ordered list of step names that
 /// have been executed so far. For `{{prev.*}}` in branching chains, this is
 /// used to find the actual previous step rather than relying on array index.
+struct TemplateContext<'a> {
+    origin: &'a Action,
+    step_results: &'a [Option<StepResult>],
+    steps_config: &'a [ChainStepConfig],
+    chain_id: &'a str,
+    step_index: usize,
+    execution_path: &'a [String],
+    parallel_sub_results: &'a HashMap<String, StepResult>,
+}
+
 #[allow(clippy::too_many_arguments, clippy::implicit_hasher)]
 pub fn resolve_template(
     template: &serde_json::Value,
@@ -30,84 +40,47 @@ pub fn resolve_template(
     execution_path: &[String],
     parallel_sub_results: &HashMap<String, StepResult>,
 ) -> serde_json::Value {
+    let ctx = TemplateContext {
+        origin,
+        step_results,
+        steps_config,
+        chain_id,
+        step_index,
+        execution_path,
+        parallel_sub_results,
+    };
+    resolve_template_value(template, &ctx)
+}
+
+fn resolve_template_value(
+    template: &serde_json::Value,
+    ctx: &TemplateContext<'_>,
+) -> serde_json::Value {
     match template {
-        serde_json::Value::String(s) => resolve_string(
-            s,
-            origin,
-            step_results,
-            steps_config,
-            chain_id,
-            step_index,
-            execution_path,
-            parallel_sub_results,
-        ),
+        serde_json::Value::String(s) => resolve_string(s, ctx),
         serde_json::Value::Object(map) => {
             let mut result = serde_json::Map::new();
             for (k, v) in map {
-                result.insert(
-                    k.clone(),
-                    resolve_template(
-                        v,
-                        origin,
-                        step_results,
-                        steps_config,
-                        chain_id,
-                        step_index,
-                        execution_path,
-                        parallel_sub_results,
-                    ),
-                );
+                result.insert(k.clone(), resolve_template_value(v, ctx));
             }
             serde_json::Value::Object(result)
         }
-        serde_json::Value::Array(arr) => serde_json::Value::Array(
-            arr.iter()
-                .map(|v| {
-                    resolve_template(
-                        v,
-                        origin,
-                        step_results,
-                        steps_config,
-                        chain_id,
-                        step_index,
-                        execution_path,
-                        parallel_sub_results,
-                    )
-                })
-                .collect(),
-        ),
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(|v| resolve_template_value(v, ctx)).collect())
+        }
         // Primitives pass through unchanged.
         other => other.clone(),
     }
 }
 
 /// Resolve a single string value, handling both full-replacement and inline substitution.
-#[allow(clippy::too_many_arguments)]
-fn resolve_string(
-    s: &str,
-    origin: &Action,
-    step_results: &[Option<StepResult>],
-    steps_config: &[ChainStepConfig],
-    chain_id: &str,
-    step_index: usize,
-    execution_path: &[String],
-    parallel_sub_results: &HashMap<String, StepResult>,
-) -> serde_json::Value {
+fn resolve_string(s: &str, ctx: &TemplateContext<'_>) -> serde_json::Value {
     let trimmed = s.trim();
 
     // If the entire string is a single {{expr}}, preserve the JSON type.
     if trimmed.starts_with("{{") && trimmed.ends_with("}}") && count_patterns(trimmed) == 1 {
         let expr = &trimmed[2..trimmed.len() - 2];
-        return resolve_expr(
-            expr,
-            origin,
-            step_results,
-            steps_config,
-            chain_id,
-            step_index,
-            execution_path,
-            parallel_sub_results,
-        );
+        return resolve_expr(expr, ctx);
     }
 
     // Otherwise, do inline string replacement for all {{...}} patterns.
@@ -118,16 +91,7 @@ fn resolve_string(
         };
         let full_end = start + end + 2;
         let expr = &result[start + 2..start + end];
-        let value = resolve_expr(
-            expr,
-            origin,
-            step_results,
-            steps_config,
-            chain_id,
-            step_index,
-            execution_path,
-            parallel_sub_results,
-        );
+        let value = resolve_expr(expr, ctx);
         let replacement = json_to_inline_string(&value);
         result.replace_range(start..full_end, &replacement);
     }
@@ -151,36 +115,26 @@ fn count_patterns(s: &str) -> usize {
 }
 
 /// Resolve a single expression like `origin.payload.query` or `prev.body.results`.
-#[allow(clippy::too_many_arguments)]
-fn resolve_expr(
-    expr: &str,
-    origin: &Action,
-    step_results: &[Option<StepResult>],
-    steps_config: &[ChainStepConfig],
-    chain_id: &str,
-    step_index: usize,
-    execution_path: &[String],
-    parallel_sub_results: &HashMap<String, StepResult>,
-) -> serde_json::Value {
+fn resolve_expr(expr: &str, ctx: &TemplateContext<'_>) -> serde_json::Value {
     let parts: Vec<&str> = expr.split('.').collect();
 
     match parts.first().copied() {
-        Some("origin") => resolve_origin(&parts[1..], origin),
+        Some("origin") => resolve_origin(&parts[1..], ctx.origin),
         Some("prev") => resolve_prev(
             &parts[1..],
-            step_results,
-            steps_config,
-            step_index,
-            execution_path,
+            ctx.step_results,
+            ctx.steps_config,
+            ctx.step_index,
+            ctx.execution_path,
         ),
         Some("steps") => resolve_named_step(
             &parts[1..],
-            step_results,
-            steps_config,
-            parallel_sub_results,
+            ctx.step_results,
+            ctx.steps_config,
+            ctx.parallel_sub_results,
         ),
-        Some("chain_id") => serde_json::Value::String(chain_id.to_owned()),
-        Some("step_index") => serde_json::json!(step_index),
+        Some("chain_id") => serde_json::Value::String(ctx.chain_id.to_owned()),
+        Some("step_index") => serde_json::json!(ctx.step_index),
         _ => serde_json::Value::Null,
     }
 }
