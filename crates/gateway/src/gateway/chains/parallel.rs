@@ -118,7 +118,6 @@ impl Gateway {
         let aggregation = self
             .aggregate_parallel_results(
                 ctx,
-                group,
                 chain_state,
                 &pending_sub_steps,
                 &sub_payloads,
@@ -503,10 +502,8 @@ impl Gateway {
                 chain_state,
                 &parent_result,
                 parent_duration,
-                parent_audit_payload.as_ref(),
                 now,
                 "chain_step_completed",
-                true,
             )
             .await
         } else {
@@ -563,17 +560,18 @@ impl Gateway {
 
     /// Process freshly-dispatched sub-step results, emit their audit records,
     /// and fold in pre-existing results from a prior run (resumption case).
-    #[allow(clippy::too_many_arguments)]
     async fn aggregate_parallel_results(
         &self,
         ctx: &AdvanceStepCtx<'_>,
-        group: &acteon_core::chain::ParallelStepGroup,
         chain_state: &mut ChainState,
         pending_sub_steps: &[&ChainStepConfig],
         sub_payloads: &[serde_json::Value],
         results: &[(String, ActionOutcome, Duration)],
         now: chrono::DateTime<chrono::Utc>,
     ) -> ParallelAggregation {
+        let StepKind::Parallel(group) = ctx.step_config.kind() else {
+            unreachable!("aggregate_parallel_results called on a non-parallel step")
+        };
         let mut merged_body = serde_json::Map::new();
         let mut all_success = true;
         let mut any_success = false;
@@ -627,12 +625,14 @@ impl Gateway {
                     .and_then(|&i| sub_payloads.get(i));
                 self.emit_parallel_step_audit(
                     chain_state,
-                    sub_config,
-                    ctx.step_idx,
-                    audit_outcome,
-                    &sub_result,
-                    *elapsed,
-                    audit_payload,
+                    &super::lifecycle::ChainStepAudit {
+                        step_config: sub_config,
+                        step_idx: ctx.step_idx,
+                        outcome: audit_outcome,
+                        step_result: &sub_result,
+                        step_duration: *elapsed,
+                        step_payload: audit_payload,
+                    },
                     Some(&ctx.step_config.name),
                 )
                 .await;
@@ -675,18 +675,17 @@ impl Gateway {
 
     /// Evaluate branches on a completed (or skipped) parallel step and either
     /// advance to the next step or mark the chain completed.
-    #[allow(clippy::too_many_arguments)]
     async fn advance_or_complete_parallel_step(
         &self,
         ctx: &AdvanceStepCtx<'_>,
         chain_state: &mut ChainState,
         parent_result: &StepResult,
         parent_duration: Duration,
-        parent_audit_payload: Option<&serde_json::Value>,
         now: chrono::DateTime<chrono::Utc>,
         step_audit_outcome: &str,
-        step_success: bool,
     ) -> Result<(), GatewayError> {
+        let step_success = parent_result.success;
+        let parent_audit_payload = parent_result.response_body.as_ref();
         let next_step_idx = Self::resolve_next_step(
             ctx.chain_config,
             ctx.step_idx,
@@ -710,12 +709,14 @@ impl Gateway {
                 .await?;
             self.emit_parallel_step_audit(
                 chain_state,
-                ctx.step_config,
-                ctx.step_idx,
-                step_audit_outcome,
-                parent_result,
-                parent_duration,
-                parent_audit_payload,
+                &super::lifecycle::ChainStepAudit {
+                    step_config: ctx.step_config,
+                    step_idx: ctx.step_idx,
+                    outcome: step_audit_outcome,
+                    step_result: parent_result,
+                    step_duration: parent_duration,
+                    step_payload: parent_audit_payload,
+                },
                 None,
             )
             .await;
@@ -736,12 +737,14 @@ impl Gateway {
             self.metrics.increment_chains_completed();
             self.emit_parallel_step_audit(
                 chain_state,
-                ctx.step_config,
-                ctx.step_idx,
-                step_audit_outcome,
-                parent_result,
-                parent_duration,
-                parent_audit_payload,
+                &super::lifecycle::ChainStepAudit {
+                    step_config: ctx.step_config,
+                    step_idx: ctx.step_idx,
+                    outcome: step_audit_outcome,
+                    step_result: parent_result,
+                    step_duration: parent_duration,
+                    step_payload: parent_audit_payload,
+                },
                 None,
             )
             .await;
@@ -795,10 +798,8 @@ impl Gateway {
                     chain_state,
                     parent_result,
                     parent_duration,
-                    parent_audit_payload,
                     now,
                     "chain_step_skipped",
-                    false,
                 )
                 .await?;
             }
@@ -859,12 +860,14 @@ impl Gateway {
         self.metrics.increment_chains_failed();
         self.emit_parallel_step_audit(
             chain_state,
-            ctx.step_config,
-            ctx.step_idx,
-            "chain_step_failed",
-            parent_result,
-            duration,
-            audit_payload,
+            &super::lifecycle::ChainStepAudit {
+                step_config: ctx.step_config,
+                step_idx: ctx.step_idx,
+                outcome: "chain_step_failed",
+                step_result: parent_result,
+                step_duration: duration,
+                step_payload: audit_payload,
+            },
             None,
         )
         .await;

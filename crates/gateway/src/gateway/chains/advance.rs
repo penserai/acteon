@@ -18,16 +18,16 @@ use super::{
     Gateway, chain_dispatch_failure, gateway_error_is_retryable, normalize_chain_dispatch_outcome,
 };
 
-pub(super) struct AdvanceStepCtx<'a> {
-    pub(super) namespace: &'a str,
-    pub(super) tenant: &'a str,
-    pub(super) chain_id: &'a str,
-    pub(super) chain_key: &'a StateKey,
-    pub(super) pending_key: &'a StateKey,
-    pub(super) step_idx: usize,
-    pub(super) step_config: &'a acteon_core::ChainStepConfig,
-    pub(super) chain_config: &'a acteon_core::ChainConfig,
-    pub(super) step_index_map: &'a std::collections::HashMap<String, usize>,
+pub(crate) struct AdvanceStepCtx<'a> {
+    pub(crate) namespace: &'a str,
+    pub(crate) tenant: &'a str,
+    pub(crate) chain_id: &'a str,
+    pub(crate) chain_key: &'a StateKey,
+    pub(crate) pending_key: &'a StateKey,
+    pub(crate) step_idx: usize,
+    pub(crate) step_config: &'a acteon_core::ChainStepConfig,
+    pub(crate) chain_config: &'a acteon_core::ChainConfig,
+    pub(crate) step_index_map: &'a std::collections::HashMap<String, usize>,
 }
 
 impl Gateway {
@@ -93,7 +93,6 @@ impl Gateway {
                 tenant,
                 chain_id,
                 &chain_key,
-                step_idx,
                 &chain_config,
                 &mut chain_state,
             )
@@ -218,17 +217,16 @@ impl Gateway {
         Ok(job.root_definition().clone())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn fail_chain_definition_changed(
         &self,
         namespace: &str,
         tenant: &str,
         chain_id: &str,
         chain_key: &StateKey,
-        step_idx: usize,
         chain_config: &acteon_core::ChainConfig,
         chain_state: &mut ChainState,
     ) -> Result<(), GatewayError> {
+        let step_idx = chain_state.current_step;
         chain_state.status = ChainStatus::Failed;
         chain_state.terminal_outcome = Some("chain_definition_changed".to_owned());
         chain_state.updated_at = self.clock.now();
@@ -548,12 +546,14 @@ impl Gateway {
         if let Some(ref sr) = chain_state.step_results[ctx.step_idx] {
             self.emit_chain_step_audit(
                 chain_state,
-                ctx.step_config,
-                ctx.step_idx,
-                "chain_step_failed",
-                sr,
-                Duration::ZERO,
-                None,
+                &super::lifecycle::ChainStepAudit {
+                    step_config: ctx.step_config,
+                    step_idx: ctx.step_idx,
+                    outcome: "chain_step_failed",
+                    step_result: sr,
+                    step_duration: Duration::ZERO,
+                    step_payload: None,
+                },
             )
             .await;
         }
@@ -857,12 +857,14 @@ impl Gateway {
         if let Some(ref sr) = chain_state.step_results[ctx.step_idx] {
             self.emit_chain_step_audit(
                 chain_state,
-                ctx.step_config,
-                ctx.step_idx,
-                "chain_step_quota_exceeded",
-                sr,
-                Duration::ZERO,
-                None,
+                &super::lifecycle::ChainStepAudit {
+                    step_config: ctx.step_config,
+                    step_idx: ctx.step_idx,
+                    outcome: "chain_step_quota_exceeded",
+                    step_result: sr,
+                    step_duration: Duration::ZERO,
+                    step_payload: None,
+                },
             )
             .await;
         }

@@ -16,6 +16,15 @@ use crate::error::GatewayError;
 use super::Gateway;
 use crate::gateway::GatewayListPage;
 
+pub(super) struct ChainStepAudit<'a> {
+    pub(super) step_config: &'a ChainStepConfig,
+    pub(super) step_idx: usize,
+    pub(super) outcome: &'a str,
+    pub(super) step_result: &'a StepResult,
+    pub(super) step_duration: std::time::Duration,
+    pub(super) step_payload: Option<&'a serde_json::Value>,
+}
+
 impl Gateway {
     /// Persist chain state to the state store.
     ///
@@ -142,46 +151,40 @@ impl Gateway {
     /// [`emit_parallel_step_audit`] instead — it enriches the record with
     /// parallel-specific metadata (join policy, parent step name, sub-step
     /// results).
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn emit_chain_step_audit(
         &self,
         chain_state: &ChainState,
-        step_config: &ChainStepConfig,
-        step_idx: usize,
-        outcome: &str,
-        step_result: &StepResult,
-        step_duration: std::time::Duration,
-        step_payload: Option<&serde_json::Value>,
+        audit: &ChainStepAudit<'_>,
     ) {
         // Mirror the step transition into the execution history log so the
         // per-execution timeline is complete (parallel sub-steps are
         // excluded to bound event volume; their results live in the audit
         // trail and `parallel_sub_results`).
-        let attempt = step_result.attempt.unwrap_or(0);
-        let history_event = match outcome {
+        let attempt = audit.step_result.attempt.unwrap_or(0);
+        let history_event = match audit.outcome {
             "chain_step_completed" => Some(ExecutionEventType::StepCompleted {
-                step_name: step_config.name.clone(),
-                step_index: step_idx,
+                step_name: audit.step_config.name.clone(),
+                step_index: audit.step_idx,
                 attempt,
             }),
             "chain_step_failed" | "chain_step_quota_exceeded" | "chain_step_timed_out" => {
                 Some(ExecutionEventType::StepFailed {
-                    step_name: step_config.name.clone(),
-                    step_index: step_idx,
+                    step_name: audit.step_config.name.clone(),
+                    step_index: audit.step_idx,
                     attempt,
-                    error: step_result.error.clone().unwrap_or_default(),
+                    error: audit.step_result.error.clone().unwrap_or_default(),
                 })
             }
             "chain_step_skipped" => Some(ExecutionEventType::StepSkipped {
-                step_name: step_config.name.clone(),
-                step_index: step_idx,
-                error: step_result.error.clone(),
+                step_name: audit.step_config.name.clone(),
+                step_index: audit.step_idx,
+                error: audit.step_result.error.clone(),
             }),
             "chain_step_retrying" => Some(ExecutionEventType::StepRetrying {
-                step_name: step_config.name.clone(),
-                step_index: step_idx,
+                step_name: audit.step_config.name.clone(),
+                step_index: audit.step_idx,
                 attempt,
-                error: step_result.error.clone().unwrap_or_default(),
+                error: audit.step_result.error.clone().unwrap_or_default(),
             }),
             _ => None,
         };
@@ -196,17 +199,8 @@ impl Gateway {
             .await;
         }
 
-        self.emit_chain_step_audit_inner(
-            chain_state,
-            step_config,
-            step_idx,
-            outcome,
-            step_result,
-            step_duration,
-            step_payload,
-            None,
-        )
-        .await;
+        self.emit_chain_step_audit_inner(chain_state, audit, None)
+            .await;
     }
 
     /// Emit a step-level audit record for a parallel sub-step or parent
@@ -216,29 +210,14 @@ impl Gateway {
     /// when `Some`. When `None` and `step_config.is_parallel()`, the record
     /// is identified as a parallel parent step with join policy and sub-step
     /// result summary.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn emit_parallel_step_audit(
         &self,
         chain_state: &ChainState,
-        step_config: &ChainStepConfig,
-        step_idx: usize,
-        outcome: &str,
-        step_result: &StepResult,
-        step_duration: std::time::Duration,
-        step_payload: Option<&serde_json::Value>,
+        audit: &ChainStepAudit<'_>,
         parent_step_name: Option<&str>,
     ) {
-        self.emit_chain_step_audit_inner(
-            chain_state,
-            step_config,
-            step_idx,
-            outcome,
-            step_result,
-            step_duration,
-            step_payload,
-            parent_step_name,
-        )
-        .await;
+        self.emit_chain_step_audit_inner(chain_state, audit, parent_step_name)
+            .await;
     }
 
     fn build_chain_step_audit_details(
@@ -315,16 +294,10 @@ impl Gateway {
 
     /// Inner implementation shared by [`emit_chain_step_audit`] and
     /// [`emit_parallel_step_audit`].
-    #[allow(clippy::too_many_arguments)]
     async fn emit_chain_step_audit_inner(
         &self,
         chain_state: &ChainState,
-        step_config: &ChainStepConfig,
-        step_idx: usize,
-        outcome: &str,
-        step_result: &StepResult,
-        step_duration: std::time::Duration,
-        step_payload: Option<&serde_json::Value>,
+        step_audit: &ChainStepAudit<'_>,
         parent_step_name: Option<&str>,
     ) {
         let Some(ref audit) = self.audit else {
@@ -332,15 +305,15 @@ impl Gateway {
         };
         let (outcome_details, provider, action_type) = Self::build_chain_step_audit_details(
             chain_state,
-            step_config,
-            step_idx,
-            step_result,
+            step_audit.step_config,
+            step_audit.step_idx,
+            step_audit.step_result,
             parent_step_name,
         );
 
         #[allow(clippy::cast_possible_truncation)]
-        let dispatched_at = step_result.completed_at
-            - chrono::Duration::milliseconds(step_duration.as_millis() as i64);
+        let dispatched_at = step_audit.step_result.completed_at
+            - chrono::Duration::milliseconds(step_audit.step_duration.as_millis() as i64);
 
         #[allow(clippy::cast_possible_wrap)]
         let expires_at = self
@@ -349,7 +322,7 @@ impl Gateway {
             .map(|secs| dispatched_at + chrono::Duration::seconds(secs as i64));
 
         let action_payload = if self.audit_store_payload {
-            step_payload.cloned()
+            step_audit.step_payload.cloned()
         } else {
             None
         };
@@ -364,14 +337,14 @@ impl Gateway {
             action_type,
             verdict: "chain".to_owned(),
             matched_rule: None,
-            outcome: outcome.to_owned(),
+            outcome: step_audit.outcome.to_owned(),
             action_payload,
             verdict_details: serde_json::json!({}),
             outcome_details,
             metadata: enrich_audit_metadata(&chain_state.origin_action),
             dispatched_at,
-            completed_at: step_result.completed_at,
-            duration_ms: u64::try_from(step_duration.as_millis()).unwrap_or(u64::MAX),
+            completed_at: step_audit.step_result.completed_at,
+            duration_ms: u64::try_from(step_audit.step_duration.as_millis()).unwrap_or(u64::MAX),
             expires_at,
             caller_id: chain_state
                 .caller

@@ -1,5 +1,6 @@
 mod approvals;
 mod chains;
+pub(crate) use chains::AdvanceStepCtx;
 mod dispatch;
 mod execution;
 mod playground;

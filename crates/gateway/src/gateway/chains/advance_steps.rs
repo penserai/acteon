@@ -49,21 +49,8 @@ impl Gateway {
                         None,
                         now,
                     );
-                    self.complete_wait_step(
-                        ctx.namespace,
-                        ctx.tenant,
-                        ctx.chain_id,
-                        ctx.chain_key,
-                        ctx.pending_key,
-                        ctx.chain_config,
-                        chain_state,
-                        ctx.step_idx,
-                        ctx.step_config,
-                        step_result,
-                        ctx.step_index_map,
-                        "chain_step_completed",
-                    )
-                    .await?;
+                    self.complete_wait_step(ctx, chain_state, step_result, "chain_step_completed")
+                        .await?;
                 } else {
                     // Spurious wake — re-arm at the fire time (or the
                     // chain deadline, whichever is first).
@@ -163,30 +150,19 @@ impl Gateway {
                 .await?;
             self.emit_chain_step_audit(
                 chain_state,
-                ctx.step_config,
-                ctx.step_idx,
-                "chain_step_timed_out",
-                &step_result,
-                Duration::ZERO,
-                None,
+                &super::lifecycle::ChainStepAudit {
+                    step_config: ctx.step_config,
+                    step_idx: ctx.step_idx,
+                    outcome: "chain_step_timed_out",
+                    step_result: &step_result,
+                    step_duration: Duration::ZERO,
+                    step_payload: None,
+                },
             )
             .await;
         } else {
             chain_state.status = ChainStatus::Running;
-            self.fail_wait_step(
-                ctx.namespace,
-                ctx.tenant,
-                ctx.chain_id,
-                ctx.chain_key,
-                ctx.pending_key,
-                ctx.chain_config,
-                chain_state,
-                ctx.step_idx,
-                ctx.step_config,
-                step_result,
-                ctx.step_index_map,
-            )
-            .await?;
+            self.fail_wait_step(ctx, chain_state, step_result).await?;
         }
         Ok(())
     }
@@ -264,21 +240,8 @@ impl Gateway {
             chain_state.status = ChainStatus::Running;
             let step_result =
                 StepResult::new(ctx.step_config.name.clone(), true, Some(payload), None, now);
-            self.complete_wait_step(
-                ctx.namespace,
-                ctx.tenant,
-                ctx.chain_id,
-                ctx.chain_key,
-                ctx.pending_key,
-                ctx.chain_config,
-                chain_state,
-                ctx.step_idx,
-                ctx.step_config,
-                step_result,
-                ctx.step_index_map,
-                "chain_step_completed",
-            )
-            .await?;
+            self.complete_wait_step(ctx, chain_state, step_result, "chain_step_completed")
+                .await?;
             // Pop only after the consuming chain state is persisted so a crash
             // in between re-delivers the signal instead of losing it.
             self.pop_buffered_signal(
@@ -407,21 +370,8 @@ impl Gateway {
                     None,
                     now,
                 );
-                self.complete_wait_step(
-                    ctx.namespace,
-                    ctx.tenant,
-                    ctx.chain_id,
-                    ctx.chain_key,
-                    ctx.pending_key,
-                    ctx.chain_config,
-                    chain_state,
-                    ctx.step_idx,
-                    ctx.step_config,
-                    step_result,
-                    ctx.step_index_map,
-                    "chain_step_completed",
-                )
-                .await?;
+                self.complete_wait_step(ctx, chain_state, step_result, "chain_step_completed")
+                    .await?;
             }
             Some(task)
                 if task.status == acteon_core::WorkerTaskStatus::Failed
@@ -496,20 +446,7 @@ impl Gateway {
             Some(step_error),
             now,
         );
-        self.fail_wait_step(
-            ctx.namespace,
-            ctx.tenant,
-            ctx.chain_id,
-            ctx.chain_key,
-            ctx.pending_key,
-            ctx.chain_config,
-            chain_state,
-            ctx.step_idx,
-            ctx.step_config,
-            step_result,
-            ctx.step_index_map,
-        )
-        .await
+        self.fail_wait_step(ctx, chain_state, step_result).await
     }
 
     /// Adopt an already-persisted worker task if a prior admission crashed

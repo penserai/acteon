@@ -160,12 +160,14 @@ impl Gateway {
             .await?;
         self.emit_chain_step_audit(
             chain_state,
-            ctx.step_config,
-            ctx.step_idx,
-            audit_outcome,
-            step_result,
-            ctx.step_duration,
-            Some(ctx.step_payload),
+            &super::lifecycle::ChainStepAudit {
+                step_config: ctx.step_config,
+                step_idx: ctx.step_idx,
+                outcome: audit_outcome,
+                step_result,
+                step_duration: ctx.step_duration,
+                step_payload: Some(ctx.step_payload),
+            },
         )
         .await;
         self.emit_stream_event(StreamEvent {
@@ -204,12 +206,14 @@ impl Gateway {
         self.metrics.increment_chains_completed();
         self.emit_chain_step_audit(
             chain_state,
-            ctx.step_config,
-            ctx.step_idx,
-            audit_outcome,
-            step_result,
-            ctx.step_duration,
-            Some(ctx.step_payload),
+            &super::lifecycle::ChainStepAudit {
+                step_config: ctx.step_config,
+                step_idx: ctx.step_idx,
+                outcome: audit_outcome,
+                step_result,
+                step_duration: ctx.step_duration,
+                step_payload: Some(ctx.step_payload),
+            },
         )
         .await;
         self.emit_chain_terminal_audit(chain_state, "chain_completed")
@@ -363,12 +367,14 @@ impl Gateway {
         };
         self.emit_chain_step_audit(
             chain_state,
-            ctx.step_config,
-            ctx.step_idx,
-            "chain_step_retrying",
-            &retry_result,
-            ctx.step_duration,
-            Some(ctx.step_payload),
+            &super::lifecycle::ChainStepAudit {
+                step_config: ctx.step_config,
+                step_idx: ctx.step_idx,
+                outcome: "chain_step_retrying",
+                step_result: &retry_result,
+                step_duration: ctx.step_duration,
+                step_payload: Some(ctx.step_payload),
+            },
         )
         .await;
         Ok(())
@@ -390,12 +396,14 @@ impl Gateway {
         if let Some(ref sr) = chain_state.step_results[ctx.step_idx] {
             self.emit_chain_step_audit(
                 chain_state,
-                ctx.step_config,
-                ctx.step_idx,
-                "chain_step_failed",
-                sr,
-                ctx.step_duration,
-                Some(ctx.step_payload),
+                &super::lifecycle::ChainStepAudit {
+                    step_config: ctx.step_config,
+                    step_idx: ctx.step_idx,
+                    outcome: "chain_step_failed",
+                    step_result: sr,
+                    step_duration: ctx.step_duration,
+                    step_payload: Some(ctx.step_payload),
+                },
             )
             .await;
         }
@@ -503,12 +511,14 @@ impl Gateway {
         if let Some(ref sr) = chain_state.step_results[ctx.step_idx] {
             self.emit_chain_step_audit(
                 chain_state,
-                ctx.step_config,
-                ctx.step_idx,
-                "chain_step_failed",
-                sr,
-                ctx.step_duration,
-                Some(ctx.step_payload),
+                &super::lifecycle::ChainStepAudit {
+                    step_config: ctx.step_config,
+                    step_idx: ctx.step_idx,
+                    outcome: "chain_step_failed",
+                    step_result: sr,
+                    step_duration: ctx.step_duration,
+                    step_payload: Some(ctx.step_payload),
+                },
             )
             .await;
         }
@@ -574,12 +584,14 @@ impl Gateway {
         if let Some(ref sr) = chain_state.step_results[ctx.step_idx] {
             self.emit_chain_step_audit(
                 chain_state,
-                ctx.step_config,
-                ctx.step_idx,
-                "chain_step_failed",
-                sr,
-                ctx.step_duration,
-                Some(ctx.step_payload),
+                &super::lifecycle::ChainStepAudit {
+                    step_config: ctx.step_config,
+                    step_idx: ctx.step_idx,
+                    outcome: "chain_step_failed",
+                    step_result: sr,
+                    step_duration: ctx.step_duration,
+                    step_payload: Some(ctx.step_payload),
+                },
             )
             .await;
         }
