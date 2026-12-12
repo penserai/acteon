@@ -18,6 +18,13 @@ use super::{
 };
 use crate::execution_authority::agent_services::AgentServiceGrantDeclaration;
 
+struct AcceptContext<'a> {
+    scope: &'a InstalledScope,
+    request: &'a AgentServiceRequest<'a>,
+    agent: &'a PreparedAgentService,
+    declared: &'a AgentServiceGrantDeclaration,
+}
+
 impl ExecutionAuthorityRuntime {
     /// Persist bounded service work. Every actual provider call still uses the
     /// governed executor; acceptance is not an effect-start reservation.
@@ -74,27 +81,17 @@ impl ExecutionAuthorityRuntime {
         let binding = self
             .authenticate_agent_recipient(scope, agent, request.auth_provider)
             .await?;
+        let accept_ctx = AcceptContext {
+            scope,
+            request: &request,
+            agent,
+            declared,
+        };
         let parent = self
-            .resolve_or_admit_parent_context(
-                scope,
-                &request,
-                &source,
-                agent,
-                declared,
-                stamp,
-                source_digest,
-            )
+            .resolve_or_admit_parent_context(&accept_ctx, &source, stamp, source_digest)
             .await?;
         let child = self
-            .admit_delegated_recipient_context(
-                scope,
-                &request,
-                agent,
-                declared,
-                &parent,
-                &binding,
-                provider_digest,
-            )
+            .admit_delegated_recipient_context(&accept_ctx, &parent, &binding, provider_digest)
             .await?;
         let initial_push_configs = materialize_initial_push_configs(
             &request,
@@ -176,17 +173,19 @@ impl ExecutionAuthorityRuntime {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn resolve_or_admit_parent_context(
         &self,
-        scope: &InstalledScope,
-        request: &AgentServiceRequest<'_>,
+        ctx: &AcceptContext<'_>,
         source: &ScopedCredentialBinding,
-        agent: &PreparedAgentService,
-        declared: &AgentServiceGrantDeclaration,
         stamp: AuthorityStamp,
         source_digest: String,
     ) -> Result<VerifiedExecutionContext, AgentServiceError> {
+        let AcceptContext {
+            scope,
+            request,
+            agent,
+            declared,
+        } = *ctx;
         let actor = source.authentication_source().principal();
         if let Some(parent) = &request.parent {
             let context = scope
@@ -263,17 +262,19 @@ impl ExecutionAuthorityRuntime {
             .map_err(AgentServiceError::from)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn admit_delegated_recipient_context(
         &self,
-        scope: &InstalledScope,
-        request: &AgentServiceRequest<'_>,
-        agent: &PreparedAgentService,
-        declared: &AgentServiceGrantDeclaration,
+        ctx: &AcceptContext<'_>,
         parent: &VerifiedExecutionContext,
         binding: &ScopedCredentialBinding,
         provider_digest: String,
     ) -> Result<VerifiedExecutionContext, AgentServiceError> {
+        let scope = ctx.scope;
+        let plan = ctx
+            .agent
+            .binding
+            .service_plan()
+            .ok_or(AgentServiceError::Unavailable)?;
         let stamp = scope
             .prepared
             .verify_authenticated_scope_typed(
@@ -286,20 +287,15 @@ impl ExecutionAuthorityRuntime {
             handle: ExecutionContextHandle::new(),
             binding: ContextBinding {
                 execution_id: uuid::Uuid::new_v4(),
-                principal: agent.declaration.principal.clone(),
+                principal: ctx.agent.declaration.principal.clone(),
                 request_digest: provider_digest,
             },
             credential_id: binding.credential_reference().id.clone(),
             auth_method: binding.authentication_source().auth_method().into(),
             accepted_ceiling_revision: String::new(),
-            accepted_effects: agent
-                .binding
-                .service_plan()
-                .ok_or(AgentServiceError::Unavailable)?
-                .direct_effects()
-                .to_vec(),
+            accepted_effects: plan.direct_effects().to_vec(),
             deadline_ms: self
-                .service_deadline(scope, declared)
+                .service_deadline(scope, ctx.declared)
                 .map_err(|_| AgentServiceError::Unavailable)?,
             evaluated_authority: stamp,
         };
@@ -314,7 +310,7 @@ impl ExecutionAuthorityRuntime {
             .limits
             .clone();
         let mut limits = self
-            .service_limits(scope, declared)
+            .service_limits(scope, ctx.declared)
             .map_err(|_| AgentServiceError::Unavailable)?;
         limits.max_units = limits.max_units.min(parent_limits.max_units);
         limits.max_concurrent = limits.max_concurrent.min(parent_limits.max_concurrent);
@@ -324,9 +320,9 @@ impl ExecutionAuthorityRuntime {
             .coordinator
             .evaluate_permit_representation(
                 acteon_governance::workforce::WorkforcePermitAdmission {
-                    permits: &agent.declaration.recipient_permits,
+                    permits: &ctx.agent.declaration.recipient_permits,
                     initiator: parent.principal(),
-                    job_class: agent.bound.action_type(),
+                    job_class: ctx.agent.bound.action_type(),
                     admission: &admission,
                     limits: &limits,
                     clock: self.clock.as_ref(),
@@ -338,33 +334,29 @@ impl ExecutionAuthorityRuntime {
             "recipient",
             &[
                 &parent.execution_id().to_string(),
-                request.agent_id,
-                &request.message.message_id,
+                ctx.request.agent_id,
+                &ctx.request.message.message_id,
             ],
         );
-        let source_permits = request
+        let source_permits = ctx
+            .request
             .parent
             .as_ref()
-            .map_or(declared.source_permits.as_slice(), |p| p.permits);
-        let onward_grants = Self::resolve_onward_grants(scope, agent)?;
+            .map_or(ctx.declared.source_permits.as_slice(), |p| p.permits);
+        let onward_grants = Self::resolve_onward_grants(scope, ctx.agent)?;
         scope
             .contexts
             .capture_delegated_child(DelegatedContextAdmission {
                 admission_key: &key,
                 parent,
                 parent_permits: source_permits,
-                grant: grant_reference(declared),
-                binding_digest: agent.binding.digest(),
+                grant: grant_reference(ctx.declared),
+                binding_digest: ctx.agent.binding.digest(),
                 recipient: admission,
-                recipient_permits: &agent.declaration.recipient_permits,
+                recipient_permits: &ctx.agent.declaration.recipient_permits,
                 credential: binding.credential_reference().clone(),
                 representation: representation.as_ref(),
-                intent_effects: agent
-                    .binding
-                    .service_plan()
-                    .ok_or(AgentServiceError::Unavailable)?
-                    .intent()
-                    .to_vec(),
+                intent_effects: plan.intent().to_vec(),
                 onward_grants,
                 limits,
                 clock: self.clock.as_ref(),

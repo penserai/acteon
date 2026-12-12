@@ -170,11 +170,7 @@ impl ExecutionAuthorityRuntime {
         }
         let issuance = self
             .federation_export_issuance(
-                request.namespace,
-                request.tenant,
-                request.source_agent_id,
-                request.source_task_id,
-                request.message,
+                &request,
                 &parent,
                 &installed.declaration,
                 &installed.profile_digest,
@@ -204,26 +200,21 @@ impl ExecutionAuthorityRuntime {
         .map_err(map_export_error)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn federation_export_issuance(
         &self,
-        namespace: &str,
-        tenant: &str,
-        source_agent_id: &str,
-        source_task_id: uuid::Uuid,
-        message: &TaskMessage,
+        request: &AgentFederationExportRequest<'_>,
         parent: &acteon_governance::context::VerifiedExecutionContext,
         profile: &crate::config::FederationExportConfig,
         profile_digest: &str,
         create: bool,
     ) -> Result<ExportIssuance, FederationExportRuntimeError> {
-        let message_digest = digest_json(message)?;
+        let message_digest = digest_json(request.message)?;
         let key = issuance_key(
-            namespace,
-            tenant,
-            source_task_id,
+            request.namespace,
+            request.tenant,
+            request.source_task_id,
             &profile.id,
-            &message.message_id,
+            &request.message.message_id,
         );
         if self
             .state
@@ -251,14 +242,14 @@ impl ExecutionAuthorityRuntime {
                 .ok_or(FederationExportRuntimeError::Forbidden)?;
             let candidate = ExportIssuance {
                 schema: ISSUANCE_SCHEMA,
-                source_agent_id: source_agent_id.into(),
-                source_task_id,
+                source_agent_id: request.source_agent_id.into(),
+                source_task_id: request.source_task_id,
                 profile_id: profile.id.clone(),
                 profile_digest: profile_digest.into(),
                 issuer_epoch: epoch.issuer_epoch,
                 epoch_digest,
                 parent_execution_id: parent.execution_id(),
-                message_id: message.message_id.clone(),
+                message_id: request.message.message_id.clone(),
                 message_digest: message_digest.clone(),
                 export_id: uuid::Uuid::new_v4().to_string(),
                 invocation_nonce: uuid::Uuid::new_v4().to_string(),
@@ -291,14 +282,14 @@ impl ExecutionAuthorityRuntime {
             .ok_or(FederationExportRuntimeError::Conflict)?;
         let epoch_digest = digest_json(epoch)?;
         if issuance.schema != ISSUANCE_SCHEMA
-            || issuance.source_agent_id != source_agent_id
-            || issuance.source_task_id != source_task_id
+            || issuance.source_agent_id != request.source_agent_id
+            || issuance.source_task_id != request.source_task_id
             || issuance.profile_id != profile.id
             || issuance.profile_digest != profile_digest
             || issuance.issuer_epoch == 0
             || issuance.epoch_digest != epoch_digest
             || issuance.parent_execution_id != parent.execution_id()
-            || issuance.message_id != message.message_id
+            || issuance.message_id != request.message.message_id
             || issuance.message_digest != message_digest
             || issuance.issued_at_ms < 0
             || issuance.expires_at_ms <= issuance.issued_at_ms
