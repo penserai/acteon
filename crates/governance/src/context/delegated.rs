@@ -631,10 +631,9 @@ fn check_admission(
         &lineage.limits,
         now,
     )?;
-    check_delegated_budget_and_ingress(state, record, &source, d, lineage, original, clock, now)
+    check_delegated_budget_and_ingress(state, record, &source, d, lineage, original, (clock, now))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_delegated_budget_and_ingress(
     state: &CoordinatorSnapshot,
     record: &ContextRecord,
@@ -642,8 +641,7 @@ fn check_delegated_budget_and_ingress(
     d: &DelegatedLineage,
     lineage: &super::children::ChildLineage,
     original: &DelegationGrant,
-    clock: &dyn Clock,
-    now: i64,
+    (clock, now): (&dyn Clock, i64),
 ) -> Result<(), CoordinationError> {
     crate::permit::evaluate_with_availability(
         state,

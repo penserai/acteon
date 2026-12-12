@@ -338,7 +338,7 @@ impl TrustedContextStore {
         limits: crate::RootBudgetLimits,
         clock: &dyn acteon_time::Clock,
     ) -> Result<VerifiedExecutionContext, ContextError> {
-        self.capture_permitted_inner(admission, permits, limits, clock, None, None, Vec::new())
+        self.capture_permitted_inner(admission, permits, limits, clock, (None, None), Vec::new())
             .await
     }
     /// Capture authority from the exact authenticated credential as well as
@@ -356,8 +356,7 @@ impl TrustedContextStore {
             permits,
             limits,
             clock,
-            Some(credential),
-            None,
+            (Some(credential), None),
             Vec::new(),
         )
         .await
@@ -375,8 +374,7 @@ impl TrustedContextStore {
             permits,
             limits,
             clock,
-            None,
-            Some(representation),
+            (None, Some(representation)),
             Vec::new(),
         )
         .await
@@ -396,21 +394,21 @@ impl TrustedContextStore {
             permits,
             limits,
             clock,
-            Some(credential),
-            Some(representation),
+            (Some(credential), Some(representation)),
             Vec::new(),
         )
         .await
     }
-    #[allow(clippy::too_many_arguments)]
     async fn capture_permitted_inner(
         &self,
         mut admission: RootContextAdmission,
         permits: &[crate::permit::PermitReference],
         limits: crate::RootBudgetLimits,
         clock: &dyn acteon_time::Clock,
-        credential: Option<crate::credential::CredentialReference>,
-        representation: Option<&crate::workforce::VerifiedRepresentation>,
+        (credential, representation): (
+            Option<crate::credential::CredentialReference>,
+            Option<&crate::workforce::VerifiedRepresentation>,
+        ),
         delegation_grants: Vec<crate::delegation_policy::DelegationGrantReference>,
     ) -> Result<VerifiedExecutionContext, ContextError> {
         if representation.is_some_and(|r| !r.binds(&admission, &limits)) {
