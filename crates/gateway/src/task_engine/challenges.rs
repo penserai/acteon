@@ -143,9 +143,7 @@ impl TaskEngine {
                     scope,
                     task_id,
                     target_state,
-                    &approval_id,
-                    &approval_key,
-                    &index_key,
+                    (&approval_id, &approval_key, &index_key),
                     e,
                 )
                 .await?,
@@ -242,15 +240,12 @@ impl TaskEngine {
         Ok((approval, approval_key, index_key))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn reconcile_failed_pause(
         &self,
         scope: &TaskScope,
         task_id: &str,
         target_state: TaskState,
-        approval_id: &str,
-        approval_key: &StateKey,
-        index_key: &StateKey,
+        (approval_id, approval_key, index_key): (&str, &StateKey, &StateKey),
         e: TaskEngineError,
     ) -> Result<Task, TaskEngineError> {
         match self.get_task(scope, task_id).await {

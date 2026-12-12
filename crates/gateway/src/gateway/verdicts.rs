@@ -370,7 +370,6 @@ impl Gateway {
 
     /// Handle the group verdict: add event to group for batched notification.
     #[instrument(name = "gateway.handle_group", skip_all)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_group(
         &self,
         action: &Action,
