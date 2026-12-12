@@ -14,7 +14,6 @@ type ProviderResult = Result<Arc<dyn DynProvider>, Box<dyn std::error::Error>>;
 
 /// Register all providers configured in `config.providers` onto `builder`
 /// and `execution_providers`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn register_configured_providers(
     mut builder: GatewayBuilder,
     execution_providers: &mut acteon_server::execution_authority::ExecutionProviderRegistry,
