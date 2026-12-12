@@ -103,19 +103,28 @@ fn stamp_stream_envelope_headers(
         .insert("acteon.stream.seq".into(), chunk_seq.to_string());
 }
 
+#[cfg(feature = "bus")]
+struct StreamEnvelopeProduce<'a> {
+    conv: acteon_core::Conversation,
+    namespace: String,
+    tenant: String,
+    envelope_kind: &'static str,
+    sender_label: &'a str,
+    stream_id: String,
+    chunk_seq: i64,
+    sender: Option<&'a str>,
+    payload: serde_json::Value,
+}
+
 /// Load the target conversation, resolve the grant-derived sender, and enforce
 /// any configured participant ACL.
 #[cfg(feature = "bus")]
-#[allow(clippy::too_many_arguments)]
 async fn admit_stream_envelope(
     state: &AppState,
     identity: &CallerIdentity,
-    namespace: &str,
-    tenant: &str,
-    conversation_id: &str,
+    (namespace, tenant, conversation_id): (&str, &str, &str),
     sender: &mut Option<String>,
-    archived_noun: &str,
-    sender_label: &str,
+    (archived_noun, sender_label): (&str, &str),
 ) -> Result<acteon_core::Conversation, axum::response::Response> {
     let conv = load_conversation(state, namespace, tenant, conversation_id).await?;
     if !conv.accepts_messages() {
@@ -167,20 +176,22 @@ async fn admit_stream_envelope(
 /// Validate the serialized stream envelope against the conversation's events
 /// topic schema, produce it onto the bus, and best-effort bump `updated_at`.
 #[cfg(feature = "bus")]
-#[allow(clippy::too_many_arguments)]
 async fn produce_stream_envelope(
     state: &AppState,
     backend: &dyn acteon_bus::BusBackend,
-    conv: acteon_core::Conversation,
-    namespace: String,
-    tenant: String,
-    envelope_kind: &'static str,
-    sender_label: &str,
-    stream_id: String,
-    chunk_seq: i64,
-    sender: Option<&str>,
-    payload: serde_json::Value,
+    req: StreamEnvelopeProduce<'_>,
 ) -> axum::response::Response {
+    let StreamEnvelopeProduce {
+        conv,
+        namespace,
+        tenant,
+        envelope_kind,
+        sender_label,
+        stream_id,
+        chunk_seq,
+        sender,
+        payload,
+    } = req;
     let events_topic = conv.effective_events_topic();
     if let Err(resp) = validate_payload_against_topic_schema(
         state,
@@ -310,12 +321,9 @@ pub async fn post_stream_chunk(
         let conv = match admit_stream_envelope(
             &state,
             &identity,
-            &namespace,
-            &tenant,
-            &conversation_id,
+            (&namespace, &tenant, &conversation_id),
             &mut envelope.sender,
-            "stream chunks",
-            "stream-chunk",
+            ("stream chunks", "stream-chunk"),
         )
         .await
         {
@@ -337,15 +345,17 @@ pub async fn post_stream_chunk(
         produce_stream_envelope(
             &state,
             backend.as_ref(),
-            conv,
-            namespace,
-            tenant,
-            ENVELOPE_KIND_STREAM_CHUNK,
-            "stream-chunk",
-            envelope.stream_id,
-            envelope.chunk_seq,
-            envelope.sender.as_deref(),
-            payload,
+            StreamEnvelopeProduce {
+                conv,
+                namespace,
+                tenant,
+                envelope_kind: ENVELOPE_KIND_STREAM_CHUNK,
+                sender_label: "stream-chunk",
+                stream_id: envelope.stream_id,
+                chunk_seq: envelope.chunk_seq,
+                sender: envelope.sender.as_deref(),
+                payload,
+            },
         )
         .await
     }
@@ -414,12 +424,9 @@ pub async fn post_stream_end(
         let conv = match admit_stream_envelope(
             &state,
             &identity,
-            &namespace,
-            &tenant,
-            &conversation_id,
+            (&namespace, &tenant, &conversation_id),
             &mut envelope.sender,
-            "stream-end",
-            "stream-end",
+            ("stream-end", "stream-end"),
         )
         .await
         {
@@ -441,15 +448,17 @@ pub async fn post_stream_end(
         produce_stream_envelope(
             &state,
             backend.as_ref(),
-            conv,
-            namespace,
-            tenant,
-            ENVELOPE_KIND_STREAM_END,
-            "stream-end",
-            envelope.stream_id,
-            envelope.chunk_seq,
-            envelope.sender.as_deref(),
-            payload,
+            StreamEnvelopeProduce {
+                conv,
+                namespace,
+                tenant,
+                envelope_kind: ENVELOPE_KIND_STREAM_END,
+                sender_label: "stream-end",
+                stream_id: envelope.stream_id,
+                chunk_seq: envelope.chunk_seq,
+                sender: envelope.sender.as_deref(),
+                payload,
+            },
         )
         .await
     }

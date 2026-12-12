@@ -253,16 +253,18 @@ pub async fn post_tool_call(
         produce_tool_envelope(
             &state,
             backend,
-            &namespace,
-            &tenant,
-            conv,
-            events_topic,
-            payload,
-            ENVELOPE_KIND_TOOL_CALL,
-            envelope.call_id,
-            envelope.sender.as_deref(),
-            envelope.correlation_id.as_deref(),
-            envelope.reply_to.as_deref(),
+            ToolEnvelopeProduce {
+                namespace: &namespace,
+                tenant: &tenant,
+                conv,
+                events_topic,
+                payload,
+                envelope_kind: ENVELOPE_KIND_TOOL_CALL,
+                call_id: envelope.call_id,
+                sender: envelope.sender.as_deref(),
+                correlation_id: envelope.correlation_id.as_deref(),
+                reply_to: envelope.reply_to.as_deref(),
+            },
         )
         .await
     }
@@ -351,21 +353,37 @@ fn enforce_tool_conversation_acl(
 }
 
 #[cfg(feature = "bus")]
-#[allow(clippy::too_many_arguments)]
-async fn produce_tool_envelope(
-    state: &AppState,
-    backend: &acteon_bus::SharedBackend,
-    namespace: &str,
-    tenant: &str,
+struct ToolEnvelopeProduce<'a> {
+    namespace: &'a str,
+    tenant: &'a str,
     conv: acteon_core::Conversation,
     events_topic: String,
     payload: serde_json::Value,
     envelope_kind: &'static str,
     call_id: String,
-    sender: Option<&str>,
-    correlation_id: Option<&str>,
-    reply_to: Option<&str>,
+    sender: Option<&'a str>,
+    correlation_id: Option<&'a str>,
+    reply_to: Option<&'a str>,
+}
+
+#[cfg(feature = "bus")]
+async fn produce_tool_envelope(
+    state: &AppState,
+    backend: &acteon_bus::SharedBackend,
+    req: ToolEnvelopeProduce<'_>,
 ) -> axum::response::Response {
+    let ToolEnvelopeProduce {
+        namespace,
+        tenant,
+        conv,
+        events_topic,
+        payload,
+        envelope_kind,
+        call_id,
+        sender,
+        correlation_id,
+        reply_to,
+    } = req;
     let mut msg =
         acteon_bus::BusMessage::new(events_topic, payload).with_key(&conv.conversation_id);
     msg.headers.insert(
@@ -527,16 +545,18 @@ pub async fn post_tool_result(
         produce_tool_envelope(
             &state,
             backend,
-            &namespace,
-            &tenant,
-            conv,
-            events_topic,
-            payload,
-            ENVELOPE_KIND_TOOL_RESULT,
-            envelope.call_id,
-            envelope.sender.as_deref(),
-            envelope.correlation_id.as_deref(),
-            None,
+            ToolEnvelopeProduce {
+                namespace: &namespace,
+                tenant: &tenant,
+                conv,
+                events_topic,
+                payload,
+                envelope_kind: ENVELOPE_KIND_TOOL_RESULT,
+                call_id: envelope.call_id,
+                sender: envelope.sender.as_deref(),
+                correlation_id: envelope.correlation_id.as_deref(),
+                reply_to: None,
+            },
         )
         .await
     }
