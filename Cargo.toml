@@ -277,7 +277,7 @@ hmac = "0.12"
 subtle = "2"
 hex = "0.4"
 aes-gcm = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 secrecy = { version = "0.10", features = ["serde"] }
 zeroize = { version = "1", features = ["derive"] }
 percent-encoding = "2"
