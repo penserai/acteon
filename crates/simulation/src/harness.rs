@@ -91,19 +91,19 @@ impl SimulationHarness {
                 .clone()
                 .unwrap_or_else(|| Arc::new(MemoryStateStore::new()));
 
-            let node = ServerNode::with_executor(
-                format!("node-{i}"),
+            let node = ServerNode::with_executor(crate::cluster::ServerNodeConfig {
+                id: format!("node-{i}"),
                 addr,
                 state,
-                Arc::clone(&shared_lock),
-                rules.clone(),
-                provider_refs.clone(),
-                audit.clone(),
-                config.environment.clone(),
-                config.state_machines.clone(),
-                Some(approval_secret.clone()),
-                config.executor_config.clone(),
-            )?;
+                lock: Arc::clone(&shared_lock),
+                rules: rules.clone(),
+                providers: provider_refs.clone(),
+                audit: audit.clone(),
+                environment: config.environment.clone(),
+                state_machines: config.state_machines.clone(),
+                approval_secret: Some(approval_secret.clone()),
+                executor_config: config.executor_config.clone(),
+            })?;
 
             nodes.push(node);
         }

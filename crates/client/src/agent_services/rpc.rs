@@ -371,13 +371,9 @@ impl ActeonClient {
         parse_agent_service_task_page(&parse_agent_a2a_result(&body, &request_id)?)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn agent_service_push_rpc(
         &self,
-        namespace: &str,
-        tenant: &str,
-        agent: &str,
-        task_id: &str,
+        (namespace, tenant, agent, task_id): (&str, &str, &str, &str),
         method: &str,
         params: Value,
         source: Option<&AgentServiceReceipt>,
@@ -466,10 +462,7 @@ impl ActeonClient {
         params["taskId"] = Value::String(task_id.into());
         let result = self
             .agent_service_push_rpc(
-                namespace,
-                tenant,
-                agent,
-                task_id,
+                (namespace, tenant, agent, task_id),
                 "CreateTaskPushNotificationConfig",
                 params,
                 source,
@@ -491,10 +484,7 @@ impl ActeonClient {
         let tenant = scope.tenant.as_str();
         let result = self
             .agent_service_push_rpc(
-                namespace,
-                tenant,
-                agent,
-                task_id,
+                (namespace, tenant, agent, task_id),
                 "GetTaskPushNotificationConfig",
                 serde_json::json!({"taskId":task_id,"id":config_id}),
                 source,
@@ -504,7 +494,6 @@ impl ActeonClient {
     }
 
     /// List exact-agent push configurations under the original task authority.
-    #[allow(clippy::too_many_arguments)]
     pub async fn agent_service_list_push_configs(
         &self,
         agent: &str,
@@ -532,10 +521,7 @@ impl ActeonClient {
         }
         let result = self
             .agent_service_push_rpc(
-                namespace,
-                tenant,
-                agent,
-                task_id,
+                (namespace, tenant, agent, task_id),
                 "ListTaskPushNotificationConfigs",
                 params,
                 source,
@@ -558,10 +544,7 @@ impl ActeonClient {
         let tenant = scope.tenant.as_str();
         let result = self
             .agent_service_push_rpc(
-                namespace,
-                tenant,
-                agent,
-                task_id,
+                (namespace, tenant, agent, task_id),
                 "DeleteTaskPushNotificationConfig",
                 serde_json::json!({"taskId":task_id,"id":config_id}),
                 source,
