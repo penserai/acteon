@@ -1,8 +1,6 @@
 import { useState } from 'react'
 import { createDataTableColumnHelper } from '../components/ui/tableFeatures'
-import {
-  Plus, Pause, Play, Trash2, RefreshCw,
-} from 'lucide-react'
+import { Plus, Pause, Play, Trash2 } from 'lucide-react'
 import {
   useRecurringActions,
   useRecurringAction,
@@ -11,107 +9,25 @@ import {
   usePauseRecurring,
   useResumeRecurring,
 } from '../api/hooks/useRecurring'
+import { useIdentity } from '../api/hooks/useIdentity'
 import { PageHeader } from '../components/layout/PageHeader'
 import { DataTable } from '../components/ui/DataTable'
+import { CursorPagination } from '../components/ui/CursorPagination'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
-import { Input } from '../components/ui/Input'
 import { Select } from '../components/ui/Select'
-import { Modal } from '../components/ui/Modal'
 import { DeleteConfirmModal } from '../components/ui/DeleteConfirmModal'
 import { Drawer } from '../components/ui/Drawer'
-import { Tabs } from '../components/ui/Tabs'
-import { JsonViewer } from '../components/ui/JsonViewer'
 import { useToast } from '../components/ui/useToast'
 import { relativeTime } from '../lib/format'
-import type { RecurringAction, RecurringActionSummary, CreateRecurringActionRequest } from '../types'
+import type { RecurringActionSummary } from '../types'
+import { describeCron, statusLabel, statusVariant } from './recurring/recurringHelpers'
+import { CreateRecurringModal } from './recurring/CreateRecurringModal'
+import { RecurringDetailView } from './recurring/RecurringDetailView'
 import shared from '../styles/shared.module.css'
 import styles from './RecurringActions.module.css'
 
-// ---- Cron description helper ----
-
-const CRON_PRESETS = [
-  { value: '', label: 'Custom' },
-  { value: '0 * * * *', label: 'Every hour' },
-  { value: '0 9 * * *', label: 'Daily at 9:00 AM' },
-  { value: '0 9 * * 1', label: 'Weekly on Monday at 9:00 AM' },
-  { value: '0 9 1 * *', label: 'Monthly on the 1st at 9:00 AM' },
-  { value: '*/5 * * * *', label: 'Every 5 minutes' },
-  { value: '0 9 * * 1-5', label: 'Weekdays at 9:00 AM' },
-  { value: '0 9-17 * * 1-5', label: 'Business hours (9-17, weekdays)' },
-]
-
-function describeCron(expr: string): string {
-  const parts = expr.trim().split(/\s+/)
-  if (parts.length < 5) return ''
-
-  const [minute, hour, dom, month, dow] = parts
-
-  const preset = CRON_PRESETS.find((p) => p.value === expr)
-  if (preset && preset.value) return preset.label
-
-  const isEvery = (v: string) => v === '*'
-  const isStep = (v: string) => v.startsWith('*/')
-
-  if (isStep(minute) && isEvery(hour) && isEvery(dom) && isEvery(month) && isEvery(dow)) {
-    return `Every ${minute.slice(2)} minutes`
-  }
-  if (!isEvery(minute) && isEvery(hour) && isEvery(dom) && isEvery(month) && isEvery(dow)) {
-    return `Every hour at minute ${minute}`
-  }
-  if (!isEvery(minute) && !isEvery(hour) && isEvery(dom) && isEvery(month) && isEvery(dow)) {
-    return `Every day at ${hour}:${minute.padStart(2, '0')}`
-  }
-  if (!isEvery(minute) && !isEvery(hour) && isEvery(dom) && isEvery(month) && dow === '1') {
-    return `Every Monday at ${hour}:${minute.padStart(2, '0')}`
-  }
-  if (!isEvery(minute) && !isEvery(hour) && isEvery(dom) && isEvery(month) && dow === '1-5') {
-    return `Weekdays at ${hour}:${minute.padStart(2, '0')}`
-  }
-  if (!isEvery(minute) && !isEvery(hour) && dom === '1' && isEvery(month) && isEvery(dow)) {
-    return `Monthly on the 1st at ${hour}:${minute.padStart(2, '0')}`
-  }
-
-  return expr
-}
-
-function statusVariant(enabled: boolean, nextExecution: string | null): 'success' | 'warning' | 'neutral' {
-  if (!enabled) return 'warning'
-  if (!nextExecution) return 'neutral'
-  return 'success'
-}
-
-function statusLabel(enabled: boolean, nextExecution: string | null): string {
-  if (!enabled) return 'Paused'
-  if (!nextExecution) return 'Completed'
-  return 'Active'
-}
-
-// ---- Column definition ----
-
 const col = createDataTableColumnHelper<RecurringActionSummary>()
-
-// ---- Common timezones ----
-
-const TIMEZONE_OPTIONS = [
-  { value: 'UTC', label: 'UTC' },
-  { value: 'US/Eastern', label: 'US/Eastern' },
-  { value: 'US/Central', label: 'US/Central' },
-  { value: 'US/Mountain', label: 'US/Mountain' },
-  { value: 'US/Pacific', label: 'US/Pacific' },
-  { value: 'Europe/London', label: 'Europe/London' },
-  { value: 'Europe/Paris', label: 'Europe/Paris' },
-  { value: 'Europe/Berlin', label: 'Europe/Berlin' },
-  { value: 'Asia/Tokyo', label: 'Asia/Tokyo' },
-  { value: 'Asia/Shanghai', label: 'Asia/Shanghai' },
-  { value: 'Asia/Kolkata', label: 'Asia/Kolkata' },
-  { value: 'Australia/Sydney', label: 'Australia/Sydney' },
-]
-
-import { useIdentity } from '../api/hooks/useIdentity'
-import { CursorPagination } from '../components/ui/CursorPagination'
-
-// ---- Component ----
 
 export function RecurringActions() {
   const { data: identity } = useIdentity()
@@ -371,263 +287,6 @@ function RecurringActionsContent() {
         name={deleteTarget?.description || deleteTarget?.id.slice(0, 12) || ''}
         warning="This will stop all future executions and cannot be undone."
       />
-    </div>
-  )
-}
-
-// ---- Create Modal ----
-
-function CreateRecurringModal({ open, onClose, onSubmit, loading }: {
-  open: boolean
-  onClose: () => void
-  onSubmit: (req: CreateRecurringActionRequest) => void
-  loading: boolean
-}) {
-  const [cronExpr, setCronExpr] = useState('')
-  const [timezone, setTimezone] = useState('UTC')
-  const [provider, setProvider] = useState('')
-  const [actionType, setActionType] = useState('')
-  const [payload, setPayload] = useState('{\n  \n}')
-  const [payloadError, setPayloadError] = useState('')
-  const [description, setDescription] = useState('')
-  const [endsAt, setEndsAt] = useState('')
-  const [maxExec, setMaxExec] = useState('')
-
-  const cronDesc = cronExpr ? describeCron(cronExpr) : ''
-  const isCronValid = cronExpr.trim().split(/\s+/).length >= 5
-
-  const handlePreset = (value: string) => {
-    if (value) setCronExpr(value)
-  }
-
-  const handleSubmit = () => {
-    let parsed: Record<string, unknown>
-    try {
-      parsed = JSON.parse(payload)
-      setPayloadError('')
-    } catch {
-      setPayloadError('Invalid JSON')
-      return
-    }
-
-    onSubmit({
-      cron_expression: cronExpr,
-      timezone,
-      provider,
-      action_type: actionType,
-      payload: parsed,
-      description: description || undefined,
-      ends_at: endsAt || undefined,
-      max_executions: maxExec ? parseInt(maxExec, 10) : undefined,
-    })
-  }
-
-  const isValid = cronExpr && isCronValid && provider && actionType
-
-  return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title="Create Recurring Action"
-      size="lg"
-      footer={
-        <>
-          <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button
-            loading={loading}
-            onClick={handleSubmit}
-            disabled={!isValid}
-            icon={<RefreshCw className="h-3.5 w-3.5" />}
-          >
-            Create
-          </Button>
-        </>
-      }
-    >
-      <div className={shared.formSection}>
-        <div className={shared.formGrid}>
-        </div>
-
-        <div className={styles.cronPresetRow}>
-          <Input
-            label="Cron Expression *"
-            value={cronExpr}
-            onChange={(e) => setCronExpr(e.target.value)}
-            placeholder="0 9 * * MON-FRI"
-          />
-          <div className={styles.cronPresetSelect}>
-            <Select
-              label="Presets"
-              options={CRON_PRESETS}
-              value=""
-              onChange={(e) => handlePreset(e.target.value)}
-            />
-          </div>
-        </div>
-        {cronExpr && (
-          <p className={isCronValid ? styles.cronHint : styles.cronHintError}>
-            {isCronValid ? cronDesc || cronExpr : 'Invalid cron expression (need 5 fields: minute hour day month weekday)'}
-          </p>
-        )}
-
-        <Select
-          label="Timezone"
-          options={TIMEZONE_OPTIONS}
-          value={timezone}
-          onChange={(e) => setTimezone(e.target.value)}
-        />
-
-        <div className={shared.formGrid}>
-          <Input label="Provider *" value={provider} onChange={(e) => setProvider(e.target.value)} placeholder="email" />
-          <Input label="Action Type *" value={actionType} onChange={(e) => setActionType(e.target.value)} placeholder="send-notification" />
-        </div>
-
-        <div>
-          <label className={shared.textareaLabel} htmlFor="recurring-payload">Payload (JSON) *</label>
-          <textarea
-            id="recurring-payload"
-            value={payload}
-            onChange={(e) => setPayload(e.target.value)}
-            className={styles.textarea}
-          />
-          {payloadError && <p className={styles.errorText}>{payloadError}</p>}
-        </div>
-
-        <Input
-          label="Description"
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          placeholder="Weekday morning digest"
-        />
-
-        <div className={styles.optionalSection}>
-          <span className={styles.optionalLabel}>Optional Settings</span>
-          <div className={shared.formGrid}>
-            <Input
-              label="End Date"
-              type="datetime-local"
-              value={endsAt}
-              onChange={(e) => setEndsAt(e.target.value)}
-            />
-            <Input
-              label="Max Executions"
-              type="number"
-              value={maxExec}
-              onChange={(e) => setMaxExec(e.target.value)}
-              placeholder="Unlimited"
-              min="1"
-            />
-          </div>
-        </div>
-      </div>
-    </Modal>
-  )
-}
-
-// ---- Detail View ----
-
-function RecurringDetailView({ action, tab, onTabChange, onPauseResume, onDelete }: {
-  action: RecurringAction
-  tab: string
-  onTabChange: (t: string) => void
-  onPauseResume: () => void
-  onDelete: () => void
-}) {
-  return (
-    <div>
-      <div className={styles.tabContainer}>
-        <Tabs
-          tabs={[
-            { id: 'overview', label: 'Overview' },
-            { id: 'template', label: 'Action Template' },
-          ]}
-          active={tab}
-          onChange={onTabChange}
-          size="sm"
-        />
-      </div>
-
-      {tab === 'overview' && (
-        <div className={styles.detailContent}>
-          {Object.entries({
-            'ID': action.id,
-            'Namespace': action.namespace,
-            'Tenant': action.tenant,
-            'Status': statusLabel(action.enabled, action.next_execution_at),
-            'Schedule': `${action.cron_expr} (${describeCron(action.cron_expr)})`,
-            'Timezone': action.timezone,
-            'Provider': action.provider,
-            'Action Type': action.action_type,
-            'Next Execution': action.next_execution_at ?? '-',
-            'Last Executed': action.last_executed_at ? relativeTime(action.last_executed_at) : 'Never',
-            'Execution Count': action.execution_count.toLocaleString(),
-            'Max Executions': action.max_executions?.toLocaleString() ?? 'Unlimited',
-            'Created': relativeTime(action.created_at),
-            'Updated': relativeTime(action.updated_at),
-            'End Date': action.ends_at ?? 'None',
-            'Description': action.description ?? '-',
-          }).map(([k, v]) => (
-            <div key={k} className={shared.detailRow}>
-              <span className={shared.detailLabel}>{k}</span>
-              <span className={styles.detailValueWrap}>{v}</span>
-            </div>
-          ))}
-
-          {action.labels && Object.keys(action.labels).length > 0 && (
-            <div>
-              <h3 className={styles.sectionTitle}>Labels</h3>
-              {Object.entries(action.labels).map(([k, v]) => (
-                <div key={k} className={shared.detailRow}>
-                  <span className={shared.detailLabel}>{k}</span>
-                  <span className={shared.detailValue}>{v}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {tab === 'template' && (
-        <div>
-          <h3 className={styles.sectionTitle}>Payload</h3>
-          <div className={styles.jsonViewerCard}>
-            <JsonViewer data={action.payload} />
-          </div>
-          {action.metadata && Object.keys(action.metadata).length > 0 && (
-            <div className={styles.subsection}>
-              <h3 className={styles.sectionTitle}>Metadata</h3>
-              <div className={styles.jsonViewerCard}>
-                <JsonViewer data={action.metadata} />
-              </div>
-            </div>
-          )}
-          {action.dedup_key && (
-            <div className={styles.subsection}>
-              <h3 className={styles.sectionTitle}>Dedup Key Template</h3>
-              <p className={shared.detailValue}>{action.dedup_key}</p>
-            </div>
-          )}
-        </div>
-      )}
-
-      <div className={shared.actionButtons}>
-        <Button
-          variant={action.enabled ? 'secondary' : 'success'}
-          size="sm"
-          icon={action.enabled ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-          onClick={onPauseResume}
-        >
-          {action.enabled ? 'Pause' : 'Resume'}
-        </Button>
-        <Button
-          variant="danger"
-          size="sm"
-          icon={<Trash2 className="h-3.5 w-3.5" />}
-          onClick={onDelete}
-        >
-          Delete
-        </Button>
-      </div>
     </div>
   )
 }
