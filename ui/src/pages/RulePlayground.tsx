@@ -1,34 +1,15 @@
 import { useState } from 'react'
-import { Play, ChevronDown, ChevronRight, AlertTriangle } from 'lucide-react'
+import { Play } from 'lucide-react'
 import { useEvaluateRules } from '../api/hooks/useRulePlayground'
 import { PageHeader } from '../components/layout/PageHeader'
 import { Input } from '../components/ui/Input'
 import { Button } from '../components/ui/Button'
-import { Badge } from '../components/ui/Badge'
-import { JsonViewer } from '../components/ui/JsonViewer'
 import { useToast } from '../components/ui/useToast'
-import { tryParseJson, formatDurationMicros } from '../lib/format'
-import type { EvaluateRulesResponse, RuleTraceEntry } from '../types'
+import { tryParseJson } from '../lib/format'
+import type { EvaluateRulesResponse } from '../types'
+import { PlaygroundResults } from './playground/PlaygroundResults'
 import shared from '../styles/shared.module.css'
 import styles from './RulePlayground.module.css'
-
-function resultBadgeClass(result: RuleTraceEntry['result']): string {
-  switch (result) {
-    case 'matched': return `${styles.resultBadge} ${styles.resultMatched}`
-    case 'not_matched': return `${styles.resultBadge} ${styles.resultNotMatched}`
-    case 'skipped': return `${styles.resultBadge} ${styles.resultSkipped}`
-    case 'error': return `${styles.resultBadge} ${styles.resultError}`
-  }
-}
-
-function verdictClass(verdict: string): string {
-  const v = verdict.toLowerCase()
-  if (v === 'allow') return styles.verdictAllow
-  if (v === 'deny') return styles.verdictDeny
-  if (v === 'suppress') return styles.verdictSuppress
-  if (v === 'modify') return styles.verdictModify
-  return styles.verdictError
-}
 
 export function RulePlayground() {
   const evaluateMutation = useEvaluateRules()
@@ -229,274 +210,17 @@ export function RulePlayground() {
 
           {/* Results panel */}
           <div>
-            {!result && !evaluateMutation.isPending && (
-              <div className={styles.resultsCard}>
-                <p className={styles.emptyResults}>
-                  Configure the action on the left and click Evaluate to see rule results.
-                </p>
-              </div>
-            )}
-
-            {result && (
-              <div className={styles.resultsCard}>
-                <h2 className={styles.resultsTitle}>Results</h2>
-
-                {/* Summary bar */}
-                <div className={`${styles.summaryBar} ${verdictClass(result.verdict)}`}>
-                  <div>
-                    <span className={styles.verdictLabel}>Verdict</span>
-                    <div className={styles.verdictValue}>{result.verdict}</div>
-                  </div>
-                  {result.matched_rule && (
-                    <div className={styles.summaryItem}>
-                      Matched: <span className={styles.summaryItemValue}>{result.matched_rule}</span>
-                    </div>
-                  )}
-                  <div className={styles.summaryItem}>
-                    Evaluated: <span className={styles.summaryItemValue}>{result.total_rules_evaluated}</span>
-                  </div>
-                  <div className={styles.summaryItem}>
-                    Skipped: <span className={styles.summaryItemValue}>{result.total_rules_skipped}</span>
-                  </div>
-                  <div className={styles.summaryItem}>
-                    Time: <span className={styles.summaryItemValue}>{formatDurationMicros(result.evaluation_duration_us)}</span>
-                  </div>
-                </div>
-
-                {/* Error banner */}
-                {result.has_errors && (
-                  <div className={styles.errorBanner}>
-                    <AlertTriangle className="h-4 w-4 flex-shrink-0" />
-                    Some rules encountered errors during evaluation. Check the trace below for details.
-                  </div>
-                )}
-
-                {/* Trace table */}
-                {result.trace.length > 0 && (
-                  <div className={styles.traceSection}>
-                    <h3 className={styles.traceSectionTitle}>Rule Trace</h3>
-                    <table className={styles.traceTable}>
-                      <thead>
-                        <tr>
-                          <th></th>
-                          <th>Rule Name</th>
-                          <th>Pri</th>
-                          <th>Result</th>
-                          <th>Action</th>
-                          <th>Duration</th>
-                          <th>Source</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {result.trace.map((entry, idx) => (
-                          <TraceRow
-                            key={idx}
-                            entry={entry}
-                            expanded={expandedRows.has(idx)}
-                            onToggle={() => toggleRow(idx)}
-                          />
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {/* Context section */}
-                <div className={styles.contextSection}>
-                  <div
-                    className={styles.contextHeader}
-                    onClick={() => setContextOpen(!contextOpen)}
-                  >
-                    <span>Context</span>
-                    {contextOpen
-                      ? <ChevronDown className="h-4 w-4" />
-                      : <ChevronRight className="h-4 w-4" />
-                    }
-                  </div>
-                  {contextOpen && (
-                    <div className={styles.contextBody}>
-                      <span className={styles.contextLabel}>Time</span>
-                      <div className={styles.payloadPre}>
-                        {JSON.stringify(result.context.time, null, 2)}
-                      </div>
-                      {result.context.effective_timezone && (
-                        <div className={styles.contextSpacing}>
-                          <span className={styles.contextLabel}>Timezone</span>
-                          <p>{result.context.effective_timezone}</p>
-                        </div>
-                      )}
-                      {result.context.environment_keys.length > 0 && (
-                        <div className={styles.contextSpacing}>
-                          <span className={styles.contextLabel}>Environment Keys</span>
-                          <p>{result.context.environment_keys.join(', ')}</p>
-                        </div>
-                      )}
-                      {result.context.accessed_state_keys && result.context.accessed_state_keys.length > 0 && (
-                        <div className={styles.contextSpacing}>
-                          <span className={styles.contextLabel}>Accessed State Keys</span>
-                          <p>{result.context.accessed_state_keys.join(', ')}</p>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Modified Payload */}
-                {result.verdict.toLowerCase() === 'modify' && result.modified_payload && (
-                  <div>
-                    <h3 className={styles.traceSectionTitle}>Modified Payload</h3>
-                    <div className={styles.payloadPre}>
-                      <JsonViewer data={result.modified_payload} />
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
+            <PlaygroundResults
+              result={result}
+              isPending={evaluateMutation.isPending}
+              expandedRows={expandedRows}
+              onToggleRow={toggleRow}
+              contextOpen={contextOpen}
+              onToggleContext={() => setContextOpen(!contextOpen)}
+            />
           </div>
         </div>
       </div>
     </div>
-  )
-}
-
-// ---- Trace Row ----
-
-function TraceRow({ entry, expanded, onToggle }: {
-  entry: RuleTraceEntry
-  expanded: boolean
-  onToggle: () => void
-}) {
-  return (
-    <>
-      <tr onClick={onToggle} className={styles.traceRowClickable}>
-        <td>
-          {expanded
-            ? <ChevronDown className="h-3.5 w-3.5" />
-            : <ChevronRight className="h-3.5 w-3.5" />
-          }
-        </td>
-        <td className={styles.ruleNameCell}>{entry.rule_name}</td>
-        <td className={styles.priorityCell}>{entry.priority}</td>
-        <td>
-          <span className={resultBadgeClass(entry.result)}>
-            {entry.result.replace('_', ' ')}
-          </span>
-        </td>
-        <td><Badge>{entry.action}</Badge></td>
-        <td className={styles.durationCell}>{formatDurationMicros(entry.evaluation_duration_us)}</td>
-        <td className={styles.sourceCell}>{entry.source}</td>
-      </tr>
-      {expanded && (
-        <tr className={styles.traceDetailRow}>
-          <td colSpan={7}>
-            <div className={styles.traceDetailContent}>
-              <div>
-                <span className={styles.traceDetailLabel}>Condition: </span>
-                {entry.condition_display}
-              </div>
-              <div>
-                <span className={styles.traceDetailLabel}>Enabled: </span>
-                {entry.enabled ? 'Yes' : 'No'}
-              </div>
-              {entry.description && (
-                <div>
-                  <span className={styles.traceDetailLabel}>Description: </span>
-                  {entry.description}
-                </div>
-              )}
-              {entry.skip_reason && (
-                <div>
-                  <span className={styles.traceDetailLabel}>Skip Reason: </span>
-                  {entry.skip_reason}
-                </div>
-              )}
-              {entry.error && (
-                <div>
-                  <span className={styles.traceDetailLabel}>Error: </span>
-                  <span className={styles.resultError}>{entry.error}</span>
-                </div>
-              )}
-              {entry.semantic_details && (
-                <div className={styles.semanticSection}>
-                  <div className={styles.semanticTitle}>Semantic Match</div>
-                  <div className={styles.semanticGrid}>
-                    <span className={styles.traceDetailLabel}>Topic</span>
-                    <span className={styles.semanticValue}>{entry.semantic_details.topic}</span>
-                    <span className={styles.traceDetailLabel}>Extracted Text</span>
-                    <span className={styles.semanticValue}>{entry.semantic_details.extracted_text}</span>
-                    <span className={styles.traceDetailLabel}>Similarity</span>
-                    <span className={styles.semanticValue}>{(entry.semantic_details.similarity * 100).toFixed(1)}%</span>
-                    <span className={styles.traceDetailLabel}>Threshold</span>
-                    <span className={styles.semanticValue}>{(entry.semantic_details.threshold * 100).toFixed(1)}%</span>
-                    <div className={styles.similarityBar}>
-                      <div className={styles.similarityTrack}>
-                        <div
-                          className={`${styles.similarityFill} ${
-                            entry.semantic_details.similarity >= entry.semantic_details.threshold
-                              ? styles.similarityPass
-                              : styles.similarityFail
-                          }`}
-                          style={{ width: `${Math.min(entry.semantic_details.similarity * 100, 100)}%` }}
-                        />
-                      </div>
-                      <span className={styles.semanticValue}>
-                        {entry.semantic_details.similarity >= entry.semantic_details.threshold ? 'pass' : 'fail'}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
-              {entry.wasm_details && (
-                <div className={styles.semanticSection}>
-                  <div className={styles.semanticTitle}>WASM Plugin</div>
-                  <div className={styles.semanticGrid}>
-                    <span className={styles.traceDetailLabel}>Plugin</span>
-                    <span className={styles.semanticValue}>{entry.wasm_details.plugin}</span>
-                    <span className={styles.traceDetailLabel}>Function</span>
-                    <span className={styles.semanticValue}>{entry.wasm_details.function}</span>
-                    <span className={styles.traceDetailLabel}>Verdict</span>
-                    <span className={styles.semanticValue}>{entry.wasm_details.verdict ? 'true (pass)' : 'false (fail)'}</span>
-                    <span className={styles.traceDetailLabel}>Duration</span>
-                    <span className={styles.semanticValue}>{entry.wasm_details.duration_us}us</span>
-                    {entry.wasm_details.message && (
-                      <>
-                        <span className={styles.traceDetailLabel}>Message</span>
-                        <span className={styles.semanticValue}>{entry.wasm_details.message}</span>
-                      </>
-                    )}
-                    {entry.wasm_details.memory_used_bytes != null && (
-                      <>
-                        <span className={styles.traceDetailLabel}>Memory Used</span>
-                        <span className={styles.semanticValue}>
-                          {entry.wasm_details.memory_used_bytes >= 1_048_576
-                            ? `${(entry.wasm_details.memory_used_bytes / 1_048_576).toFixed(1)} MB`
-                            : `${(entry.wasm_details.memory_used_bytes / 1024).toFixed(0)} KB`}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                </div>
-              )}
-              {entry.modify_patch && (
-                <div className={styles.traceDetailJsonSection}>
-                  <span className={styles.traceDetailJsonLabel}>Modify Patch</span>
-                  <div className={styles.traceDetailJsonPre}>
-                    <JsonViewer data={entry.modify_patch} />
-                  </div>
-                </div>
-              )}
-              {entry.modified_payload_preview && (
-                <div className={styles.traceDetailJsonSection}>
-                  <span className={styles.traceDetailJsonLabel}>Modified Payload Preview</span>
-                  <div className={styles.traceDetailJsonPre}>
-                    <JsonViewer data={entry.modified_payload_preview} />
-                  </div>
-                </div>
-              )}
-            </div>
-          </td>
-        </tr>
-      )}
-    </>
   )
 }
