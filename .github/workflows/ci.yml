@@ -153,6 +153,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - name: Check production source file sizes
         run: scripts/ci/check_file_sizes.sh
+      - name: Check production Clippy allow guardrails
+        run: python3 scripts/ci/check_clippy_allows.py
 
   documentation:
     name: Documentation

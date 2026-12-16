@@ -9,4 +9,5 @@ mod port_allocator;
 
 pub use config::{AuditBackendConfig, ClusterConfig, SimulationConfig, StateBackendConfig};
 pub use node::ServerNode;
+pub(crate) use node::ServerNodeConfig;
 pub use port_allocator::PortAllocator;

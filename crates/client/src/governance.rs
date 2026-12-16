@@ -667,7 +667,6 @@ impl ActeonClient {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn federation_export_request(
         &self,
         operation: PlatformOperation,
