@@ -395,7 +395,6 @@ pub(super) enum ReconnectState {
     },
 }
 
-#[allow(clippy::needless_continue)]
 async fn step_state(
     mut state: ReconnectState,
 ) -> Option<(Result<BusConsumeItem, Error>, ReconnectState)> {
@@ -424,7 +423,6 @@ async fn step_state(
                         attempt: 0,
                         inner,
                     };
-                    continue;
                 }
                 Err(e) => {
                     return Some((

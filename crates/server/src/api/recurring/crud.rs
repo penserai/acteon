@@ -370,7 +370,6 @@ fn apply_recurring_updates(
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
-#[allow(clippy::similar_names)]
 pub async fn update_recurring(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -384,7 +383,7 @@ pub async fn update_recurring(
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
 
-    let mut rec =
+    let mut action =
         match load_recurring(state_store.as_ref(), &req.namespace, &req.tenant, &id, enc).await {
             Ok(Some(r)) => r,
             Ok(None) => {
@@ -405,7 +404,7 @@ pub async fn update_recurring(
             }
         };
 
-    let cron_changed = match apply_recurring_updates(&mut rec, req) {
+    let cron_changed = match apply_recurring_updates(&mut action, req) {
         Ok(changed) => changed,
         Err(error) => {
             return (
@@ -416,9 +415,9 @@ pub async fn update_recurring(
         }
     };
 
-    rec.updated_at = Utc::now();
+    action.updated_at = Utc::now();
 
-    if let Err(e) = save_recurring(state_store.as_ref(), &rec, enc).await {
+    if let Err(e) = save_recurring(state_store.as_ref(), &action, enc).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!(ErrorResponse { error: e })),
@@ -426,9 +425,15 @@ pub async fn update_recurring(
             .into_response();
     }
 
-    if cron_changed && rec.enabled {
-        let _ = remove_pending(state_store.as_ref(), &rec.namespace, &rec.tenant, &rec.id).await;
-        if let Err(e) = index_pending(state_store.as_ref(), &rec).await {
+    if cron_changed && action.enabled {
+        let _ = remove_pending(
+            state_store.as_ref(),
+            &action.namespace,
+            &action.tenant,
+            &action.id,
+        )
+        .await;
+        if let Err(e) = index_pending(state_store.as_ref(), &action).await {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!(ErrorResponse { error: e })),
@@ -438,7 +443,7 @@ pub async fn update_recurring(
     }
 
     if let Some(audit) = &state.audit {
-        let record = build_audit_record(&rec, "update", "system");
+        let record = build_audit_record(&action, "update", "system");
         if let Err(e) = audit.record(record).await {
             tracing::warn!(error = %e, "audit recording failed");
         }
@@ -446,7 +451,7 @@ pub async fn update_recurring(
 
     (
         StatusCode::OK,
-        Json(serde_json::json!(recurring_to_detail(&rec))),
+        Json(serde_json::json!(recurring_to_detail(&action))),
     )
         .into_response()
 }

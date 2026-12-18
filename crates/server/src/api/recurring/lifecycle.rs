@@ -23,7 +23,6 @@ use super::{
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
-#[allow(clippy::similar_names)]
 pub async fn pause_recurring(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -37,7 +36,7 @@ pub async fn pause_recurring(
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
 
-    let mut rec =
+    let mut action =
         match load_recurring(state_store.as_ref(), &req.namespace, &req.tenant, &id, enc).await {
             Ok(Some(r)) => r,
             Ok(None) => {
@@ -58,7 +57,7 @@ pub async fn pause_recurring(
             }
         };
 
-    if !rec.enabled {
+    if !action.enabled {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!(ErrorResponse {
@@ -68,11 +67,11 @@ pub async fn pause_recurring(
             .into_response();
     }
 
-    rec.enabled = false;
-    rec.next_execution_at = None;
-    rec.updated_at = Utc::now();
+    action.enabled = false;
+    action.next_execution_at = None;
+    action.updated_at = Utc::now();
 
-    if let Err(e) = save_recurring(state_store.as_ref(), &rec, enc).await {
+    if let Err(e) = save_recurring(state_store.as_ref(), &action, enc).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!(ErrorResponse { error: e })),
@@ -81,11 +80,17 @@ pub async fn pause_recurring(
     }
 
     // Remove from timeout index.
-    let _ = remove_pending(state_store.as_ref(), &rec.namespace, &rec.tenant, &rec.id).await;
+    let _ = remove_pending(
+        state_store.as_ref(),
+        &action.namespace,
+        &action.tenant,
+        &action.id,
+    )
+    .await;
 
     // Record audit event.
     if let Some(audit) = &state.audit {
-        let record = build_audit_record(&rec, "pause", "system");
+        let record = build_audit_record(&action, "pause", "system");
         if let Err(e) = audit.record(record).await {
             tracing::warn!(error = %e, "audit recording failed");
         }
@@ -93,7 +98,7 @@ pub async fn pause_recurring(
 
     (
         StatusCode::OK,
-        Json(serde_json::json!(recurring_to_detail(&rec))),
+        Json(serde_json::json!(recurring_to_detail(&action))),
     )
         .into_response()
 }
@@ -114,7 +119,6 @@ pub async fn pause_recurring(
         (status = 500, description = "Internal server error", body = ErrorResponse),
     )
 )]
-#[allow(clippy::similar_names)]
 pub async fn resume_recurring(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
@@ -128,7 +132,7 @@ pub async fn resume_recurring(
     let state_store = gw.state_store();
     let enc = gw.payload_encryptor();
 
-    let mut rec =
+    let mut action =
         match load_recurring(state_store.as_ref(), &req.namespace, &req.tenant, &id, enc).await {
             Ok(Some(r)) => r,
             Ok(None) => {
@@ -149,7 +153,7 @@ pub async fn resume_recurring(
             }
         };
 
-    if rec.enabled {
+    if action.enabled {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!(ErrorResponse {
@@ -160,7 +164,7 @@ pub async fn resume_recurring(
     }
 
     // Recalculate next execution.
-    let cron = match validate_cron_expr(&rec.cron_expr) {
+    let cron = match validate_cron_expr(&action.cron_expr) {
         Ok(c) => c,
         Err(e) => {
             return (
@@ -172,7 +176,7 @@ pub async fn resume_recurring(
                 .into_response();
         }
     };
-    let tz = match validate_timezone(&rec.timezone) {
+    let tz = match validate_timezone(&action.timezone) {
         Ok(t) => t,
         Err(e) => {
             return (
@@ -186,11 +190,11 @@ pub async fn resume_recurring(
     };
 
     let now = Utc::now();
-    rec.enabled = true;
-    rec.next_execution_at = next_occurrence(&cron, tz, &now);
-    rec.updated_at = now;
+    action.enabled = true;
+    action.next_execution_at = next_occurrence(&cron, tz, &now);
+    action.updated_at = now;
 
-    if let Err(e) = save_recurring(state_store.as_ref(), &rec, enc).await {
+    if let Err(e) = save_recurring(state_store.as_ref(), &action, enc).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!(ErrorResponse { error: e })),
@@ -199,7 +203,7 @@ pub async fn resume_recurring(
     }
 
     // Re-index in timeout store.
-    if let Err(e) = index_pending(state_store.as_ref(), &rec).await {
+    if let Err(e) = index_pending(state_store.as_ref(), &action).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!(ErrorResponse { error: e })),
@@ -209,7 +213,7 @@ pub async fn resume_recurring(
 
     // Record audit event.
     if let Some(audit) = &state.audit {
-        let record = build_audit_record(&rec, "resume", "system");
+        let record = build_audit_record(&action, "resume", "system");
         if let Err(e) = audit.record(record).await {
             tracing::warn!(error = %e, "audit recording failed");
         }
@@ -217,7 +221,7 @@ pub async fn resume_recurring(
 
     (
         StatusCode::OK,
-        Json(serde_json::json!(recurring_to_detail(&rec))),
+        Json(serde_json::json!(recurring_to_detail(&action))),
     )
         .into_response()
 }
