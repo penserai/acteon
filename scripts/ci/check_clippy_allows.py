@@ -36,7 +36,11 @@ EXCLUDED_SUFFIXES = (
     "/migrations.rs",
 )
 
-ALLOW_TOO_MANY_LINES_RE = re.compile(r"#!?\s*\[\s*allow\s*\([^]]*clippy::too_many_lines")
+ALLOW_FORBIDDEN_LINTS_RE = re.compile(
+    r"#!?\s*\[\s*allow\s*\([^]]*clippy::("
+    r"too_many_lines|cognitive_complexity|type_complexity|large_enum_variant|similar_names|needless_continue"
+    r")\b"
+)
 ALLOW_TOO_MANY_ARGS_RE = re.compile(r"#!?\s*\[\s*allow\s*\([^]]*clippy::too_many_arguments")
 CFG_TEST_RE = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 PUBLIC_FN_RE = re.compile(r"^\s*pub\s+(?:async\s+|unsafe\s+|const\s+)*fn\b")
@@ -105,9 +109,11 @@ def check_file(path: pathlib.Path) -> tuple[list[str], int]:
             continue
 
         lineno = idx + 1
-        if ALLOW_TOO_MANY_LINES_RE.search(line):
+        match = ALLOW_FORBIDDEN_LINTS_RE.search(line)
+        if match:
+            lint = match.group(1)
             violations.append(
-                f"FAIL: {path}:{lineno}: disallowed #[allow(clippy::too_many_lines)] in production code"
+                f"FAIL: {path}:{lineno}: disallowed #[allow(clippy::{lint})] in production code"
             )
 
         if ALLOW_TOO_MANY_ARGS_RE.search(line):
@@ -153,7 +159,7 @@ def main() -> int:
 
     print(
         f"OK: {checked} production Rust files checked; "
-        f"0 too_many_lines, 0 private too_many_arguments "
+        f"0 forbidden complexity/style allows, 0 private too_many_arguments "
         f"({public_args_allows} public API too_many_arguments allowed)."
     )
     return 0

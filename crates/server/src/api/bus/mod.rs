@@ -94,7 +94,6 @@ pub(super) use subscriptions::load_subscription;
 /// fourth/fifth dimensions of the grant match so operators can lock
 /// down bus access independently from regular action dispatch.
 #[cfg(feature = "bus")]
-#[allow(clippy::result_large_err)]
 // The `Err` variant is an `axum::response::Response` (the rejection
 // we want the handler to return verbatim). Boxing it would force
 // an extra alloc in the hot happy-path; the Result is only ever
@@ -217,7 +216,6 @@ const SCAN_YIELD_EVERY: u32 = 256;
 
 /// Adapt the domain-owned bounded CAS operation to HTTP responses.
 #[cfg(feature = "bus")]
-#[allow(clippy::result_large_err)]
 async fn cas_update<T, F>(
     state: &AppState,
     key: &StateKey,
@@ -390,7 +388,6 @@ fn decode_replay_cursor(s: &str) -> Result<std::collections::BTreeMap<i32, i64>,
 /// error message can describe which path the prefix conflict came
 /// from.
 #[cfg(feature = "bus")]
-#[allow(clippy::result_large_err)]
 fn validate_user_headers(
     headers: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), axum::response::Response> {
@@ -592,7 +589,6 @@ fn enforce_conversation_read_acl(
 ///   the write handlers.
 /// - `Err(Response)` — operator misconfig (conflicting grants).
 #[cfg(feature = "bus")]
-#[allow(clippy::result_large_err)]
 fn resolve_bus_sender(
     identity: &CallerIdentity,
     namespace: &str,
@@ -625,7 +621,6 @@ fn resolve_bus_sender(
 /// Caller-supplied `sender` *without* a grant binding is rejected
 /// — that was the V1 hole this phase closes.
 #[cfg(feature = "bus")]
-#[allow(clippy::result_large_err)]
 fn override_envelope_sender(
     identity: &CallerIdentity,
     namespace: &str,
