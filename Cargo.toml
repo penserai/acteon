@@ -305,7 +305,7 @@ webpki-roots = "1.0"
 tokio-rustls = "0.26"
 
 # WASM
-wasmtime = { version = "36.0.24", default-features = false, features = ["runtime", "cranelift", "wat", "std"] }
+wasmtime = { version = "42.0.2", default-features = false, features = ["runtime", "cranelift", "wat", "std"] }
 
 # Benchmarking
 criterion = { version = "0.5", features = ["async_tokio"] }
