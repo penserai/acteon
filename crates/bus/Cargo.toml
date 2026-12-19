@@ -18,7 +18,7 @@ chrono = { workspace = true }
 futures = { workspace = true }
 jsonschema.workspace = true
 parking_lot.workspace = true
-rdkafka = { version = "0.39", features = ["cmake-build", "tokio"] }
+rdkafka = { version = "0.40", features = ["cmake-build", "tokio"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2.workspace = true
