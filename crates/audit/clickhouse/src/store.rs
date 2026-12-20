@@ -315,7 +315,8 @@ impl AuditStore for ClickHouseAuditStore {
 
         let mut insert = self
             .client
-            .insert(&self.table)
+            .insert::<AuditInsertRow>(&self.table)
+            .await
             .map_err(|e| AuditError::Storage(e.to_string()))?;
 
         insert
