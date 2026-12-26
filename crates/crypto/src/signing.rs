@@ -321,7 +321,7 @@ impl ActionSigningKey {
     ///
     /// Panics if called on a [`SigningAlgorithm::HybridEd25519MlDsa65`] key
     /// whose seed is 64 bytes. Use [`Self::secret_bytes`] instead.
-    #[deprecated(note = "use secret_bytes() for algorithm-agile keys")]
+    #[deprecated(since = "0.1.0", note = "use secret_bytes() for algorithm-agile keys")]
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 32] {
         match &self.inner {
@@ -499,7 +499,10 @@ impl ActionVerifyingKey {
     /// # Panics
     ///
     /// Panics if called on a non-Ed25519 key. Use [`Self::public_key_vec`] instead.
-    #[deprecated(note = "use public_key_vec() for algorithm-agile keys")]
+    #[deprecated(
+        since = "0.1.0",
+        note = "use public_key_vec() for algorithm-agile keys"
+    )]
     #[must_use]
     pub fn public_key_bytes(&self) -> [u8; 32] {
         match &self.inner {

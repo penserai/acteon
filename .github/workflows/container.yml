@@ -77,6 +77,7 @@ jobs:
           output: container-evidence/vulnerabilities.json
           severity: HIGH,CRITICAL
           ignore-unfixed: false
+          trivyignores: '.trivyignore.yaml'
           exit-code: '1'
           timeout: 10m
       - name: Container logs and cleanup
