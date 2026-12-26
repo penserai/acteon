@@ -118,7 +118,7 @@ services:
     restart: unless-stopped
 
   dynamodb-local:
-    image: amazon/dynamodb-local:latest
+    image: amazon/dynamodb-local:3.3.0
     profiles: [dynamodb]
     ports:
       - "127.0.0.1:8000:8000"

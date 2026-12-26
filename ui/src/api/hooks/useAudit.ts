@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPost } from '../client'
+import { apiGet, apiPost, encodePathSegment } from '../client'
 import type { AuditPage, AuditRecord, AuditQuery, ReplayResult, ReplaySummary } from '../../types'
 
 export function useAudit(query: AuditQuery) {
@@ -12,7 +12,7 @@ export function useAudit(query: AuditQuery) {
 export function useAuditRecord(actionId: string | undefined) {
   return useQuery({
     queryKey: ['audit', actionId],
-    queryFn: () => apiGet<AuditRecord>(`/v1/audit/${actionId}`),
+    queryFn: () => apiGet<AuditRecord>(`/v1/audit/${encodePathSegment(actionId!)}`),
     enabled: !!actionId,
   })
 }
@@ -21,7 +21,7 @@ export function useReplayAction() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: (actionId: string) =>
-      apiPost<ReplayResult>(`/v1/audit/${actionId}/replay`),
+      apiPost<ReplayResult>(`/v1/audit/${encodePathSegment(actionId)}/replay`),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['audit'] }),
   })
 }

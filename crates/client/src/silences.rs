@@ -160,7 +160,8 @@ impl ActeonClient {
 
     /// Fetch a single silence by ID.
     pub async fn get_silence(&self, id: &str) -> Result<Option<SilenceResponse>, Error> {
-        let url = format!("{}/v1/silences/{id}", self.base_url);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/silences/{encoded_id}", self.base_url);
         let response = self
             .add_auth(self.client.get(&url))
             .send()
@@ -189,7 +190,8 @@ impl ActeonClient {
         id: &str,
         req: &UpdateSilenceRequest,
     ) -> Result<SilenceResponse, Error> {
-        let url = format!("{}/v1/silences/{id}", self.base_url);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/silences/{encoded_id}", self.base_url);
         let response = self
             .add_auth(self.client.put(&url))
             .json(req)
@@ -212,7 +214,8 @@ impl ActeonClient {
 
     /// Expire a silence immediately by ID.
     pub async fn delete_silence(&self, id: &str) -> Result<(), Error> {
-        let url = format!("{}/v1/silences/{id}", self.base_url);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/silences/{encoded_id}", self.base_url);
         let response = self
             .add_auth(self.client.delete(&url))
             .send()

@@ -25,24 +25,24 @@ use std::task::{Context, Poll};
 
 use chrono::{DateTime, Utc};
 use futures::stream::{Stream, StreamExt};
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use percent_encoding::{AsciiSet, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 use crate::dispatch::ErrorResponse;
 use crate::stream::{SseEnvelope, sse_envelope_stream};
 use crate::{ActeonClient, Error};
 
-const PATH_SEGMENT: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'#')
-    .add(b'?')
-    .add(b'/')
-    .add(b'%')
-    .add(b'<')
-    .add(b'>');
+const PATH_SEGMENT: &AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 fn encode_segment(s: &str) -> String {
+    if matches!(s, "." | "..") {
+        // Percent-encode dots so dot-segments cannot traverse paths.
+        return s.replace('.', "%2E");
+    }
     utf8_percent_encode(s, PATH_SEGMENT).to_string()
 }
 

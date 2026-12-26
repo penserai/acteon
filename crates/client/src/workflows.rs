@@ -136,6 +136,7 @@ impl ActeonClient {
 
     /// Get a workflow execution.
     pub async fn get_workflow(&self, execution_id: &str) -> Result<WorkflowExecution, Error> {
+        let execution_id = crate::encode_path_segment(execution_id)?;
         let url = format!("{}/v1/workflows/executions/{execution_id}", self.base_url);
         let response = self
             .add_auth(self.client.get(&url))

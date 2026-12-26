@@ -397,7 +397,7 @@ export function Dispatch() {
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => navigate(`/audit?action_id=${result.action_id}`)}
+                onClick={() => navigate(`/audit?action_id=${encodeURIComponent(result.action_id)}`)}
               >
                 View in Audit Trail
               </Button>

@@ -130,7 +130,7 @@ export function ChainDetail() {
           <ArrowUpRight className="h-4 w-4 text-gray-500" />
           <span className="text-sm text-gray-500">Parent Chain:</span>
           <Link
-            to={`/chains/${chain.parent_chain_id}`}
+            to={`/chains/${encodeURIComponent(chain.parent_chain_id)}`}
             className="text-sm text-primary-400 hover:underline"
           >
             {chain.parent_chain_id.slice(0, 12)}...
@@ -158,7 +158,7 @@ export function ChainDetail() {
         chain={chain}
         dag={dag}
         onSelectStep={setSelectedStep}
-        onNavigateChain={(id) => navigate(`/chains/${id}`)}
+        onNavigateChain={(id) => navigate(`/chains/${encodeURIComponent(id)}`)}
         defaultExpandAll={expandAll}
       />
 
@@ -188,7 +188,7 @@ export function ChainDetail() {
               <span className="text-sm font-medium">{step.sub_chain}</span>
               {step.child_chain_id && (
                 <Link
-                  to={`/chains/${step.child_chain_id}`}
+                  to={`/chains/${encodeURIComponent(step.child_chain_id)}`}
                   className="text-sm text-primary-400 hover:underline ml-2"
                 >
                   View child chain

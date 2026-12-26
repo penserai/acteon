@@ -22,6 +22,27 @@ SPECS_DIR="$(dirname "$SCRIPT_DIR")"
 TOOLS_DIR="${SPECS_DIR}/.tools"
 TLA2TOOLS_JAR="${TOOLS_DIR}/tla2tools.jar"
 TLA2TOOLS_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
+TLA2TOOLS_SHA256="cb415ca1d408c5201e7c039921969700e7829451ebc53605b3e500b866e7b04d"
+
+verify_sha256() {
+    local file="$1"
+    local expected="$2"
+    local actual=""
+    if command -v sha256sum &>/dev/null; then
+        actual="$(sha256sum "$file" | awk '{print $1}')"
+    elif command -v shasum &>/dev/null; then
+        actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+    else
+        echo -e "${RED}Error: Neither sha256sum nor shasum available to verify ${file}.${NC}"
+        exit 2
+    fi
+    if [ "$actual" != "$expected" ]; then
+        echo -e "${RED}Error: SHA-256 mismatch for ${file}${NC}"
+        echo "  expected: ${expected}"
+        echo "  actual:   ${actual}"
+        return 1
+    fi
+}
 
 # Colors (disabled if not a terminal)
 if [ -t 1 ]; then
@@ -42,19 +63,32 @@ if ! command -v java &>/dev/null; then
     exit 2
 fi
 
-# Download tla2tools.jar if not present
+# Download tla2tools.jar if not present, then verify its SHA-256 checksum.
 if [ ! -f "$TLA2TOOLS_JAR" ]; then
     echo -e "${YELLOW}Downloading tla2tools.jar...${NC}"
     mkdir -p "$TOOLS_DIR"
+    tmp_jar="${TLA2TOOLS_JAR}.tmp.$$"
+    trap 'rm -f "$tmp_jar"' EXIT
     if command -v curl &>/dev/null; then
-        curl -fsSL -o "$TLA2TOOLS_JAR" "$TLA2TOOLS_URL"
+        curl -fsSL -o "$tmp_jar" "$TLA2TOOLS_URL"
     elif command -v wget &>/dev/null; then
-        wget -q -O "$TLA2TOOLS_JAR" "$TLA2TOOLS_URL"
+        wget -q -O "$tmp_jar" "$TLA2TOOLS_URL"
     else
         echo -e "${RED}Error: Neither curl nor wget available.${NC}"
         exit 2
     fi
-    echo -e "${GREEN}Downloaded tla2tools.jar${NC}"
+    if ! verify_sha256 "$tmp_jar" "$TLA2TOOLS_SHA256"; then
+        rm -f "$tmp_jar"
+        exit 2
+    fi
+    mv "$tmp_jar" "$TLA2TOOLS_JAR"
+    trap - EXIT
+    echo -e "${GREEN}Downloaded and verified tla2tools.jar${NC}"
+else
+    if ! verify_sha256 "$TLA2TOOLS_JAR" "$TLA2TOOLS_SHA256"; then
+        echo -e "${RED}Refusing to execute unverified ${TLA2TOOLS_JAR}.${NC}"
+        exit 2
+    fi
 fi
 
 # -------------------------------------------------------------------

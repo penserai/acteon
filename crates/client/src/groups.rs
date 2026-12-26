@@ -108,7 +108,8 @@ impl ActeonClient {
     /// # }
     /// ```
     pub async fn get_group(&self, group_key: &str) -> Result<Option<GroupDetail>, Error> {
-        let url = format!("{}/v1/groups/{}", self.base_url, group_key);
+        let encoded_key = crate::encode_path_segment(group_key)?;
+        let url = format!("{}/v1/groups/{encoded_key}", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -147,7 +148,8 @@ impl ActeonClient {
     /// # }
     /// ```
     pub async fn flush_group(&self, group_key: &str) -> Result<FlushGroupResponse, Error> {
-        let url = format!("{}/v1/groups/{}", self.base_url, group_key);
+        let encoded_key = crate::encode_path_segment(group_key)?;
+        let url = format!("{}/v1/groups/{encoded_key}", self.base_url);
 
         let response = self
             .add_auth(self.client.delete(&url))

@@ -1,5 +1,16 @@
 const BASE_URL = import.meta.env.VITE_API_URL ?? ''
 
+/**
+ * Validate and percent-encode a single URL path segment.
+ * Rejects empty values and dot-segments (`.` / `..`) to prevent path traversal.
+ */
+export function encodePathSegment(value: string): string {
+  if (!value || value === '.' || value === '..') {
+    throw new Error(`Invalid path segment: ${JSON.stringify(value)}`)
+  }
+  return encodeURIComponent(value)
+}
+
 function getAuthHeaders(): Record<string, string> {
   const token = localStorage.getItem('acteon-token')
   if (token) return { Authorization: `Bearer ${token}` }

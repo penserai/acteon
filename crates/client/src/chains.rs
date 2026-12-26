@@ -309,7 +309,8 @@ impl ActeonClient {
     /// # }
     /// ```
     pub async fn get_chain(&self, chain_id: &str) -> Result<ChainDetailResponse, Error> {
-        let url = format!("{}/v1/chains/{}", self.base_url, chain_id);
+        let encoded_id = crate::encode_path_segment(chain_id)?;
+        let url = format!("{}/v1/chains/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -353,7 +354,8 @@ impl ActeonClient {
     /// # }
     /// ```
     pub async fn get_chain_history(&self, chain_id: &str) -> Result<ChainHistoryResponse, Error> {
-        let url = format!("{}/v1/chains/{}/history", self.base_url, chain_id);
+        let encoded_id = crate::encode_path_segment(chain_id)?;
+        let url = format!("{}/v1/chains/{encoded_id}/history", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -405,7 +407,8 @@ impl ActeonClient {
         reason: Option<&str>,
         cancelled_by: Option<&str>,
     ) -> Result<ChainDetailResponse, Error> {
-        let url = format!("{}/v1/chains/{}/cancel", self.base_url, chain_id);
+        let encoded_id = crate::encode_path_segment(chain_id)?;
+        let url = format!("{}/v1/chains/{encoded_id}/cancel", self.base_url);
 
         let mut body = serde_json::json!({});
         if let Some(r) = reason {
@@ -464,7 +467,8 @@ impl ActeonClient {
     /// # }
     /// ```
     pub async fn get_chain_dag(&self, chain_id: &str) -> Result<DagResponse, Error> {
-        let url = format!("{}/v1/chains/{}/dag", self.base_url, chain_id);
+        let encoded_id = crate::encode_path_segment(chain_id)?;
+        let url = format!("{}/v1/chains/{encoded_id}/dag", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -509,7 +513,8 @@ impl ActeonClient {
     /// # }
     /// ```
     pub async fn get_chain_definition_dag(&self, name: &str) -> Result<DagResponse, Error> {
-        let url = format!("{}/v1/chains/definitions/{}/dag", self.base_url, name);
+        let encoded_name = crate::encode_path_segment(name)?;
+        let url = format!("{}/v1/chains/definitions/{encoded_name}/dag", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -566,7 +571,8 @@ impl ActeonClient {
 
     /// Get a chain definition by name (returns raw config JSON).
     pub async fn get_chain_definition(&self, name: &str) -> Result<Value, Error> {
-        let url = format!("{}/v1/chains/definitions/{}", self.base_url, name);
+        let encoded_name = crate::encode_path_segment(name)?;
+        let url = format!("{}/v1/chains/definitions/{encoded_name}", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -595,7 +601,8 @@ impl ActeonClient {
 
     /// Create or update a chain definition.
     pub async fn put_chain_definition(&self, name: &str, config: &Value) -> Result<Value, Error> {
-        let url = format!("{}/v1/chains/definitions/{}", self.base_url, name);
+        let encoded_name = crate::encode_path_segment(name)?;
+        let url = format!("{}/v1/chains/definitions/{encoded_name}", self.base_url);
 
         let response = self
             .add_auth(self.client.put(&url))
@@ -635,7 +642,8 @@ impl ActeonClient {
 
     /// Delete a chain definition by name.
     pub async fn delete_chain_definition(&self, name: &str) -> Result<(), Error> {
-        let url = format!("{}/v1/chains/definitions/{}", self.base_url, name);
+        let encoded_name = crate::encode_path_segment(name)?;
+        let url = format!("{}/v1/chains/definitions/{encoded_name}", self.base_url);
 
         let response = self
             .add_auth(self.client.delete(&url))

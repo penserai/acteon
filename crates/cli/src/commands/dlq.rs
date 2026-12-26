@@ -47,7 +47,7 @@ pub enum DlqCommand {
     /// Replay through current admission; inspect the recorded outcome for success.
     Replay {
         id: String,
-        #[arg(long)]
+        #[arg(long, env = "ACTEON_DLQ_CLAIM_TOKEN")]
         claim_token: String,
         #[arg(long, help = "JSON array of current permit references")]
         permits: Option<String>,
@@ -55,7 +55,7 @@ pub enum DlqCommand {
     /// Record a verified resolution receipt.
     Acknowledge {
         id: String,
-        #[arg(long)]
+        #[arg(long, env = "ACTEON_DLQ_CLAIM_TOKEN")]
         claim_token: String,
         #[arg(long)]
         receipt: String,
@@ -63,7 +63,7 @@ pub enum DlqCommand {
     /// Explicitly discard a claimed entry with a reason.
     Discard {
         id: String,
-        #[arg(long)]
+        #[arg(long, env = "ACTEON_DLQ_CLAIM_TOKEN")]
         claim_token: String,
         #[arg(long)]
         reason: String,

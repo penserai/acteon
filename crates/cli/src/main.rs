@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::{EnvFilter, fmt};
 
 /// Acteon CLI — interact with the Acteon action gateway.
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(name = "acteon", version, about)]
 struct Cli {
     /// Acteon server endpoint URL.
@@ -31,6 +31,17 @@ struct Cli {
 
     #[command(subcommand)]
     command: Command,
+}
+
+impl std::fmt::Debug for Cli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cli")
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("format", &self.format)
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, clap::ValueEnum)]

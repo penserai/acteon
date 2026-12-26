@@ -14,7 +14,7 @@ pub struct ApprovalActionResponse {
 }
 
 /// Public-facing approval status (no payload exposed).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ApprovalStatusResponse {
     /// The approval token.
     pub token: String,
@@ -30,6 +30,20 @@ pub struct ApprovalStatusResponse {
     pub decided_at: Option<String>,
     /// Optional message from the rule.
     pub message: Option<String>,
+}
+
+impl std::fmt::Debug for ApprovalStatusResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalStatusResponse")
+            .field("token", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("rule", &self.rule)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("decided_at", &self.decided_at)
+            .field("message", &self.message)
+            .finish()
+    }
 }
 
 /// Response from listing pending approvals.

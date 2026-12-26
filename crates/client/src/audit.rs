@@ -224,7 +224,8 @@ impl ActeonClient {
     /// # }
     /// ```
     pub async fn get_audit_record(&self, action_id: &str) -> Result<Option<AuditRecord>, Error> {
-        let url = format!("{}/v1/audit/{}", self.base_url, action_id);
+        let encoded_id = crate::encode_path_segment(action_id)?;
+        let url = format!("{}/v1/audit/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -268,7 +269,8 @@ impl ActeonClient {
     /// # }
     /// ```
     pub async fn replay_action(&self, action_id: &str) -> Result<ReplayResult, Error> {
-        let url = format!("{}/v1/audit/{}/replay", self.base_url, action_id);
+        let encoded_id = crate::encode_path_segment(action_id)?;
+        let url = format!("{}/v1/audit/{encoded_id}/replay", self.base_url);
 
         let response = self
             .add_auth(self.client.post(&url))

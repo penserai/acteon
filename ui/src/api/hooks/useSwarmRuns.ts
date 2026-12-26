@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPost } from '../client'
+import { apiGet, apiPost, encodePathSegment } from '../client'
 
 export interface SwarmRunMetrics {
   total_actions?: number
@@ -47,7 +47,7 @@ export function useSwarmRuns(params: {
 export function useSwarmRun(runId: string | undefined) {
   return useQuery({
     queryKey: ['swarm-runs', runId],
-    queryFn: () => apiGet<SwarmRunSnapshot>(`/v1/swarm/runs/${runId}`),
+    queryFn: () => apiGet<SwarmRunSnapshot>(`/v1/swarm/runs/${encodePathSegment(runId!)}`),
     enabled: !!runId,
     refetchInterval: (query) => {
       const data = query.state.data
@@ -63,7 +63,7 @@ export function useCancelSwarmRun() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: (runId: string) =>
-      apiPost<SwarmRunSnapshot>(`/v1/swarm/runs/${runId}/cancel`, {}),
+      apiPost<SwarmRunSnapshot>(`/v1/swarm/runs/${encodePathSegment(runId)}/cancel`, {}),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['swarm-runs'] }),
   })
 }
