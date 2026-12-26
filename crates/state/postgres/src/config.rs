@@ -41,7 +41,39 @@ impl Default for PostgresConfig {
     }
 }
 
+fn is_valid_sql_identifier(s: &str, allow_empty: bool) -> bool {
+    if s.is_empty() {
+        return allow_empty;
+    }
+    if s.len() > 63 {
+        return false;
+    }
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 impl PostgresConfig {
+    /// Validate that `schema` and `table_prefix` are safe SQL identifiers.
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_valid_sql_identifier(&self.schema, false) {
+            return Err(format!(
+                "invalid PostgreSQL schema identifier '{}': expected [A-Za-z_][A-Za-z0-9_]*",
+                self.schema
+            ));
+        }
+        if !is_valid_sql_identifier(&self.table_prefix, true) {
+            return Err(format!(
+                "invalid PostgreSQL table_prefix '{}': expected empty or [A-Za-z_][A-Za-z0-9_]*",
+                self.table_prefix
+            ));
+        }
+        Ok(())
+    }
+
     /// Return the fully-qualified state table name (`schema.prefix_state`).
     pub(crate) fn state_table(&self) -> String {
         format!("{}.{}state", self.schema, self.table_prefix)
@@ -92,5 +124,22 @@ mod tests {
         };
         assert_eq!(cfg.state_table(), "myschema.app_state");
         assert_eq!(cfg.locks_table(), "myschema.app_locks");
+    }
+
+    #[test]
+    fn validate_rejects_unsafe_sql_identifiers() {
+        assert!(PostgresConfig::default().validate().is_ok());
+
+        let bad_schema = PostgresConfig {
+            schema: "public; DROP TABLE x".into(),
+            ..PostgresConfig::default()
+        };
+        assert!(bad_schema.validate().is_err());
+
+        let bad_prefix = PostgresConfig {
+            table_prefix: "acteon-bad".into(),
+            ..PostgresConfig::default()
+        };
+        assert!(bad_prefix.validate().is_err());
     }
 }

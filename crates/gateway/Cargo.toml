@@ -42,6 +42,7 @@ sha2 = { workspace = true }
 hmac = { workspace = true }
 hex = { workspace = true }
 subtle = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 acteon-state-memory = { workspace = true }

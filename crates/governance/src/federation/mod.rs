@@ -926,9 +926,12 @@ fn authority_allowed_at_acceptance(
     }
     active_trust_revision == Some(import.trust_revision)
         && !target_revoked
-        && std::iter::once(&import.ingress_effect)
-            .chain(&import.effects)
-            .flat_map(|effect| &effect.resources)
+        && std::iter::once(&import.agent_resource)
+            .chain(
+                std::iter::once(&import.ingress_effect)
+                    .chain(&import.effects)
+                    .flat_map(|effect| &effect.resources),
+            )
             .all(|resource| !closed_resources.contains(resource))
 }
 
@@ -972,10 +975,24 @@ fn evaluate(
         || envelope.limits.max_concurrent
             > u64::try_from(state.limits.max_active).unwrap_or(u64::MAX)
         || state.revoked_subjects.contains(envelope.target.id())
-        || std::iter::once(&envelope.ingress_effect)
-            .chain(&envelope.effects)
-            .flat_map(|effect| &effect.resources)
+        || std::iter::once(&envelope.agent_resource)
+            .chain(
+                std::iter::once(&envelope.ingress_effect)
+                    .chain(&envelope.effects)
+                    .flat_map(|effect| &effect.resources),
+            )
             .any(|resource| state.closed_resources.contains(resource))
+        || crate::registry::mutation_pending(state, &envelope.agent_resource)
+        || state
+            .agent_registry
+            .get(envelope.agent_resource.id())
+            .is_some_and(|record| {
+                let q = &record.qualification;
+                record.retired
+                    || q.agent != envelope.agent_resource
+                    || q.target != envelope.target
+                    || q.bindings.get(&envelope.skill) != Some(&envelope.binding_digest)
+            })
         || !approved_by(trust, &envelope)
     {
         return Err(CoordinationError::Restricted);

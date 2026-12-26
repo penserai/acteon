@@ -29,7 +29,7 @@ use aws_lc_rs::signature::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use ed25519_dalek::{Signature, Signer, Verifier};
+use ed25519_dalek::{Signature, Signer};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::CryptoError;
@@ -409,6 +409,11 @@ impl ActionVerifyingKey {
     ) -> Result<Self, CryptoError> {
         let inner = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
             .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
+        if inner.is_weak() {
+            return Err(CryptoError::InvalidKey(
+                "weak small-order Ed25519 public key rejected".into(),
+            ));
+        }
         Ok(Self {
             inner: VerifyingKeyInner::Ed25519(inner),
             signer_id: signer_id.into(),
@@ -434,10 +439,14 @@ impl ActionVerifyingKey {
             SigningAlgorithm::Ed25519 => {
                 let mut arr = [0u8; ED25519_KEY_LEN];
                 arr.copy_from_slice(bytes);
-                VerifyingKeyInner::Ed25519(
-                    ed25519_dalek::VerifyingKey::from_bytes(&arr)
-                        .map_err(|e| CryptoError::InvalidKey(e.to_string()))?,
-                )
+                let vk = ed25519_dalek::VerifyingKey::from_bytes(&arr)
+                    .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
+                if vk.is_weak() {
+                    return Err(CryptoError::InvalidKey(
+                        "weak small-order Ed25519 public key rejected".into(),
+                    ));
+                }
+                VerifyingKeyInner::Ed25519(vk)
             }
             SigningAlgorithm::MlDsa65 => VerifyingKeyInner::MlDsa65(bytes.to_vec()),
             SigningAlgorithm::HybridEd25519MlDsa65 => {
@@ -445,6 +454,11 @@ impl ActionVerifyingKey {
                 ed_arr.copy_from_slice(&bytes[..ED25519_KEY_LEN]);
                 let ed25519 = ed25519_dalek::VerifyingKey::from_bytes(&ed_arr)
                     .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
+                if ed25519.is_weak() {
+                    return Err(CryptoError::InvalidKey(
+                        "weak small-order Ed25519 public key rejected".into(),
+                    ));
+                }
                 VerifyingKeyInner::HybridEd25519MlDsa65 {
                     ed25519,
                     mldsa: bytes[ED25519_KEY_LEN..].to_vec(),
@@ -539,7 +553,7 @@ impl ActionVerifyingKey {
             VerifyingKeyInner::Ed25519(vk) => {
                 let sig =
                     Signature::from_slice(&sig_bytes).map_err(|_| CryptoError::SignatureInvalid)?;
-                vk.verify(message, &sig)
+                vk.verify_strict(message, &sig)
                     .map_err(|_| CryptoError::SignatureInvalid)
             }
             VerifyingKeyInner::MlDsa65(pk) => {
@@ -557,7 +571,7 @@ impl ActionVerifyingKey {
                 let ed_sig = Signature::from_slice(&sig_bytes[..ED25519_SIG_LEN])
                     .map_err(|_| CryptoError::SignatureInvalid)?;
                 ed25519
-                    .verify(message, &ed_sig)
+                    .verify_strict(message, &ed_sig)
                     .map_err(|_| CryptoError::SignatureInvalid)?;
                 UnparsedPublicKey::new(&ML_DSA_65, mldsa.as_slice())
                     .verify(message, &sig_bytes[ED25519_SIG_LEN..])
@@ -1266,6 +1280,21 @@ mod tests {
             keyring
                 .verify_with_kid("ci-bot", "k1", &sig_pq, msg)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn weak_small_order_ed25519_public_key_rejected() {
+        let weak = [0u8; 32];
+        assert!(ActionVerifyingKey::from_bytes_with_kid(weak, "bad", "k1").is_err());
+        assert!(
+            ActionVerifyingKey::from_slice_with_algorithm(
+                SigningAlgorithm::Ed25519,
+                &weak,
+                "bad",
+                "k1"
+            )
+            .is_err()
         );
     }
 }

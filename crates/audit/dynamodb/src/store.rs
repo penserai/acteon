@@ -248,6 +248,10 @@ impl DynamoDbAuditStore {
     /// least one matching record has been found to anchor a continuation cursor.
     const MAX_QUERY_PAGES: usize = 32;
 
+    /// Hard cap on total pages scanned even when filters match zero rows,
+    /// bounding worst-case RCU spend and request latency.
+    const MAX_EMPTY_SCAN_PAGES: usize = 64;
+
     /// Choose the GSI and key condition expression for a tenant-pinned query.
     fn build_gsi_key_condition(
         ns_tenant: &str,
@@ -343,13 +347,33 @@ impl DynamoDbAuditStore {
         &self,
         query: &AuditQuery,
         ns_tenant: &str,
-        filter: DynamoFilter,
+        mut filter: DynamoFilter,
         cursor: Option<&AuditCursor>,
         limit: u32,
         probe_limit: i32,
     ) -> Result<(Vec<HashMap<String, AttributeValue>>, bool), AuditError> {
         let (index_name, key_condition, mut expr_values) =
             Self::build_gsi_key_condition(ns_tenant, query);
+        // Defense-in-depth against `#` delimiter collisions in composite `ns_tenant`.
+        if let Some(ref ns) = query.namespace {
+            filter.parts.push("#namespace = :ns_exact".to_owned());
+            filter
+                .values
+                .insert(":ns_exact".to_owned(), AttributeValue::S(ns.clone()));
+            filter
+                .names
+                .insert("#namespace".to_owned(), "namespace".to_owned());
+        }
+        if let Some(ref tenant) = query.tenant {
+            filter.parts.push("#tenant = :tenant_exact".to_owned());
+            filter.values.insert(
+                ":tenant_exact".to_owned(),
+                AttributeValue::S(tenant.clone()),
+            );
+            filter
+                .names
+                .insert("#tenant".to_owned(), "tenant".to_owned());
+        }
         expr_values.extend(filter.values);
 
         let filter_expression = (!filter.parts.is_empty()).then(|| filter.parts.join(" AND "));
@@ -396,7 +420,8 @@ impl DynamoDbAuditStore {
             items.extend(resp.items().iter().cloned());
             page_start = resp.last_evaluated_key().cloned();
 
-            let cap_reached = pages >= Self::MAX_QUERY_PAGES && !items.is_empty();
+            let cap_reached = (pages >= Self::MAX_QUERY_PAGES && !items.is_empty())
+                || pages >= Self::MAX_EMPTY_SCAN_PAGES;
             if items.len() >= target || page_start.is_none() || cap_reached {
                 if cap_reached && page_start.is_some() {
                     tracing::debug!(
@@ -435,6 +460,30 @@ impl DynamoDbAuditStore {
             filter
                 .names
                 .insert("#namespace".to_owned(), "namespace".to_owned());
+        }
+        if let Some(ref tenant) = query.tenant {
+            filter.parts.push("#tenant = :tenant_exact".to_owned());
+            filter.values.insert(
+                ":tenant_exact".to_owned(),
+                AttributeValue::S(tenant.clone()),
+            );
+            filter
+                .names
+                .insert("#tenant".to_owned(), "tenant".to_owned());
+        }
+        if let Some(ref from) = query.from {
+            filter.parts.push("dispatched_at_ms >= :from_ms".to_owned());
+            filter.values.insert(
+                ":from_ms".to_owned(),
+                AttributeValue::N(from.timestamp_millis().to_string()),
+            );
+        }
+        if let Some(ref to) = query.to {
+            filter.parts.push("dispatched_at_ms <= :to_ms".to_owned());
+            filter.values.insert(
+                ":to_ms".to_owned(),
+                AttributeValue::N(to.timestamp_millis().to_string()),
+            );
         }
 
         let (scope_group, scope_values, scope_names) =
@@ -484,7 +533,8 @@ impl DynamoDbAuditStore {
             items.extend(resp.items().iter().cloned());
             page_start = resp.last_evaluated_key().cloned();
 
-            let cap_reached = pages >= Self::MAX_QUERY_PAGES && !items.is_empty();
+            let cap_reached = (pages >= Self::MAX_QUERY_PAGES && !items.is_empty())
+                || pages >= Self::MAX_EMPTY_SCAN_PAGES;
             if items.len() >= target || page_start.is_none() || cap_reached {
                 if cap_reached && page_start.is_some() {
                     tracing::debug!(

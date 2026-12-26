@@ -153,22 +153,61 @@ impl RedisStateStore {
         }
     }
 
+    async fn read_typed_key(
+        conn: &mut deadpool_redis::Connection,
+        key: &str,
+    ) -> Result<Option<String>, StateError> {
+        let key_type: String = redis::cmd("TYPE")
+            .arg(key)
+            .query_async(conn)
+            .await
+            .map_err(|e| StateError::Backend(e.to_string()))?;
+        match key_type.as_str() {
+            "hash" => conn
+                .hget(key, "v")
+                .await
+                .map_err(|e| StateError::Backend(e.to_string())),
+            "string" => conn
+                .get(key)
+                .await
+                .map_err(|e| StateError::Backend(e.to_string())),
+            _ => Ok(None),
+        }
+    }
+
     async fn indexed_value(
         &self,
         conn: &mut deadpool_redis::Connection,
         canonical: &str,
     ) -> Result<Option<String>, StateError> {
         let physical = format!("{}:{canonical}", self.prefix);
-        let hash_value: Option<String> = conn
-            .hget(format!("{physical}:h"), "v")
+        let hash_key = format!("{physical}:h");
+        let hash_type: String = redis::cmd("TYPE")
+            .arg(&hash_key)
+            .query_async(conn)
             .await
             .map_err(|error| StateError::Backend(error.to_string()))?;
-        if hash_value.is_some() {
-            return Ok(hash_value);
+        if hash_type == "hash" {
+            let hash_value: Option<String> = conn
+                .hget(&hash_key, "v")
+                .await
+                .map_err(|error| StateError::Backend(error.to_string()))?;
+            if hash_value.is_some() {
+                return Ok(hash_value);
+            }
         }
-        conn.get(physical)
+        let str_type: String = redis::cmd("TYPE")
+            .arg(&physical)
+            .query_async(conn)
             .await
-            .map_err(|error| StateError::Backend(error.to_string()))
+            .map_err(|error| StateError::Backend(error.to_string()))?;
+        if str_type == "string" {
+            conn.get(physical)
+                .await
+                .map_err(|error| StateError::Backend(error.to_string()))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -551,28 +590,10 @@ impl StateStore for RedisStateStore {
                 .map_err(|e| StateError::Backend(e.to_string()))?;
 
             for key in keys {
-                // Dispatch on the key shape: versioned hashes use suffix
-                // `:h`; legacy entries/counters may be strings. Issuing HGET
-                // against a string key fails the WHOLE scan with WRONGTYPE, so
-                // pick the matching read per key.
-                let value = if key.ends_with(":h") {
-                    let v: Option<String> = conn
-                        .hget(&key, "v")
-                        .await
-                        .map_err(|e| StateError::Backend(e.to_string()))?;
-                    match v {
-                        Some(s) => s,
-                        None => continue,
-                    }
-                } else {
-                    let v: Option<String> = conn
-                        .get(&key)
-                        .await
-                        .map_err(|e| StateError::Backend(e.to_string()))?;
-                    match v {
-                        Some(s) => s,
-                        None => continue,
-                    }
+                // Check Redis TYPE before reading so a string key ending in
+                // `:h` never causes WRONGTYPE and aborts the scan.
+                let Some(value) = Self::read_typed_key(&mut conn, &key).await? else {
+                    continue;
                 };
 
                 // Strip the prefix to return a clean key
@@ -705,28 +726,10 @@ impl StateStore for RedisStateStore {
                 if canonical.split(':').nth(2) != Some(kind.as_str()) {
                     continue;
                 }
-                // Dispatch on the key shape: versioned hashes use suffix
-                // `:h`; legacy entries/counters may be strings. Issuing HGET
-                // against a string key fails the WHOLE scan with WRONGTYPE, so
-                // pick the matching read per key.
-                let value = if key.ends_with(":h") {
-                    let v: Option<String> = conn
-                        .hget(&key, "v")
-                        .await
-                        .map_err(|e| StateError::Backend(e.to_string()))?;
-                    match v {
-                        Some(s) => s,
-                        None => continue,
-                    }
-                } else {
-                    let v: Option<String> = conn
-                        .get(&key)
-                        .await
-                        .map_err(|e| StateError::Backend(e.to_string()))?;
-                    match v {
-                        Some(s) => s,
-                        None => continue,
-                    }
+                // Check Redis TYPE before reading so a string key ending in
+                // `:h` never causes WRONGTYPE and aborts the scan.
+                let Some(value) = Self::read_typed_key(&mut conn, &key).await? else {
+                    continue;
                 };
 
                 // Strip the prefix to return a clean key

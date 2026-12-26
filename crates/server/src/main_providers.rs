@@ -29,10 +29,12 @@ pub(crate) async fn register_configured_providers(
         let mut qualified_webhook = None;
         let provider: Arc<dyn DynProvider> = match provider_cfg.provider_type.as_str() {
             "webhook" => {
-                let factory = acteon_server::provider_factory::StaticWebhook::build(
-                    provider_cfg,
-                    loaded_outbound_tls.cloned(),
-                )?;
+                let factory =
+                    acteon_server::provider_factory::StaticWebhook::build_with_master_key(
+                        provider_cfg,
+                        loaded_outbound_tls.cloned(),
+                        master_key,
+                    )?;
                 let actual = factory.provider();
                 qualified_webhook = Some(factory);
                 actual
@@ -40,9 +42,9 @@ pub(crate) async fn register_configured_providers(
             "log" => Arc::new(acteon_provider::LogProvider::new(&provider_cfg.name)),
             "governed-model" => build_governed_model_provider(provider_cfg, master_key).await?,
             "twilio" => build_twilio_provider(provider_cfg, shared_http_client, master_key)?,
-            "teams" => build_teams_provider(provider_cfg, shared_http_client)?,
+            "teams" => build_teams_provider(provider_cfg, shared_http_client, master_key)?,
             #[cfg(feature = "discord")]
-            "discord" => build_discord_provider(provider_cfg, shared_http_client)?,
+            "discord" => build_discord_provider(provider_cfg, shared_http_client, master_key)?,
             #[cfg(feature = "opsgenie")]
             "opsgenie" => build_opsgenie_provider(provider_cfg, shared_http_client, master_key)?,
             #[cfg(feature = "victorops")]
@@ -209,8 +211,9 @@ fn build_twilio_provider(
 fn build_teams_provider(
     provider_cfg: &ProviderConfig,
     shared_http_client: &reqwest::Client,
+    master_key: Option<&MasterKey>,
 ) -> ProviderResult {
-    let webhook_url = provider_cfg
+    let webhook_url_raw = provider_cfg
         .webhook_url
         .as_deref()
         .or(provider_cfg.url.as_deref())
@@ -220,7 +223,8 @@ fn build_teams_provider(
                 provider_cfg.name
             )
         })?;
-    validate_provider_url(&provider_cfg.name, webhook_url)?;
+    let webhook_url = require_decrypt(webhook_url_raw, master_key)?;
+    validate_provider_url(&provider_cfg.name, &webhook_url)?;
     let teams_config = acteon_teams::TeamsConfig::new(webhook_url);
     Ok(Arc::new(acteon_teams::TeamsProvider::with_client(
         teams_config,
@@ -232,8 +236,9 @@ fn build_teams_provider(
 fn build_discord_provider(
     provider_cfg: &ProviderConfig,
     shared_http_client: &reqwest::Client,
+    master_key: Option<&MasterKey>,
 ) -> ProviderResult {
-    let webhook_url = provider_cfg
+    let webhook_url_raw = provider_cfg
         .webhook_url
         .as_deref()
         .or(provider_cfg.url.as_deref())
@@ -243,7 +248,8 @@ fn build_discord_provider(
                 provider_cfg.name
             )
         })?;
-    validate_provider_url(&provider_cfg.name, webhook_url)?;
+    let webhook_url = require_decrypt(webhook_url_raw, master_key)?;
+    validate_provider_url(&provider_cfg.name, &webhook_url)?;
     let mut discord_config = acteon_discord::DiscordConfig::new(webhook_url);
     if let Some(ref username) = provider_cfg.default_channel {
         discord_config = discord_config.with_default_username(username);

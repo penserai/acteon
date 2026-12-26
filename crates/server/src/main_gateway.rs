@@ -47,16 +47,32 @@ pub(crate) struct WiredGatewayExtensions {
     pub embedding_bridge: Option<Arc<acteon_embedding::EmbeddingBridge>>,
 }
 
+/// Minimum HMAC-SHA256 approval secret length in bytes (256 bits).
+const MIN_APPROVAL_SECRET_BYTES: usize = 32;
+
 fn wire_approval_keys(
     mut builder: GatewayBuilder,
     config: &ActeonConfig,
+    master_key: Option<&MasterKey>,
 ) -> Result<GatewayBuilder, Box<dyn std::error::Error>> {
     if let Some(ref key_configs) = config.server.approval_keys {
+        if key_configs.is_empty() {
+            return Err("server.approval_keys must contain at least one key".into());
+        }
         let keys: Vec<acteon_gateway::ApprovalKey> = key_configs
             .iter()
             .map(|kc| {
-                let secret = hex::decode(&kc.secret)
+                let decrypted = require_decrypt(&kc.secret, master_key)
+                    .map_err(|e| format!("failed to decrypt approval_keys id={}: {e}", kc.id))?;
+                let secret = hex::decode(decrypted.trim())
                     .map_err(|e| format!("invalid hex in approval_keys id={}: {e}", kc.id))?;
+                if secret.len() < MIN_APPROVAL_SECRET_BYTES {
+                    return Err(format!(
+                        "approval_keys id={} secret must be at least {MIN_APPROVAL_SECRET_BYTES} bytes (got {})",
+                        kc.id,
+                        secret.len()
+                    ));
+                }
                 Ok(acteon_gateway::ApprovalKey {
                     kid: kc.id.clone(),
                     secret,
@@ -64,9 +80,17 @@ fn wire_approval_keys(
             })
             .collect::<Result<Vec<_>, String>>()?;
         builder = builder.approval_keys(acteon_gateway::ApprovalKeySet::new(keys));
-    } else if let Some(ref secret_hex) = config.server.approval_secret {
-        let secret =
-            hex::decode(secret_hex).map_err(|e| format!("invalid approval_secret hex: {e}"))?;
+    } else if let Some(ref secret_raw) = config.server.approval_secret {
+        let decrypted = require_decrypt(secret_raw, master_key)?;
+        let secret = hex::decode(decrypted.trim())
+            .map_err(|e| format!("invalid approval_secret hex: {e}"))?;
+        if secret.len() < MIN_APPROVAL_SECRET_BYTES {
+            return Err(format!(
+                "approval_secret must be at least {MIN_APPROVAL_SECRET_BYTES} bytes (got {})",
+                secret.len()
+            )
+            .into());
+        }
         builder = builder.approval_secret(secret);
     }
     Ok(builder)
@@ -245,7 +269,7 @@ pub(crate) fn wire_gateway_extensions<F>(
 where
     F: Fn() -> Result<reqwest::ClientBuilder, acteon_crypto::tls::TlsError>,
 {
-    let builder = wire_approval_keys(builder, config)?;
+    let builder = wire_approval_keys(builder, config, master_key)?;
     let builder = wire_llm_guardrail(builder, config, master_key, http_builder)?;
     let WiredGatewayExtensions {
         builder,

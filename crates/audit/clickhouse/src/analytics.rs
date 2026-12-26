@@ -254,7 +254,7 @@ impl AnalyticsStore for ClickHouseAnalyticsStore {
             .unwrap_or_else(|| now - chrono::Duration::days(7));
         let to = query.to.unwrap_or(now);
         let trunc_fn = interval_to_ch_func(query.interval);
-        let top_n = query.top_n.unwrap_or(10);
+        let top_n = query.top_n.unwrap_or(10).clamp(1, 1000);
 
         let (where_clause, binds) = build_analytics_where(query, from, to);
 

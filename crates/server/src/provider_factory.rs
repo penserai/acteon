@@ -2,6 +2,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use acteon_core::{ResourceKind, ResourceRef};
+use acteon_crypto::ExposeSecret;
 use acteon_crypto::tls::LoadedTlsClientConfig;
 use acteon_executor::governed::BoundProvider;
 use acteon_http::{GuardedClient, OutboundPolicy};
@@ -25,6 +26,14 @@ impl StaticWebhook {
         config: &ProviderConfig,
         tls: Option<Arc<LoadedTlsClientConfig>>,
     ) -> Result<Self, String> {
+        Self::build_with_master_key(config, tls, None)
+    }
+
+    pub fn build_with_master_key(
+        config: &ProviderConfig,
+        tls: Option<Arc<LoadedTlsClientConfig>>,
+        master_key: Option<&acteon_crypto::MasterKey>,
+    ) -> Result<Self, String> {
         if config.provider_type != "webhook" {
             return Err("static webhook factory requires webhook configuration".into());
         }
@@ -46,15 +55,23 @@ impl StaticWebhook {
             )
             .map_err(|_| "webhook destination refused")?;
         let mut headers = BTreeMap::new();
-        for (name, value) in &config.headers {
+        for (name, raw_value) in &config.headers {
+            let value = if raw_value.trim().starts_with("ENC[") {
+                let key = master_key.ok_or(
+                    "encrypted webhook header requires ACTEON_MASTER_KEY to be configured",
+                )?;
+                acteon_crypto::decrypt_value(raw_value, key)
+                    .map_err(|_| "failed to decrypt webhook header value")?
+                    .expose_secret()
+                    .to_owned()
+            } else {
+                raw_value.clone()
+            };
             let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| "invalid webhook header name")?;
-            reqwest::header::HeaderValue::from_str(value)
+            reqwest::header::HeaderValue::from_str(&value)
                 .map_err(|_| "invalid webhook header value")?;
-            if headers
-                .insert(name.as_str().to_owned(), value.clone())
-                .is_some()
-            {
+            if headers.insert(name.as_str().to_owned(), value).is_some() {
                 return Err("ambiguous webhook header names".into());
             }
         }

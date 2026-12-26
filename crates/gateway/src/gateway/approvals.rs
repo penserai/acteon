@@ -20,12 +20,22 @@ use super::{Gateway, GatewayListPage};
 type HmacSha256 = Hmac<Sha256>;
 
 /// A named HMAC key for signing/verifying approval URLs.
-#[derive(Debug, Clone)]
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct ApprovalKey {
     /// Key identifier included in signed URLs.
+    #[zeroize(skip)]
     pub kid: String,
     /// The raw HMAC secret bytes.
     pub secret: Vec<u8>,
+}
+
+impl std::fmt::Debug for ApprovalKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalKey")
+            .field("kid", &self.kid)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Ordered set of HMAC keys. Index 0 = current signing key.

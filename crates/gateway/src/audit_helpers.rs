@@ -414,6 +414,17 @@ pub(crate) struct AuditRecordInput<'a> {
     pub(crate) caller: Option<&'a Caller>,
 }
 
+/// Safely compute `base + secs`, returning `None` if `secs` overflows
+/// `chrono::TimeDelta` or `DateTime<Utc>`.
+pub(crate) fn checked_expires_at(
+    base: chrono::DateTime<chrono::Utc>,
+    secs: u64,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let secs_i64 = i64::try_from(secs).ok()?;
+    let delta = chrono::TimeDelta::try_seconds(secs_i64)?;
+    base.checked_add_signed(delta)
+}
+
 /// Build an `AuditRecord` from the dispatch context.
 pub(crate) fn build_audit_record(input: AuditRecordInput<'_>) -> AuditRecord {
     let AuditRecordInput {
@@ -428,8 +439,7 @@ pub(crate) fn build_audit_record(input: AuditRecordInput<'_>) -> AuditRecord {
         store_payload,
         caller,
     } = input;
-    #[allow(clippy::cast_possible_wrap)]
-    let expires_at = ttl_seconds.map(|secs| dispatched_at + chrono::Duration::seconds(secs as i64));
+    let expires_at = ttl_seconds.and_then(|secs| checked_expires_at(dispatched_at, secs));
 
     let action_payload = if store_payload {
         Some(action.payload.clone())
@@ -482,7 +492,6 @@ pub(crate) fn build_audit_record(input: AuditRecordInput<'_>) -> AuditRecord {
 /// never executed. Mirrors [`build_audit_record`] but carries a synthetic
 /// `pending` outcome (no result is known yet); the matching outcome record is
 /// appended after execution.
-#[allow(clippy::cast_possible_wrap)]
 pub(crate) fn build_intent_audit_record(
     id: String,
     action: &Action,
@@ -492,7 +501,7 @@ pub(crate) fn build_intent_audit_record(
     store_payload: bool,
     caller: Option<&Caller>,
 ) -> AuditRecord {
-    let expires_at = ttl_seconds.map(|secs| dispatched_at + chrono::Duration::seconds(secs as i64));
+    let expires_at = ttl_seconds.and_then(|secs| checked_expires_at(dispatched_at, secs));
     let action_payload = if store_payload {
         Some(action.payload.clone())
     } else {

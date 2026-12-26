@@ -315,11 +315,10 @@ impl Gateway {
         let dispatched_at = step_audit.step_result.completed_at
             - chrono::Duration::milliseconds(step_audit.step_duration.as_millis() as i64);
 
-        #[allow(clippy::cast_possible_wrap)]
         let expires_at = self
             .effective_audit_ttl(&chain_state.namespace, &chain_state.tenant)
             .await
-            .map(|secs| dispatched_at + chrono::Duration::seconds(secs as i64));
+            .and_then(|secs| crate::audit_helpers::checked_expires_at(dispatched_at, secs));
 
         let action_payload = if self.audit_store_payload {
             step_audit.step_payload.cloned()
@@ -483,11 +482,12 @@ impl Gateway {
         let now = self.clock.now();
         let outcome_details = Self::build_chain_terminal_outcome_details(chain_state);
 
-        #[allow(clippy::cast_possible_wrap)]
         let expires_at = self
             .effective_audit_ttl(&chain_state.namespace, &chain_state.tenant)
             .await
-            .map(|secs| chain_state.started_at + chrono::Duration::seconds(secs as i64));
+            .and_then(|secs| {
+                crate::audit_helpers::checked_expires_at(chain_state.started_at, secs)
+            });
 
         let action_payload = if self.audit_store_payload {
             Some(chain_state.origin_action.payload.clone())
