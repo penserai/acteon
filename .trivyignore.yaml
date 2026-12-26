@@ -1,0 +1,12 @@
+# Time-bounded vulnerability exceptions for unfixed upstream OS packages.
+# Each entry requires an expiration date and justification so CI automatically
+# re-evaluates once upstream publishes a patched package.
+vulnerabilities:
+  - id: CVE-2026-146838
+    expired_at: 2027-03-31
+    statement: >-
+      Debian bookworm (libc6 2.36-9+deb12u15) and trixie have no patched
+      release yet (marked <no-dsa> minor issue in Debian Security Tracker).
+      The flaw affects wcrtomb/wcsrtombs with the CP1255 charset used only by
+      the yi_US locale, which is absent from the distroless cc-debian12 runtime
+      image and unused by the Rust acteon-server binary.

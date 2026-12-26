@@ -662,13 +662,11 @@ impl Gateway {
     ) -> (Action, Option<ActionOutcome>) {
         // Build the synthetic action. A provider step executes it directly;
         // a dispatch step sends it back through the full gateway pipeline.
-        let (provider, action_type) = dispatch_config.map_or_else(
-            || {
-                (
-                    ctx.step_config.provider.as_str(),
-                    ctx.step_config.action_type.as_str(),
-                )
-            },
+        let (provider, action_type) = dispatch_config.map_or(
+            (
+                ctx.step_config.provider.as_str(),
+                ctx.step_config.action_type.as_str(),
+            ),
             |config| (config.provider.as_str(), config.action_type.as_str()),
         );
         let mut step_action =
