@@ -825,9 +825,19 @@ pub async fn get_definition(
 )]
 pub async fn put_definition(
     State(state): State<AppState>,
+    axum::Extension(identity): axum::Extension<CallerIdentity>,
     Path(name): Path<String>,
     Json(config): Json<ChainConfig>,
 ) -> impl IntoResponse {
+    if identity.role != crate::auth::role::Role::Admin {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!(ErrorResponse {
+                error: "insufficient permissions: managing global chain definitions requires admin role".into(),
+            })),
+        )
+            .into_response();
+    }
     if config.name != name {
         return (
             StatusCode::BAD_REQUEST,
@@ -901,8 +911,18 @@ pub async fn put_definition(
 )]
 pub async fn delete_definition(
     State(state): State<AppState>,
+    axum::Extension(identity): axum::Extension<CallerIdentity>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
+    if identity.role != crate::auth::role::Role::Admin {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!(ErrorResponse {
+                error: "insufficient permissions: managing global chain definitions requires admin role".into(),
+            })),
+        )
+            .into_response();
+    }
     let gw = state.gateway.as_ref();
 
     match gw.remove_chain_config(&name) {

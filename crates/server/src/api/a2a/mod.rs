@@ -359,6 +359,8 @@ fn is_write_method(method: &str) -> bool {
         method,
         "message/send"
             | "tasks/cancel"
+            | "tasks/pushNotificationConfig/set"
+            | "tasks/pushNotificationConfig/delete"
             | "SendMessage"
             | "SendStreamingMessage"
             | "CancelTask"

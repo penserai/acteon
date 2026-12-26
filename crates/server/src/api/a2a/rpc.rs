@@ -399,6 +399,13 @@ pub(super) fn v1_return_immediately(params: &Value) -> Result<bool, A2aError> {
     }
 }
 
+/// Maximum number of requests allowed in a single JSON-RPC 2.0 batch payload.
+const MAX_JSONRPC_BATCH: usize = 100;
+
+/// Maximum time `SendMessage` (`returnImmediately = false`) waits for a task
+/// to reach a terminal or interrupt state before returning its current snapshot.
+const V1_SEND_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub(super) async fn await_v1_send_completion(
     engine: &TaskEngine,
     scope: &TaskScope,
@@ -407,15 +414,22 @@ pub(super) async fn await_v1_send_completion(
     if initial.status.state.is_terminal() || initial.status.state.is_interrupt() {
         return Ok(initial);
     }
+    let deadline = tokio::time::Instant::now() + V1_SEND_WAIT_TIMEOUT;
+    let mut latest = initial;
     loop {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(latest);
+        }
+        tokio::time::sleep(Duration::from_millis(100).min(deadline - now)).await;
         let task = engine
-            .get_task(scope, &initial.id)
+            .get_task(scope, &latest.id)
             .await?
-            .ok_or_else(|| A2aError::task_not_found(&initial.id))?;
+            .ok_or_else(|| A2aError::task_not_found(&latest.id))?;
         if task.status.state.is_terminal() || task.status.state.is_interrupt() {
             return Ok(task);
         }
+        latest = task;
     }
 }
 
@@ -874,6 +888,18 @@ pub(super) async fn handle_rpc_payload_as(
                 return RpcReply::Single(error_response(
                     Value::Null,
                     &A2aError::new(INVALID_REQUEST, "a batch request must not be empty"),
+                ));
+            }
+            if items.len() > MAX_JSONRPC_BATCH {
+                return RpcReply::Single(error_response(
+                    Value::Null,
+                    &A2aError::new(
+                        INVALID_REQUEST,
+                        format!(
+                            "batch size {} exceeds maximum of {MAX_JSONRPC_BATCH}",
+                            items.len()
+                        ),
+                    ),
                 ));
             }
             let mut responses = Vec::new();

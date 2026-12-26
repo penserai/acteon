@@ -5,7 +5,7 @@ use axum::response::IntoResponse;
 use tracing::info;
 
 use crate::auth::identity::CallerIdentity;
-use crate::auth::role::Permission;
+use crate::auth::role::Role;
 
 use acteon_core::{
     CircuitBreakerActionResponse, CircuitBreakerStatus, ListCircuitBreakersResponse,
@@ -28,7 +28,7 @@ use super::schemas::ErrorResponse;
 )]
 pub async fn list_circuit_breakers(
     State(state): State<AppState>,
-    axum::Extension(_identity): axum::Extension<CallerIdentity>,
+    axum::Extension(identity): axum::Extension<CallerIdentity>,
 ) -> impl IntoResponse {
     let gw = state.gateway.as_ref();
     let Some(registry) = gw.circuit_breakers() else {
@@ -40,8 +40,17 @@ pub async fn list_circuit_breakers(
         );
     };
 
+    let allowed_providers = (identity.role != Role::Admin)
+        .then(|| identity.allowed_providers())
+        .flatten();
+
     let mut breakers = Vec::new();
     for name in registry.providers() {
+        if let Some(ref allowed) = allowed_providers
+            && !allowed.contains(&name)
+        {
+            continue;
+        }
         if let Some(cb) = registry.get(name) {
             let current_state = cb.state().await;
             let config = cb.config();
@@ -85,14 +94,12 @@ pub async fn trip_circuit_breaker(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     extract::Path(provider): extract::Path<String>,
 ) -> impl IntoResponse {
-    if !identity
-        .role
-        .has_permission(Permission::CircuitBreakerManage)
-    {
+    if identity.role != Role::Admin {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!(ErrorResponse {
-                error: "insufficient permissions: circuit breaker management requires admin or operator role".into(),
+                error: "insufficient permissions: circuit breaker management requires admin role"
+                    .into(),
             })),
         );
     }
@@ -150,14 +157,12 @@ pub async fn reset_circuit_breaker(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     extract::Path(provider): extract::Path<String>,
 ) -> impl IntoResponse {
-    if !identity
-        .role
-        .has_permission(Permission::CircuitBreakerManage)
-    {
+    if identity.role != Role::Admin {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!(ErrorResponse {
-                error: "insufficient permissions: circuit breaker management requires admin or operator role".into(),
+                error: "insufficient permissions: circuit breaker management requires admin role"
+                    .into(),
             })),
         );
     }

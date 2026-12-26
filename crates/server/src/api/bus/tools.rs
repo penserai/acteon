@@ -652,7 +652,14 @@ pub async fn lookup_tool_result(
                     .into_response();
             }
         };
-        scan_for_tool_result(stream, events_topic, &call_id, timeout_ms).await
+        scan_for_tool_result(
+            stream,
+            events_topic,
+            &conv.conversation_id,
+            &call_id,
+            timeout_ms,
+        )
+        .await
     }
     #[cfg(not(feature = "bus"))]
     {
@@ -665,6 +672,7 @@ pub async fn lookup_tool_result(
 async fn scan_for_tool_result(
     mut stream: acteon_bus::SubscribeStream,
     events_topic: String,
+    conversation_id: &str,
     call_id: &str,
     timeout_ms: u64,
 ) -> axum::response::Response {
@@ -696,7 +704,11 @@ async fn scan_for_tool_result(
                             .headers
                             .get("acteon.tool.call_id")
                             .is_some_and(|v| v == call_id);
-                        if !is_result || !matches_call {
+                        let matches_conv = msg
+                            .headers
+                            .get("acteon.conversation.id")
+                            .is_some_and(|v| v == conversation_id);
+                        if !is_result || !matches_call || !matches_conv {
                             skipped = skipped.wrapping_add(1);
                             if skipped.is_multiple_of(SCAN_YIELD_EVERY) {
                                 tokio::task::yield_now().await;

@@ -357,11 +357,13 @@ impl RuleEngine {
         for entry in entries {
             let entry =
                 entry.map_err(|e| RuleError::Parse(format!("directory entry error: {e}")))?;
-            let file_path = entry.path();
-
-            if !file_path.is_file() {
+            let file_type = entry
+                .file_type()
+                .map_err(|e| RuleError::Parse(format!("directory entry type error: {e}")))?;
+            if !file_type.is_file() {
                 continue;
             }
+            let file_path = entry.path();
 
             let extension = file_path
                 .extension()

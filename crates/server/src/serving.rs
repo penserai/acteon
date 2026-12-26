@@ -173,8 +173,12 @@ where
         hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
             app.clone().oneshot(request)
         });
-    let builder =
+    let mut builder =
         hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    builder
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(15));
     let connection =
         builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), service);
     tokio::pin!(connection);

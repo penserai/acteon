@@ -200,8 +200,10 @@ pub(super) async fn dispatch_observed(
         return Ok(rejection);
     }
 
-    if let Some(rejection) =
-        check_dispatch_replay(&state, &action, &query, authentication.as_ref(), &permits).await?
+    if !query.dry_run
+        && let Some(rejection) =
+            check_dispatch_replay(&state, &action, &query, authentication.as_ref(), &permits)
+                .await?
     {
         return Ok(rejection);
     }
@@ -396,10 +398,8 @@ async fn check_dispatch_replay(
             )
             .await
     };
-    if state.execution_authority.is_some() && claimed.is_err() {
-        return Err(ServerError::Config(
-            "governed replay protection unavailable".into(),
-        ));
+    if claimed.is_err() {
+        return Err(ServerError::Config("replay protection unavailable".into()));
     }
     if matches!(claimed, Ok(false))
         && !((query.durable || state.execution_authority.is_some())
@@ -636,7 +636,7 @@ pub async fn dispatch_batch(
         .try_acquire_many(u32::try_from(actions.len()).unwrap_or(u32::MAX))
         .map_err(|_| ServerError::RateLimited { retry_after: 1 })?;
 
-    let signing_rejections = match verify_batch_signatures(
+    let mut item_rejections = match verify_batch_signatures(
         state.signature_verifier.as_deref(),
         &state.metrics,
         &actions,
@@ -650,13 +650,20 @@ pub async fn dispatch_batch(
         }
     };
 
+    // Enforce replay protection per batch item (mirrors single dispatch) when
+    // `signing.reject_replay = true` and `execution_authority` is not installed
+    // (governed execution reserves replay markers inside `runtime.dispatch`).
+    if !query.dry_run && state.execution_authority.is_none() {
+        check_batch_replay(&state, &actions, &mut item_rejections).await?;
+    }
+
     // Split the input: passing actions go to the gateway in order,
     // rejected ones stay behind and slot back by index afterwards.
     let caller = identity.to_caller();
     let trace_context = super::trace_context::capture_trace_context();
     let passing_actions: Vec<Action> = actions
         .into_iter()
-        .zip(signing_rejections.iter())
+        .zip(item_rejections.iter())
         .filter_map(|(mut a, rejection)| {
             if rejection.is_some() {
                 None
@@ -694,8 +701,45 @@ pub async fn dispatch_batch(
         }
     };
 
-    let body = merge_batch_results(signing_rejections, dispatch_results);
+    let body = merge_batch_results(item_rejections, dispatch_results);
     Ok((StatusCode::OK, Json(body)))
+}
+
+async fn check_batch_replay(
+    state: &AppState,
+    actions: &[Action],
+    item_rejections: &mut [Option<String>],
+) -> Result<(), ServerError> {
+    let Some((true, ttl)) = state.replay_protection else {
+        return Ok(());
+    };
+    let store = state.gateway.as_ref().state_store();
+    let ttl_dur = std::time::Duration::from_secs(ttl);
+    for (action, slot) in actions.iter().zip(item_rejections.iter_mut()) {
+        if slot.is_some() {
+            continue;
+        }
+        let replay_key = acteon_state::StateKey::new(
+            action.namespace.clone(),
+            action.tenant.clone(),
+            acteon_state::KeyKind::Custom("action_replay".into()),
+            action.id.to_string(),
+        );
+        match store.check_and_set(&replay_key, "1", Some(ttl_dur)).await {
+            Ok(true) => {}
+            Ok(false) => {
+                state.metrics.increment_replay_rejected();
+                *slot = Some(format!(
+                    "replay rejected: action ID {} has already been dispatched",
+                    action.id
+                ));
+            }
+            Err(_) => {
+                return Err(ServerError::Config("replay protection unavailable".into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Verify every action in a batch against the signature verifier.

@@ -1015,8 +1015,11 @@ pub async fn reload_static_templates(
     State(state): State<AppState>,
     axum::Extension(identity): axum::Extension<CallerIdentity>,
 ) -> impl IntoResponse {
-    if !identity.role.has_permission(Permission::TemplatesManage) {
-        return manage_forbidden();
+    if identity.role != crate::auth::role::Role::Admin {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "reloading static templates requires admin role",
+        );
     }
     let Some(handle) = state.static_templates.clone() else {
         return error_response(

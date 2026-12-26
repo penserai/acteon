@@ -2152,7 +2152,7 @@
       "path": "/admin/config",
       "handler": "config::get_config",
       "visibility": "protected",
-      "permission": "AuditRead",
+      "permission": "OperationsManage",
       "response": "json"
     },
     {

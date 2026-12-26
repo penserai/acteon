@@ -90,7 +90,7 @@ pub async fn pause_recurring(
 
     // Record audit event.
     if let Some(audit) = &state.audit {
-        let record = build_audit_record(&action, "pause", "system");
+        let record = build_audit_record(&action, "pause", &identity.id);
         if let Err(e) = audit.record(record).await {
             tracing::warn!(error = %e, "audit recording failed");
         }
@@ -213,7 +213,7 @@ pub async fn resume_recurring(
 
     // Record audit event.
     if let Some(audit) = &state.audit {
-        let record = build_audit_record(&action, "resume", "system");
+        let record = build_audit_record(&action, "resume", &identity.id);
         if let Err(e) = audit.record(record).await {
             tracing::warn!(error = %e, "audit recording failed");
         }
@@ -320,6 +320,32 @@ pub async fn backfill_recurring(
             Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e),
         };
 
+    // Enforce provider/action-type authorization and signing policy on backfill.
+    if !identity.is_authorized(
+        &req.tenant,
+        &req.namespace,
+        &recurring.action_template.provider,
+        &recurring.action_template.action_type,
+    ) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            &format!(
+                "forbidden: no grant covers provider={}, action={}",
+                recurring.action_template.provider, recurring.action_template.action_type
+            ),
+        );
+    }
+    if state
+        .signature_verifier
+        .as_ref()
+        .is_some_and(|v| v.reject_unsigned())
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "cannot backfill unsigned actions while signing.reject_unsigned is enabled",
+        );
+    }
+
     // Backfill dispatches occurrences concurrently with whatever is already
     // running, which is exactly what a non-default overlap policy exists to
     // prevent — and backfill-spawned executions are invisible to the next
@@ -341,19 +367,18 @@ pub async fn backfill_recurring(
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
 
-    let occurrences = occurrences_between(&cron, tz, &req.start, &req.end, limit);
-    let mut results = Vec::with_capacity(occurrences.len());
-    let mut dispatched = 0usize;
-
-    for occurrence in &occurrences {
-        let (ok, result) =
-            dispatch_backfill_occurrence(gw, &req.namespace, &req.tenant, &recurring, *occurrence)
-                .await;
-        if ok {
-            dispatched += 1;
-        }
-        results.push(result);
-    }
+    let occurrences =
+        compute_backfill_occurrences(&recurring, &cron, tz, req.start, req.end, limit);
+    let caller = identity.to_caller();
+    let (dispatched, results) = run_backfill_occurrences(
+        &state,
+        &req.namespace,
+        &req.tenant,
+        &recurring,
+        &occurrences,
+        &caller,
+    )
+    .await;
 
     // Count backfilled occurrences as executions.
     if dispatched > 0 {
@@ -377,21 +402,86 @@ pub async fn backfill_recurring(
         .into_response()
 }
 
+fn compute_backfill_occurrences(
+    recurring: &acteon_core::RecurringAction,
+    cron: &croner::Cron,
+    tz: chrono_tz::Tz,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    limit: usize,
+) -> Vec<DateTime<Utc>> {
+    let mut effective_limit = limit;
+    if let Some(max_exec) = recurring.max_executions {
+        let remaining = usize::try_from(max_exec.saturating_sub(recurring.execution_count))
+            .unwrap_or(usize::MAX);
+        effective_limit = effective_limit.min(remaining);
+    }
+    let effective_end = recurring.ends_at.map_or(end, |ends_at| end.min(ends_at));
+
+    if effective_limit == 0 || start > effective_end {
+        Vec::new()
+    } else {
+        occurrences_between(cron, tz, &start, &effective_end, effective_limit)
+    }
+}
+
+async fn run_backfill_occurrences(
+    state: &AppState,
+    namespace: &str,
+    tenant: &str,
+    recurring: &acteon_core::RecurringAction,
+    occurrences: &[DateTime<Utc>],
+    caller: &acteon_core::Caller,
+) -> (usize, Vec<BackfillOccurrenceResult>) {
+    let gw = state.gateway.as_ref();
+    let mut results = Vec::with_capacity(occurrences.len());
+    let mut dispatched = 0usize;
+
+    for occurrence in occurrences {
+        if let Some(ref limiter) = state.rate_limiter
+            && limiter.config().tenants.enabled
+            && limiter.check_tenant_limit(tenant).await.is_err()
+        {
+            results.push(BackfillOccurrenceResult {
+                occurrence: *occurrence,
+                outcome: "rate_limited".to_owned(),
+                error: Some("tenant rate limit exceeded".to_owned()),
+            });
+            continue;
+        }
+        let Ok(_permit) = state.dispatch_semaphore.try_acquire() else {
+            results.push(BackfillOccurrenceResult {
+                occurrence: *occurrence,
+                outcome: "rate_limited".to_owned(),
+                error: Some("dispatch concurrency limit exceeded".to_owned()),
+            });
+            continue;
+        };
+        let (ok, result) =
+            dispatch_backfill_occurrence(gw, namespace, tenant, recurring, *occurrence, caller)
+                .await;
+        if ok {
+            dispatched += 1;
+        }
+        results.push(result);
+    }
+
+    (dispatched, results)
+}
+
 async fn dispatch_backfill_occurrence(
     gw: &acteon_gateway::Gateway,
     namespace: &str,
     tenant: &str,
     recurring: &acteon_core::RecurringAction,
     occurrence: chrono::DateTime<Utc>,
+    caller: &acteon_core::Caller,
 ) -> (bool, BackfillOccurrenceResult) {
     let mut payload = recurring.action_template.payload.clone();
     if let Some(obj) = payload.as_object_mut() {
-        // Mark like a normal recurring re-dispatch (quota exemption) and
-        // stamp the occurrence so providers can distinguish backfills.
-        obj.insert(
-            "_recurring_dispatch".to_owned(),
-            serde_json::Value::Bool(true),
-        );
+        // Stamp the occurrence so providers can distinguish backfills.
+        // Do not inject `_recurring_dispatch` quota exemption on manual
+        // caller-triggered backfills so tenant quotas remain enforced.
         obj.insert(
             "_backfill_occurrence".to_owned(),
             serde_json::Value::String(occurrence.to_rfc3339()),
@@ -411,7 +501,7 @@ async fn dispatch_backfill_occurrence(
         .action_template
         .resolve_dedup_key(&recurring.id, &occurrence);
 
-    match gw.dispatch(action, None).await {
+    match gw.dispatch(action, Some(caller)).await {
         Ok(outcome) => (
             true,
             BackfillOccurrenceResult {

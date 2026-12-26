@@ -697,7 +697,7 @@ pub async fn subscribe(
         let Some(backend) = state.bus_backend.clone() else {
             return service_unavailable("bus feature not enabled");
         };
-        let (ns, tenant, _leaf) = match parse_kafka_name(&params.topic) {
+        let (ns, tenant, leaf) = match parse_kafka_name(&params.topic) {
             Ok(p) => p,
             Err(msg) => {
                 return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg }))
@@ -705,6 +705,14 @@ pub async fn subscribe(
             }
         };
         if let Err(resp) = authorize_bus_op(&identity, tenant, ns, BusOp::Subscribe) {
+            return resp;
+        }
+        // The shared conversation events topic multiplexes threads with
+        // per-conversation participant ACLs; direct raw topic subscription
+        // requires conversation management privileges.
+        if leaf == "conversations-events"
+            && let Err(resp) = authorize_bus_op(&identity, tenant, ns, BusOp::ManageConversation)
+        {
             return resp;
         }
         if subscription_id.starts_with("acteon-live-") {

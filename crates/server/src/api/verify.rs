@@ -88,6 +88,12 @@ impl SignatureVerifier {
         self.keyring.len()
     }
 
+    /// Whether unsigned actions must be rejected.
+    #[must_use]
+    pub fn reject_unsigned(&self) -> bool {
+        self.reject_unsigned
+    }
+
     /// Check whether a `signer_id` is known to the keyring.
     #[must_use]
     pub fn keyring_contains(&self, signer_id: &str) -> bool {
@@ -125,6 +131,18 @@ impl SignatureVerifier {
     /// has fully migrated to `kid`).
     pub fn verify_action(&self, action: &Action) -> VerifyOutcome {
         let (Some(sig), Some(signer_id)) = (&action.signature, &action.signer_id) else {
+            // Reject partially populated signature metadata even when
+            // `reject_unsigned = false` so unsigned callers cannot spoof
+            // `signer_id` or `kid` in audit records.
+            if action.signature.is_some() || action.signer_id.is_some() || action.kid.is_some() {
+                return VerifyOutcome::InvalidSignature {
+                    signer_id: action
+                        .signer_id
+                        .clone()
+                        .unwrap_or_else(|| "<missing>".to_owned()),
+                    kid: action.kid.clone(),
+                };
+            }
             return if self.reject_unsigned {
                 VerifyOutcome::UnsignedRejected
             } else {
@@ -637,6 +655,45 @@ mod tests {
         assert!(matches!(
             verifier.verify_action(&ok),
             VerifyOutcome::Verified { .. }
+        ));
+    }
+
+    #[test]
+    fn half_signed_actions_are_rejected_even_when_unsigned_allowed() {
+        let (_sk, vk) = generate_keypair_with_kid("s1", "k1");
+        let mut keyring = Keyring::new();
+        keyring.insert(vk);
+        let verifier = SignatureVerifier::new(keyring, false);
+
+        // Truly unsigned action is allowed when reject_unsigned is false.
+        let unsigned = Action::new("n", "t1", "email", "send", serde_json::json!({}));
+        assert!(matches!(
+            verifier.verify_action(&unsigned),
+            VerifyOutcome::UnsignedAllowed
+        ));
+
+        // Setting signer_id without signature must be rejected (prevents audit spoofing).
+        let mut only_signer = Action::new("n", "t1", "email", "send", serde_json::json!({}));
+        only_signer.signer_id = Some("s1".to_owned());
+        assert!(matches!(
+            verifier.verify_action(&only_signer),
+            VerifyOutcome::InvalidSignature { .. }
+        ));
+
+        // Setting signature without signer_id must be rejected.
+        let mut only_sig = Action::new("n", "t1", "email", "send", serde_json::json!({}));
+        only_sig.signature = Some("AAAA".to_owned());
+        assert!(matches!(
+            verifier.verify_action(&only_sig),
+            VerifyOutcome::InvalidSignature { .. }
+        ));
+
+        // Setting kid alone must be rejected.
+        let mut only_kid = Action::new("n", "t1", "email", "send", serde_json::json!({}));
+        only_kid.kid = Some("k1".to_owned());
+        assert!(matches!(
+            verifier.verify_action(&only_kid),
+            VerifyOutcome::InvalidSignature { .. }
         ));
     }
 }

@@ -489,11 +489,17 @@ pub async fn list_bus_approvals(
                     .into_response();
             }
         };
+        let can_manage =
+            authorize_bus_op(&identity, &tenant, &namespace, BusOp::ManageConversation).is_ok();
         let approvals = filter_approval_views(
+            &state,
+            &identity,
+            can_manage,
+            (&namespace, &tenant),
             page.entries,
-            params.status,
-            params.conversation_id.as_deref(),
-        );
+            &params,
+        )
+        .await;
         let count = approvals.len();
         (
             StatusCode::OK,
@@ -515,25 +521,45 @@ pub async fn list_bus_approvals(
 }
 
 #[cfg(feature = "bus")]
-fn filter_approval_views(
+async fn filter_approval_views(
+    state: &AppState,
+    identity: &CallerIdentity,
+    can_manage: bool,
+    scope: (&str, &str),
     entries: Vec<(String, String)>,
-    status: Option<acteon_core::BusApprovalStatus>,
-    conversation_id: Option<&str>,
+    params: &ListBusApprovalsParams,
 ) -> Vec<BusApprovalView> {
+    let (namespace, tenant) = scope;
     let mut approvals = Vec::with_capacity(entries.len());
+    let mut conv_acl_cache: HashMap<String, bool> = HashMap::new();
     for (_k, raw) in entries {
         let Ok(a) = serde_json::from_str::<acteon_core::BusApproval>(&raw) else {
             continue;
         };
-        if let Some(s) = status
+        if let Some(s) = params.status
             && a.status != s
         {
             continue;
         }
-        if let Some(c) = conversation_id
+        if let Some(c) = params.conversation_id.as_deref()
             && a.conversation_id.as_deref() != Some(c)
         {
             continue;
+        }
+        if !can_manage && let Some(ref conv_id) = a.conversation_id {
+            let allowed = if let Some(&cached) = conv_acl_cache.get(conv_id) {
+                cached
+            } else {
+                let ok = match load_conversation(state, namespace, tenant, conv_id).await {
+                    Ok(conv) => enforce_conversation_read_acl(identity, &conv).is_ok(),
+                    Err(_) => false,
+                };
+                conv_acl_cache.insert(conv_id.clone(), ok);
+                ok
+            };
+            if !allowed {
+                continue;
+            }
         }
         approvals.push(approval_to_view(&a));
     }
@@ -567,10 +593,29 @@ pub async fn get_bus_approval(
         {
             return resp;
         }
-        match load_approval(&state, &namespace, &tenant, &approval_id).await {
-            Ok(a) => (StatusCode::OK, Json(approval_to_view(&a))).into_response(),
-            Err(resp) => resp,
+        let approval = match load_approval(&state, &namespace, &tenant, &approval_id).await {
+            Ok(a) => a,
+            Err(resp) => return resp,
+        };
+        if authorize_bus_op(&identity, &tenant, &namespace, BusOp::ManageConversation).is_err()
+            && let Some(ref conv_id) = approval.conversation_id
+        {
+            let Ok(conv) = load_conversation(&state, &namespace, &tenant, conv_id).await else {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(ErrorResponse {
+                        error: format!(
+                            "cannot verify conversation ACL for approval '{approval_id}'"
+                        ),
+                    }),
+                )
+                    .into_response();
+            };
+            if let Err(resp) = enforce_conversation_read_acl(&identity, &conv) {
+                return resp;
+            }
         }
+        (StatusCode::OK, Json(approval_to_view(&approval))).into_response()
     }
     #[cfg(not(feature = "bus"))]
     {

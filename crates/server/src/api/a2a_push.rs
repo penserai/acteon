@@ -467,6 +467,11 @@ pub async fn rest_set_push_config(
     if let Some(resp) = guard(&identity, &namespace, &tenant) {
         return resp;
     }
+    if let Err((status, body)) =
+        super::a2a::enforce_agent_routable(&state, &identity, &namespace, &tenant).await
+    {
+        return (status, body).into_response();
+    }
     let scope = TaskScope::new(&namespace, &tenant);
     match save_config(&state, &scope, &task_id, body).await {
         Ok(cfg) => (StatusCode::OK, Json(cfg)).into_response(),
@@ -514,6 +519,11 @@ pub async fn rest_delete_push_config(
 ) -> Response {
     if let Some(resp) = guard(&identity, &namespace, &tenant) {
         return resp;
+    }
+    if let Err((status, body)) =
+        super::a2a::enforce_agent_routable(&state, &identity, &namespace, &tenant).await
+    {
+        return (status, body).into_response();
     }
     let scope = TaskScope::new(&namespace, &tenant);
     match delete_config(&state, &scope, &task_id, &config_id).await {

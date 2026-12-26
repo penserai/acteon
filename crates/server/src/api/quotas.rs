@@ -22,7 +22,6 @@ use acteon_state::{KeyKind, StateKey};
 use super::AppState;
 use super::schemas::ErrorResponse;
 use crate::auth::identity::CallerIdentity;
-use crate::auth::role::Permission;
 
 // ---------------------------------------------------------------------------
 // Request / response types
@@ -881,10 +880,10 @@ pub async fn reload_static_quotas(
     // operation (it can upsert and delete TOML-sourced policies across every
     // tenant), so require a write role rather than letting any authenticated
     // caller trigger it.
-    if !identity.role.has_permission(Permission::Dispatch) {
+    if identity.role != crate::auth::role::Role::Admin {
         return error_response(
             StatusCode::FORBIDDEN,
-            "reloading static quotas requires admin or operator role",
+            "reloading static quotas requires admin role",
         );
     }
     let Some(handle) = state.static_quotas.clone() else {

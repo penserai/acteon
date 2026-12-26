@@ -484,7 +484,7 @@ fn mk_audit_record(
 #[tokio::test]
 async fn replay_no_audit_store() {
     let (events, cutoff) =
-        replay_from_audit(None, "not-relevant", None, &StreamQuery::default()).await;
+        replay_from_audit(None, "not-relevant", None, None, &StreamQuery::default()).await;
     assert!(events.is_empty());
     assert!(cutoff.is_none());
 }
@@ -495,6 +495,7 @@ async fn replay_invalid_uuid() {
     let (events, cutoff) = replay_from_audit(
         Some(&store as &dyn AuditStore),
         "not-a-uuid",
+        None,
         None,
         &StreamQuery::default(),
     )
@@ -510,6 +511,7 @@ async fn replay_v4_uuid_skips() {
     let (events, cutoff) = replay_from_audit(
         Some(&store as &dyn AuditStore),
         &v4,
+        None,
         None,
         &StreamQuery::default(),
     )
@@ -542,6 +544,7 @@ async fn replay_returns_events_from_audit() {
     let (_events, cutoff) = replay_from_audit(
         Some(&store as &dyn AuditStore),
         &last_id,
+        None,
         None,
         &StreamQuery::default(),
     )
@@ -592,6 +595,7 @@ async fn replay_respects_tenant_isolation() {
     let (events, _) = replay_from_audit(
         Some(&store as &dyn AuditStore),
         &last_id,
+        None,
         Some(&allowed),
         &StreamQuery::default(),
     )
@@ -704,6 +708,7 @@ async fn replay_skips_last_event_id() {
         Some(&store as &dyn AuditStore),
         &id1,
         None,
+        None,
         &StreamQuery::default(),
     )
     .await;
@@ -730,6 +735,7 @@ async fn max_replay_window_clamping() {
     let (events, cutoff) = replay_from_audit(
         Some(&store as &dyn AuditStore),
         &recent_id,
+        None,
         None,
         &StreamQuery::default(),
     )

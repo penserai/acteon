@@ -151,6 +151,16 @@ impl RateLimiter {
 
         let window = tier.window_seconds;
         let limit = tier.requests_per_window;
+        if window == 0 {
+            tracing::warn!(
+                bucket,
+                "rate limiter: tier has window_seconds == 0; failing closed"
+            );
+            return Err(RateLimitExceeded {
+                retry_after: 1,
+                limit,
+            });
+        }
 
         // Compute window boundaries
         let current_window_start = (now / window) * window;

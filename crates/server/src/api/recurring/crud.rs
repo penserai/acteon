@@ -31,6 +31,15 @@ pub async fn create_recurring(
     if !identity.can_manage_scope(&req.tenant, &req.namespace) {
         return tenant_forbidden(&req.namespace, &req.tenant);
     }
+    if !identity.is_authorized(&req.tenant, &req.namespace, &req.provider, &req.action_type) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            &format!(
+                "forbidden: no grant covers provider={}, action={}",
+                req.provider, req.action_type
+            ),
+        );
+    }
 
     // Validate cron, timezone, and minimum interval.
     let validated = match validate_cron_input(&req.cron_expression, req.timezone.as_deref()) {
@@ -75,7 +84,7 @@ pub async fn create_recurring(
 
     // Record audit event.
     if let Some(audit) = &state.audit {
-        let record = build_audit_record(&recurring, "create", "system");
+        let record = build_audit_record(&recurring, "create", &identity.id);
         if let Err(e) = audit.record(record).await {
             tracing::warn!(error = %e, "audit recording failed");
         }
@@ -404,6 +413,21 @@ pub async fn update_recurring(
             }
         };
 
+    if !identity.is_authorized(
+        &req.tenant,
+        &req.namespace,
+        &action.action_template.provider,
+        &action.action_template.action_type,
+    ) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            &format!(
+                "forbidden: no grant covers provider={}, action={}",
+                action.action_template.provider, action.action_template.action_type
+            ),
+        );
+    }
+
     let cron_changed = match apply_recurring_updates(&mut action, req) {
         Ok(changed) => changed,
         Err(error) => {
@@ -443,7 +467,7 @@ pub async fn update_recurring(
     }
 
     if let Some(audit) = &state.audit {
-        let record = build_audit_record(&action, "update", "system");
+        let record = build_audit_record(&action, "update", &identity.id);
         if let Err(e) = audit.record(record).await {
             tracing::warn!(error = %e, "audit recording failed");
         }
@@ -547,7 +571,7 @@ pub async fn delete_recurring(
 
     // Record audit event.
     if let Some(audit) = &state.audit {
-        let record = build_audit_record(&rec, "delete", "system");
+        let record = build_audit_record(&rec, "delete", &identity.id);
         if let Err(e) = audit.record(record).await {
             tracing::warn!(error = %e, "audit recording failed");
         }

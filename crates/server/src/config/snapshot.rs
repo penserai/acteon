@@ -346,7 +346,7 @@ impl From<&LlmGuardrailServerConfig> for LlmGuardrailSnapshot {
         keys.sort();
         Self {
             enabled: cfg.enabled,
-            endpoint: cfg.endpoint.clone(),
+            endpoint: sanitize_endpoint_url(&cfg.endpoint),
             model: cfg.model.clone(),
             has_api_key: !cfg.api_key.is_empty(),
             policy: truncate(&cfg.policy, 100),
@@ -388,7 +388,7 @@ impl From<&EmbeddingServerConfig> for EmbeddingSnapshot {
     fn from(cfg: &EmbeddingServerConfig) -> Self {
         Self {
             enabled: cfg.enabled,
-            endpoint: cfg.endpoint.clone(),
+            endpoint: sanitize_endpoint_url(&cfg.endpoint),
             model: cfg.model.clone(),
             has_api_key: !cfg.api_key.is_empty(),
             timeout_seconds: cfg.timeout_seconds,
@@ -568,7 +568,7 @@ impl From<&TelemetryConfig> for TelemetrySnapshot {
         keys.sort();
         Self {
             enabled: cfg.enabled,
-            endpoint: cfg.endpoint.clone(),
+            endpoint: sanitize_endpoint_url(&cfg.endpoint),
             service_name: cfg.service_name.clone(),
             sample_ratio: cfg.sample_ratio,
             protocol: cfg.protocol.clone(),
@@ -737,19 +737,41 @@ pub struct ProviderSnapshot {
 
 impl From<&ProviderConfig> for ProviderSnapshot {
     fn from(cfg: &ProviderConfig) -> Self {
+        // Teams and Discord accept secret capability webhook URLs via either
+        // `webhook_url` or `url`; mask both behind `has_webhook_url`.
+        let is_secret_webhook_provider = matches!(cfg.provider_type.as_str(), "teams" | "discord");
+        let sanitized_url = if is_secret_webhook_provider {
+            None
+        } else {
+            cfg.url.as_deref().map(sanitize_endpoint_url)
+        };
         Self {
             name: cfg.name.clone(),
             provider_type: cfg.provider_type.clone(),
-            url: cfg.url.clone(),
+            url: sanitized_url,
             header_count: cfg.headers.len(),
             has_token: cfg.token.is_some(),
             has_auth_token: cfg.auth_token.is_some(),
-            has_webhook_url: cfg.webhook_url.is_some(),
+            has_webhook_url: cfg.webhook_url.is_some()
+                || (is_secret_webhook_provider && cfg.url.is_some()),
             email_backend: cfg.email_backend.clone(),
             aws_region: cfg.aws_region.clone(),
-            model_endpoint: cfg.model.endpoint.clone(),
+            model_endpoint: cfg.model.endpoint.as_deref().map(sanitize_endpoint_url),
             model_lock_file: cfg.model.lock_file.clone(),
             model_response_contract: cfg.model.response_contract.clone(),
         }
     }
+}
+
+/// Strip userinfo (`user:pass@`), query strings (`?token=...`), and fragments
+/// from URLs exposed in [`ConfigSnapshot`].
+fn sanitize_endpoint_url(raw: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+    raw.split(['?', '#']).next().unwrap_or(raw).to_owned()
 }

@@ -150,6 +150,9 @@ impl AuditStore for RedactingAuditStore {
         if let Some(ref mut payload) = redacted.action_payload {
             self.redactor.redact(payload);
         }
+        self.redactor.redact(&mut redacted.metadata);
+        self.redactor.redact(&mut redacted.verdict_details);
+        self.redactor.redact(&mut redacted.outcome_details);
         self.inner.record(redacted).await
     }
 
@@ -350,5 +353,105 @@ mod tests {
         let mut value = json!(42);
         test_redactor().redact(&mut value);
         assert_eq!(value, json!(42));
+    }
+
+    #[tokio::test]
+    async fn redacting_store_redacts_payload_metadata_verdict_and_outcome() {
+        use crate::encrypt::EncryptingAuditStore;
+        use crate::record::{AuditPage, AuditQuery};
+        use acteon_crypto::PayloadEncryptor;
+        use std::sync::Mutex;
+
+        struct CaptureStore(Mutex<Vec<AuditRecord>>);
+
+        #[async_trait]
+        impl AuditStore for CaptureStore {
+            async fn record(&self, entry: AuditRecord) -> Result<(), AuditError> {
+                self.0.lock().unwrap().push(entry);
+                Ok(())
+            }
+            async fn get_by_action_id(&self, _id: &str) -> Result<Option<AuditRecord>, AuditError> {
+                Ok(None)
+            }
+            async fn get_by_id(&self, _id: &str) -> Result<Option<AuditRecord>, AuditError> {
+                Ok(self.0.lock().unwrap().first().cloned())
+            }
+            async fn query(&self, _q: &AuditQuery) -> Result<AuditPage, AuditError> {
+                Ok(AuditPage {
+                    records: self.0.lock().unwrap().clone(),
+                    total: Some(1),
+                    limit: 50,
+                    offset: 0,
+                    next_cursor: None,
+                })
+            }
+            async fn cleanup_expired(&self) -> Result<u64, AuditError> {
+                Ok(0)
+            }
+        }
+
+        let inner = Arc::new(CaptureStore(Mutex::new(Vec::new())));
+        let master = acteon_crypto::parse_master_key(&"42".repeat(32)).unwrap();
+        let encryptor = Arc::new(PayloadEncryptor::new(master));
+        let encrypted: Arc<dyn AuditStore> =
+            Arc::new(EncryptingAuditStore::new(inner.clone(), encryptor));
+        let redacting = RedactingAuditStore::new(
+            encrypted,
+            &RedactConfig::new(vec!["password".to_owned(), "token".to_owned()]),
+        );
+
+        let record = AuditRecord {
+            id: "rec-1".to_owned(),
+            action_id: "act-1".to_owned(),
+            chain_id: None,
+            namespace: "ns".to_owned(),
+            tenant: "t1".to_owned(),
+            provider: "webhook".to_owned(),
+            action_type: "send".to_owned(),
+            verdict: "allow".to_owned(),
+            matched_rule: None,
+            outcome: "executed".to_owned(),
+            action_payload: Some(json!({ "password": "secret-payload", "ok": true })),
+            verdict_details: json!({ "token": "secret-verdict" }),
+            outcome_details: json!({ "password": "secret-outcome" }),
+            metadata: json!({ "token": "secret-meta", "safe": "yes" }),
+            dispatched_at: chrono::Utc::now(),
+            completed_at: chrono::Utc::now(),
+            duration_ms: 1,
+            expires_at: None,
+            caller_id: String::new(),
+            auth_method: String::new(),
+            record_hash: None,
+            previous_hash: None,
+            sequence_number: None,
+            attachment_metadata: Vec::new(),
+            signature: None,
+            signer_id: None,
+            kid: None,
+            canonical_hash: None,
+        };
+
+        redacting.record(record).await.unwrap();
+
+        // Stored payload in inner store is encrypted (not plaintext).
+        let stored_raw = inner.0.lock().unwrap()[0].clone();
+        assert!(
+            stored_raw
+                .action_payload
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with("ENC["))
+        );
+
+        // Reading back through Redacting(Encrypting(inner)) decrypts the
+        // ALREADY-REDACTED payload and other fields.
+        let read_back = redacting.get_by_id("rec-1").await.unwrap().unwrap();
+        let payload = read_back.action_payload.unwrap();
+        assert_eq!(payload["password"], "[REDACTED]");
+        assert_eq!(payload["ok"], true);
+        assert_eq!(read_back.metadata["token"], "[REDACTED]");
+        assert_eq!(read_back.metadata["safe"], "yes");
+        assert_eq!(read_back.verdict_details["token"], "[REDACTED]");
+        assert_eq!(read_back.outcome_details["password"], "[REDACTED]");
     }
 }

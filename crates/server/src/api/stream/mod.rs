@@ -218,13 +218,27 @@ pub async fn stream(
         .map(String::from);
 
     let (replay_events, last_replayed_id) = if let Some(ref id) = last_event_id {
-        replay_from_audit(state.audit.as_deref(), id, allowed_tenants.as_ref(), &query).await
+        replay_from_audit(
+            state.audit.as_deref(),
+            id,
+            Some(&identity),
+            allowed_tenants.as_ref(),
+            &query,
+        )
+        .await
     } else {
         (Vec::new(), None)
     };
 
     // 6. Build the filtered SSE stream (replay + live).
-    let event_stream = make_event_stream(rx, allowed_tenants, query, guard, last_replayed_id);
+    let event_stream = make_event_stream_inner(
+        rx,
+        Some(identity),
+        allowed_tenants,
+        query,
+        guard,
+        last_replayed_id,
+    );
 
     // Prepend replay events before the live stream.
     let replay_stream = futures::stream::iter(replay_events);
@@ -244,6 +258,7 @@ pub async fn stream(
 async fn replay_from_audit(
     audit: Option<&dyn AuditStore>,
     last_event_id: &str,
+    identity: Option<&CallerIdentity>,
     allowed_tenants: Option<&Vec<String>>,
     query: &StreamQuery,
 ) -> (Vec<Result<Event, Infallible>>, Option<String>) {
@@ -275,10 +290,14 @@ async fn replay_from_audit(
         event_ts
     };
 
-    // Build audit query with same filters as the stream query.
+    // Build audit query with same filters as the stream query. Pin `tenant`
+    // when the caller is single-tenant scoped so busy peer tenants cannot
+    // crowd out this caller's catch-up events within `MAX_REPLAY_EVENTS`.
+    let scoped_tenant = allowed_tenants.and_then(|t| (t.len() == 1).then(|| t[0].clone()));
     let audit_query = AuditQuery {
         from: Some(from),
         namespace: query.namespace.clone(),
+        tenant: scoped_tenant,
         action_type: query.action_type.clone(),
         outcome: query.outcome.clone(),
         limit: Some(MAX_REPLAY_EVENTS),
@@ -306,8 +325,19 @@ async fn replay_from_audit(
             continue;
         }
 
-        // Tenant isolation.
-        if let Some(tenants) = allowed_tenants
+        // Enforce full caller grant authorization (tenant, namespace,
+        // provider, action_type) when caller identity is available, falling
+        // back to allowed_tenants when invoked from unit tests without one.
+        if let Some(id) = identity {
+            if !id.is_authorized(
+                &record.tenant,
+                &record.namespace,
+                &record.provider,
+                &record.action_type,
+            ) {
+                continue;
+            }
+        } else if let Some(tenants) = allowed_tenants
             && !tenants.iter().any(|t| t == &record.tenant)
         {
             continue;
@@ -365,6 +395,35 @@ pub fn make_event_stream(
     conn_guard: ConnectionGuard,
     last_replayed_id: Option<String>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
+    make_event_stream_inner(
+        rx,
+        None,
+        allowed_tenants,
+        query,
+        conn_guard,
+        last_replayed_id,
+    )
+}
+
+fn event_authorized_for_identity(identity: &CallerIdentity, event: &StreamEvent) -> bool {
+    if !identity.can_manage_scope(&event.tenant, &event.namespace) {
+        return false;
+    }
+    if let StreamEventType::ActionDispatched { ref provider, .. } = event.event_type {
+        let action_type = event.action_type.as_deref().unwrap_or("*");
+        return identity.is_authorized(&event.tenant, &event.namespace, provider, action_type);
+    }
+    true
+}
+
+fn make_event_stream_inner(
+    rx: broadcast::Receiver<StreamEvent>,
+    identity: Option<CallerIdentity>,
+    allowed_tenants: Option<Vec<String>>,
+    query: StreamQuery,
+    conn_guard: ConnectionGuard,
+    last_replayed_id: Option<String>,
+) -> impl Stream<Item = Result<Event, Infallible>> {
     let broadcast_stream = BroadcastStream::new(rx);
 
     // Move conn_guard into the closure so it is dropped when the stream ends
@@ -381,7 +440,12 @@ pub fn make_event_stream(
                     return None;
                 }
 
-                // Tenant isolation: skip events the caller is not authorized to see.
+                // Tenant & grant isolation: skip events the caller is not authorized to see.
+                if let Some(ref id) = identity
+                    && !event_authorized_for_identity(id, &event)
+                {
+                    return None;
+                }
                 if let Some(ref tenants) = allowed_tenants
                     && !tenants.iter().any(|t| t == &event.tenant)
                 {
