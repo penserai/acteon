@@ -26,6 +26,9 @@ acteon-mcp-server --endpoint http://acteon.internal:8080
 
 # With API key authentication
 acteon-mcp-server --api-key your-api-key
+
+# Enable `test_rules` confined to a dedicated fixtures directory
+acteon-mcp-server --fixtures-dir ./tests/fixtures
 ```
 
 ### Environment Variables
@@ -34,6 +37,7 @@ acteon-mcp-server --api-key your-api-key
 |----------|------|---------|-------------|
 | `ACTEON_ENDPOINT` | `--endpoint` | `http://localhost:8080` | Gateway base URL |
 | `ACTEON_API_KEY` | `--api-key` | _(none)_ | API key for authentication |
+| `ACTEON_MCP_FIXTURES_DIR` | `--fixtures-dir` | _(none — `test_rules` disabled)_ | Directory confining `test_rules` fixture file reads (fails closed when unset) |
 
 ## Connecting to an MCP Host
 
@@ -48,7 +52,8 @@ Add to your Claude Desktop configuration (`claude_desktop_config.json`):
       "command": "acteon-mcp-server",
       "args": ["--endpoint", "http://localhost:8080"],
       "env": {
-        "ACTEON_API_KEY": "your-api-key"
+        "ACTEON_API_KEY": "your-api-key",
+        "ACTEON_MCP_FIXTURES_DIR": "/path/to/rule-fixtures"
       }
     }
   }

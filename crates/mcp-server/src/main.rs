@@ -19,7 +19,7 @@ mod tools;
 use server::ActeonMcpServer;
 
 /// Acteon MCP Server — expose the action gateway to AI agents.
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(name = "acteon-mcp-server", version, about)]
 struct Args {
     /// Acteon server endpoint URL.
@@ -30,10 +30,21 @@ struct Args {
     #[arg(long, env = "ACTEON_API_KEY")]
     api_key: Option<String>,
 
-    /// Optional directory confining `test_rules` fixture reads.
-    /// When set, `test_rules` rejects any fixture path outside this directory.
+    /// Directory confining `test_rules` fixture file reads.
+    /// `test_rules` fails closed unless this directory is configured, and
+    /// rejects any path or symlink resolving outside it.
     #[arg(long, env = "ACTEON_MCP_FIXTURES_DIR")]
     fixtures_dir: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Args")
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("fixtures_dir", &self.fixtures_dir)
+            .finish()
+    }
 }
 
 #[tokio::main]
