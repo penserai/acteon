@@ -1,0 +1,116 @@
+name: Setup Rust toolchain and build cache
+description: Configure Rust toolchain and caching for both GitHub-hosted Linux and local macOS self-hosted runners.
+
+inputs:
+  toolchain:
+    description: Rust toolchain to activate (e.g. stable or 1.91.1)
+    required: true
+  components:
+    description: Comma-separated rustup components to install (e.g. clippy or rustfmt)
+    required: false
+    default: ''
+  libcurl:
+    description: Whether to install libcurl4-openssl-dev on Linux (required by vendored librdkafka)
+    required: false
+    default: 'true'
+  use-sccache:
+    description: Whether to enable sccache and build caching
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Install librdkafka build deps (Linux)
+      if: runner.os == 'Linux' && inputs.libcurl == 'true'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+
+    - name: Setup Rust toolchain (Linux)
+      if: runner.os == 'Linux'
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: ${{ inputs.toolchain }}
+        components: ${{ inputs.components }}
+
+    - name: Setup sccache (Linux)
+      if: runner.os == 'Linux' && inputs.use-sccache == 'true'
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+    - name: Configure cloud sccache env (Linux)
+      if: runner.os == 'Linux' && inputs.use-sccache == 'true'
+      shell: bash
+      run: |
+        echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+        echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+    - name: Restore Rust cache (Linux)
+      if: runner.os == 'Linux' && inputs.use-sccache == 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+    - name: Configure local Rust toolchain and disk cache (self-hosted)
+      if: runner.os != 'Linux'
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        COMPONENTS: ${{ inputs.components }}
+        USE_SCCACHE: ${{ inputs.use-sccache }}
+      run: |
+        set -euo pipefail
+        need_install=false
+        if ! rustup run "$TOOLCHAIN" rustc --version >/dev/null 2>&1; then
+          need_install=true
+        fi
+        if [ -n "$COMPONENTS" ]; then
+          IFS=',' read -ra comps <<< "$COMPONENTS"
+          for comp in "${comps[@]}"; do
+            comp="${comp// /}"
+            case "$comp" in
+              clippy)
+                rustup run "$TOOLCHAIN" cargo clippy --version >/dev/null 2>&1 || need_install=true
+                ;;
+              rustfmt)
+                rustup run "$TOOLCHAIN" rustfmt --version >/dev/null 2>&1 || need_install=true
+                ;;
+              "") ;;
+              *)
+                rustup component list --toolchain "$TOOLCHAIN" --installed 2>/dev/null | grep -q "^${comp}" || need_install=true
+                ;;
+            esac
+          done
+        fi
+
+        if [ "$need_install" = true ]; then
+          lock_dir="${HOME}/.cache/acteon-rustup.lock"
+          mkdir -p "${HOME}/.cache"
+          while ! mkdir "$lock_dir" 2>/dev/null; do
+            sleep 1
+          done
+          trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+          if [ -n "$COMPONENTS" ]; then
+            rustup toolchain install "$TOOLCHAIN" --no-self-update --profile minimal --component "$COMPONENTS"
+          else
+            rustup toolchain install "$TOOLCHAIN" --no-self-update --profile minimal
+          fi
+          rmdir "$lock_dir" 2>/dev/null || true
+          trap - EXIT
+        fi
+
+        # Use per-job RUSTUP_TOOLCHAIN instead of mutating global rustup default
+        # so concurrent runners on the same host never stomp on each other.
+        echo "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" >> "$GITHUB_ENV"
+
+        # Scope persistent per-runner CARGO_TARGET_DIR by toolchain so stable and
+        # MSRV jobs do not evict each other's incremental artifacts.
+        if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+          case "$CARGO_TARGET_DIR" in
+            */"$TOOLCHAIN") ;;
+            *) echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}/${TOOLCHAIN}" >> "$GITHUB_ENV" ;;
+          esac
+        fi
+
+        if [ "$USE_SCCACHE" = "true" ] && command -v sccache >/dev/null 2>&1; then
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+        fi
+
+        rustup run "$TOOLCHAIN" rustc --version

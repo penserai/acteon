@@ -7,13 +7,48 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   container:
-    # BuildKit and container execution require a Linux Docker host.
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-latest"]' || '["self-hosted","macOS","ARM64","acteon"]') }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure platform and cache paths
+        id: cfg
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.arch }}" = "ARM64" ]; then
+            echo "platform=linux/arm64" >> "$GITHUB_OUTPUT"
+            echo "arch=arm64" >> "$GITHUB_OUTPUT"
+          else
+            echo "platform=linux/amd64" >> "$GITHUB_OUTPUT"
+            echo "arch=amd64" >> "$GITHUB_OUTPUT"
+          fi
+          tag="acteon:ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cname="acteon-container-check-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "image_tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "container_name=${cname}" >> "$GITHUB_OUTPUT"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            echo "cache_from=type=gha,scope=container" >> "$GITHUB_OUTPUT"
+            echo "cache_to=type=gha,mode=max,scope=container" >> "$GITHUB_OUTPUT"
+            echo "trivy_cache=${GITHUB_WORKSPACE}/.cache/trivy" >> "$GITHUB_OUTPUT"
+          else
+            cache_dir="${HOME}/.cache/acteon-buildx"
+            cache_tmp="${HOME}/.cache/acteon-buildx-new-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            mkdir -p "$cache_dir" "${HOME}/.cache/trivy"
+            if [ -f "${cache_dir}/index.json" ]; then
+              echo "cache_from=type=local,src=${cache_dir}" >> "$GITHUB_OUTPUT"
+            else
+              echo "cache_from=" >> "$GITHUB_OUTPUT"
+            fi
+            echo "cache_to=type=local,dest=${cache_tmp},mode=max" >> "$GITHUB_OUTPUT"
+            echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
+            echo "cache_tmp=${cache_tmp}" >> "$GITHUB_OUTPUT"
+            echo "trivy_cache=${HOME}/.cache/trivy" >> "$GITHUB_OUTPUT"
+          fi
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Test evidence validation
         run: python3 -m unittest discover -s scripts/ci -p 'test_container_evidence.py'
@@ -23,46 +58,63 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64
-          tags: acteon:ci
+          platforms: ${{ steps.cfg.outputs.platform }}
+          tags: ${{ steps.cfg.outputs.image_tag }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           outputs: type=oci,dest=container-evidence/image.oci.tar
           provenance: mode=max
           sbom: true
-          cache-from: type=gha,scope=container
-          cache-to: type=gha,mode=max,scope=container
+          cache-from: ${{ steps.cfg.outputs.cache_from }}
+          cache-to: ${{ steps.cfg.outputs.cache_to }}
+      - name: Rotate local BuildKit cache (self-hosted)
+        if: runner.os != 'Linux'
+        run: |
+          if [ -d "${{ steps.cfg.outputs.cache_tmp }}" ]; then
+            rm -rf "${{ steps.cfg.outputs.cache_dir }}"
+            mv "${{ steps.cfg.outputs.cache_tmp }}" "${{ steps.cfg.outputs.cache_dir }}"
+          fi
       - name: Convert runnable image for scanning
         run: |
-          sudo apt-get update && sudo apt-get install -y skopeo
-          skopeo copy --override-os linux --override-arch amd64 \
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            sudo apt-get update && sudo apt-get install -y skopeo
+          fi
+          skopeo copy --override-os linux --override-arch "${{ steps.cfg.outputs.arch }}" \
             oci-archive:container-evidence/image.oci.tar \
-            docker-archive:container-evidence/image.docker.tar:acteon:ci
+            "docker-archive:container-evidence/image.docker.tar:${{ steps.cfg.outputs.image_tag }}"
       - name: Verify SBOM, provenance, and scanned image identity
         run: |
           python3 scripts/ci/container_evidence.py \
             --oci container-evidence/image.oci.tar \
             --docker container-evidence/image.docker.tar \
             --output container-evidence
-          sha256sum container-evidence/*.tar > container-evidence/SHA256SUMS
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum container-evidence/*.tar > container-evidence/SHA256SUMS
+          else
+            shasum -a 256 container-evidence/*.tar > container-evidence/SHA256SUMS
+          fi
       - name: Smoke-test packaged server and UI
         run: |
+          set -euo pipefail
+          port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+          cname="${{ steps.cfg.outputs.container_name }}"
+          tag="${{ steps.cfg.outputs.image_tag }}"
           docker load -i container-evidence/image.docker.tar
-          docker run -d --name acteon-container-check -p 127.0.0.1:18080:8080 \
+          docker run -d --name "$cname" -p "127.0.0.1:${port}:8080" \
             -v "$PWD/examples/quickstart:/app/examples/quickstart:ro" \
-            acteon:ci -c examples/quickstart/acteon.toml \
+            "$tag" -c examples/quickstart/acteon.toml \
             --host 0.0.0.0 --allow-unauthenticated-remote
           for attempt in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:18080/health; then break; fi
+            if curl -fsS "http://127.0.0.1:${port}/health"; then break; fi
             sleep 1
           done
-          curl -fsS http://127.0.0.1:18080/health | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"'
-          curl -fsS http://127.0.0.1:18080/ | grep -q '<!doctype html>'
-          test "$(docker inspect --format '{{.Config.User}}' acteon-container-check)" = 65532:65532
+          curl -fsS "http://127.0.0.1:${port}/health" | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"'
+          curl -fsS "http://127.0.0.1:${port}/" | grep -q '<!doctype html>'
+          test "$(docker inspect --format '{{.Config.User}}' "$cname")" = 65532:65532
           # These programs must not be shipped in the production runtime.
           for executable in /bin/sh /bin/bash /usr/bin/apt /usr/bin/dpkg /usr/bin/perl; do
-            if docker cp "acteon-container-check:$executable" - >/dev/null 2>&1; then
+            if docker cp "${cname}:${executable}" - >/dev/null 2>&1; then
               echo "Unexpected runtime executable: $executable" >&2
               exit 1
             fi
@@ -71,6 +123,8 @@ jobs:
         uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78
         with:
           version: v0.74.0
+          cache: ${{ runner.os == 'Linux' }}
+          cache-dir: ${{ steps.cfg.outputs.trivy_cache }}
           input: container-evidence/image.docker.tar
           scanners: vuln
           format: json
@@ -83,13 +137,22 @@ jobs:
       - name: Container logs and cleanup
         if: always()
         run: |
-          if docker inspect acteon-container-check >/dev/null 2>&1; then
-            docker logs acteon-container-check
-            docker rm -f acteon-container-check
+          cname="${{ steps.cfg.outputs.container_name }}"
+          tag="${{ steps.cfg.outputs.image_tag }}"
+          if docker inspect "$cname" >/dev/null 2>&1; then
+            if [ "${{ job.status }}" != "success" ]; then
+              docker logs "$cname" || true
+            fi
+            docker rm -f "$cname" || true
           fi
+          docker rmi -f "$tag" 2>/dev/null || true
+          rm -rf "${{ steps.cfg.outputs.cache_tmp }}" 2>/dev/null || true
+          # Keep attestation, SBOM, identity, checksums, and vulnerability JSON;
+          # drop ~100 MB raw tarballs so artifact storage stays tiny.
+          rm -f container-evidence/*.tar
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: container-evidence
           path: container-evidence
-          retention-days: 7
+          retention-days: 3
