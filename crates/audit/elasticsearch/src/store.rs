@@ -21,6 +21,36 @@ pub struct ElasticsearchAuditStore {
     password: Option<String>,
 }
 
+/// Percent-encode a single Elasticsearch URL path segment (RFC 3986
+/// unreserved characters pass through; everything else including `/`, `?`,
+/// `#`, and `%` is encoded) so untrusted document IDs cannot traverse paths.
+fn encode_es_path_segment(segment: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn validate_index_prefix(prefix: &str) -> Result<(), AuditError> {
+    if prefix.is_empty()
+        || prefix.len() > 128
+        || !prefix
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    {
+        return Err(AuditError::Storage(format!(
+            "invalid Elasticsearch index_prefix '{prefix}': expected 1..=128 chars from [a-z0-9_-]"
+        )));
+    }
+    Ok(())
+}
+
 impl ElasticsearchAuditStore {
     /// Create a new store, optionally configured with basic authentication.
     ///
@@ -44,6 +74,7 @@ impl ElasticsearchAuditStore {
         config: &ElasticsearchAuditConfig,
         client: reqwest::Client,
     ) -> Result<Self, AuditError> {
+        validate_index_prefix(&config.index_prefix)?;
         let base_url = config.url.trim_end_matches('/').to_owned();
         let index = config.index_name();
 
@@ -277,7 +308,8 @@ fn encode_es_next_cursor(
 #[async_trait]
 impl AuditStore for ElasticsearchAuditStore {
     async fn record(&self, entry: AuditRecord) -> Result<(), AuditError> {
-        let path = format!("{}/_doc/{}", self.index, entry.id);
+        let encoded_id = encode_es_path_segment(&entry.id);
+        let path = format!("{}/_doc/{encoded_id}", self.index);
 
         let resp = self
             .request(reqwest::Method::PUT, &path)
@@ -331,7 +363,8 @@ impl AuditStore for ElasticsearchAuditStore {
     }
 
     async fn get_by_id(&self, id: &str) -> Result<Option<AuditRecord>, AuditError> {
-        let path = format!("{}/_doc/{id}", self.index);
+        let encoded_id = encode_es_path_segment(id);
+        let path = format!("{}/_doc/{encoded_id}", self.index);
 
         let resp = self
             .request(reqwest::Method::GET, &path)
@@ -595,5 +628,22 @@ mod tests {
         assert_eq!(scoped, baseline);
         // And no `bool`/`should` group sneaks in — it's a bare match_all.
         assert_eq!(scoped, serde_json::json!({ "match_all": {} }));
+    }
+
+    #[test]
+    fn path_segment_encoding_and_prefix_validation() {
+        assert_eq!(
+            super::encode_es_path_segment("abc-123_4.5~"),
+            "abc-123_4.5~"
+        );
+        assert_eq!(
+            super::encode_es_path_segment("../_search?q=x#y"),
+            "..%2F_search%3Fq%3Dx%23y"
+        );
+        assert!(super::validate_index_prefix("acteon_").is_ok());
+        assert!(super::validate_index_prefix("acteon-prod_1").is_ok());
+        assert!(super::validate_index_prefix("").is_err());
+        assert!(super::validate_index_prefix("../evil").is_err());
+        assert!(super::validate_index_prefix("UPPER").is_err());
     }
 }

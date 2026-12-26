@@ -89,6 +89,9 @@ pub async fn load(store: &dyn StateStore, id: &str) -> Result<Option<Observed>, 
 
 fn encode(policy: &RetentionPolicy) -> Result<String, RetentionError> {
     if [
+        policy.audit_ttl_seconds,
+        policy.state_ttl_seconds,
+        policy.event_ttl_seconds,
         policy.timeline_ttl_seconds,
         policy.cdc_ledger_ttl_seconds,
         policy.cdc_archive_ttl_seconds,
@@ -98,7 +101,7 @@ fn encode(policy: &RetentionPolicy) -> Result<String, RetentionError> {
     .any(|ttl| ttl == 0 || ttl > 315_576_000)
     {
         return Err(RetentionError::Invalid(
-            "timeline retention must be between one second and ten years".into(),
+            "retention TTL must be between one second and ten years".into(),
         ));
     }
     serde_json::to_string(policy)

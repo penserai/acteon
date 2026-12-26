@@ -268,9 +268,30 @@ pub struct ClickHouseAuditStore {
     table: String,
 }
 
+fn validate_sql_prefix(prefix: &str) -> Result<(), AuditError> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    let valid = prefix.len() <= 63
+        && prefix
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid {
+        return Err(AuditError::Storage(format!(
+            "invalid ClickHouse audit table prefix '{prefix}': expected [A-Za-z_][A-Za-z0-9_]*"
+        )));
+    }
+    Ok(())
+}
+
 impl ClickHouseAuditStore {
     /// Create a new store, connecting to `ClickHouse` and running migrations.
     pub async fn new(config: &ClickHouseAuditConfig) -> Result<Self, AuditError> {
+        validate_sql_prefix(&config.prefix)?;
         let client = clickhouse::Client::default()
             .with_url(&config.url)
             .with_database(&config.database);
@@ -297,6 +318,7 @@ impl ClickHouseAuditStore {
 
     /// Create from an existing `clickhouse::Client` (useful for testing).
     pub async fn from_client(client: clickhouse::Client, prefix: &str) -> Result<Self, AuditError> {
+        validate_sql_prefix(prefix)?;
         migrations::run_migrations(&client, prefix)
             .await
             .map_err(|e| AuditError::Storage(e.to_string()))?;

@@ -20,7 +20,8 @@ use acteon_core::{
 };
 use acteon_executor::governed::governed_provider_input_digest;
 use acteon_gateway::agent_runtime::{
-    ACCEPTANCE_KIND, AgentProviderRuntime, AgentTaskStopReceipt, accepted_agent_binding_digest,
+    ACCEPTANCE_KIND, AgentProviderRuntime, AgentTaskStopReceipt,
+    accepted_agent_binding_digest_with_encryptor,
 };
 use acteon_gateway::task_engine::{TaskEngine, TaskScope};
 use acteon_governance::{
@@ -613,7 +614,8 @@ impl ExecutionAuthorityRuntime {
         key: &str,
         raw: &str,
     ) -> Result<Option<AgentServiceTaskObservation>, AgentServiceError> {
-        let digest = accepted_agent_binding_digest(raw).map_err(AgentServiceError::observation)?;
+        let digest = accepted_agent_binding_digest_with_encryptor(raw, self.encryptor.as_deref())
+            .map_err(AgentServiceError::observation)?;
         let Some(runtime) = scope
             .agent_bindings
             .get(&(request.agent_id.to_owned(), digest))
@@ -954,7 +956,8 @@ impl ExecutionAuthorityRuntime {
             .await
             .map_err(|_| AgentServiceError::Unavailable)?
             .ok_or(AgentServiceError::NotFound)?;
-        let digest = accepted_agent_binding_digest(&raw).map_err(AgentServiceError::observation)?;
+        let digest = accepted_agent_binding_digest_with_encryptor(&raw, self.encryptor.as_deref())
+            .map_err(AgentServiceError::observation)?;
         if digest != binding_digest {
             return Err(AgentServiceError::Conflict);
         }
@@ -1086,7 +1089,8 @@ impl ExecutionAuthorityRuntime {
             .await
             .map_err(|_| AgentServiceError::Unavailable)?
             .ok_or(AgentServiceError::NotFound)?;
-        let digest = accepted_agent_binding_digest(&raw).map_err(AgentServiceError::observation)?;
+        let digest = accepted_agent_binding_digest_with_encryptor(&raw, self.encryptor.as_deref())
+            .map_err(AgentServiceError::observation)?;
         scope
             .agent_bindings
             .get(&(agent_id.to_owned(), digest))

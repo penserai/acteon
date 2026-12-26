@@ -74,6 +74,10 @@ pub async fn query_audit(
 
     match audit.query(&query).await {
         Ok(page) => (StatusCode::OK, Json(serde_json::json!(page))),
+        Err(acteon_audit::AuditError::Serialization(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!(ErrorResponse { error: msg })),
+        ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!(ErrorResponse {

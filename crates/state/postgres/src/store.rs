@@ -107,6 +107,7 @@ impl PostgresStateStore {
     /// Returns [`StateError::Connection`] if pool creation fails, or
     /// [`StateError::Backend`] if migrations fail.
     pub async fn new(config: PostgresConfig) -> Result<Self, StateError> {
+        config.validate().map_err(StateError::Connection)?;
         let connect_options = build_connect_options(&config)?;
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(config.pool_size)

@@ -83,9 +83,30 @@ pub struct PostgresAuditStore {
     table: String,
 }
 
+fn validate_sql_prefix(prefix: &str) -> Result<(), AuditError> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    let valid = prefix.len() <= 63
+        && prefix
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid {
+        return Err(AuditError::Storage(format!(
+            "invalid PostgreSQL audit table prefix '{prefix}': expected [A-Za-z_][A-Za-z0-9_]*"
+        )));
+    }
+    Ok(())
+}
+
 impl PostgresAuditStore {
     /// Create a new store, connecting to Postgres and running migrations.
     pub async fn new(config: &PostgresAuditConfig) -> Result<Self, AuditError> {
+        validate_sql_prefix(&config.prefix)?;
         let connect_options = build_audit_connect_options(config)?;
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_with(connect_options)

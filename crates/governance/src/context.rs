@@ -269,14 +269,17 @@ pub enum ContextError {
 /// Trusted deployment key material. Never serialize or include secrets in Debug.
 pub struct ContextSigningKey {
     id: String,
-    secret: Vec<u8>,
+    secret: zeroize::Zeroizing<Vec<u8>>,
 }
 impl ContextSigningKey {
     pub fn new(id: String, secret: Vec<u8>) -> Result<Self, ContextError> {
         if !valid_text(&id) || secret.len() < 32 || secret.len() > 1024 {
             return Err(ContextError::Invalid);
         }
-        Ok(Self { id, secret })
+        Ok(Self {
+            id,
+            secret: zeroize::Zeroizing::new(secret),
+        })
     }
 }
 
@@ -287,7 +290,7 @@ pub struct TrustedContextStore {
     coordinator: AuthorityCoordinator,
     domain: String,
     active_key: String,
-    keys: BTreeMap<String, Vec<u8>>,
+    keys: BTreeMap<String, zeroize::Zeroizing<Vec<u8>>>,
 }
 
 fn valid_text(value: &str) -> bool {

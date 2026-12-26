@@ -180,6 +180,13 @@ fn build_top_entries(
         .collect()
 }
 
+/// Maximum number of top-N entries returned by analytics queries.
+pub const MAX_TOP_N: usize = 1000;
+
+/// Maximum number of audit pages scanned per in-memory analytics / coverage
+/// request (100 pages * 1000 records = 100,000 records cap).
+const MAX_IN_MEMORY_PAGES: usize = 100;
+
 #[async_trait]
 impl<S: AuditStore + ?Sized + 'static> AnalyticsStore for InMemoryAnalytics<S> {
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
@@ -192,17 +199,15 @@ impl<S: AuditStore + ?Sized + 'static> AnalyticsStore for InMemoryAnalytics<S> {
             .from
             .unwrap_or_else(|| now - chrono::Duration::days(7));
         let to = query.to.unwrap_or(now);
-        let top_n = query.top_n.unwrap_or(10);
+        let top_n = query.top_n.unwrap_or(10).clamp(1, MAX_TOP_N);
 
-        // Fetch all matching records in batches using cursor pagination.
-        // Cursor avoids the O(N²) degradation that offset paging causes
-        // on large audit trails, and lets backends short-circuit the
-        // count query.
+        // Fetch matching records in batches using cursor pagination, bounded
+        // by MAX_IN_MEMORY_PAGES to prevent unbounded memory growth.
         let mut all_records = Vec::new();
         let batch_size = 1000u32;
         let mut cursor: Option<String> = None;
 
-        loop {
+        for _ in 0..MAX_IN_MEMORY_PAGES {
             let audit_query = AuditQuery {
                 namespace: query.namespace.clone(),
                 tenant: query.tenant.clone(),
@@ -333,7 +338,7 @@ impl<S: AuditStore + ?Sized + 'static> AnalyticsStore for InMemoryAnalytics<S> {
         let batch_size = 1000u32;
         let mut cursor: Option<String> = None;
 
-        loop {
+        for _ in 0..MAX_IN_MEMORY_PAGES {
             let audit_query = AuditQuery {
                 namespace: query.namespace.clone(),
                 tenant: query.tenant.clone(),

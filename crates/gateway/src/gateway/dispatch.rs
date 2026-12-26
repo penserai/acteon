@@ -30,7 +30,7 @@ impl Gateway {
     /// This acquires a per-action distributed lock, evaluates rules, and
     /// executes (or skips) the action according to the resulting verdict.
     #[instrument(
-        skip(self),
+        skip(self, action, caller),
         fields(
             action.id = %action.id,
             action.namespace = %action.namespace,
@@ -269,7 +269,8 @@ impl Gateway {
         self.emit_dispatch_audit_and_stream(&telemetry, action, verdict, &outcome)
             .await;
         Self::release_dispatch_guard(guard).await?;
-        info!(?outcome, "{log_message}");
+        let sanitized = acteon_core::stream::sanitize_outcome(&outcome);
+        info!(outcome = ?sanitized, "{log_message}");
         Ok(outcome)
     }
 

@@ -4,7 +4,8 @@ use super::ExecutionAuthorityRuntime;
 use crate::config::AgentServiceDriverConfig;
 use acteon_executor::governed::GovernedProviderStatus;
 use acteon_gateway::agent_runtime::{
-    ACCEPTANCE_KIND, AgentProviderRuntime, accepted_agent_requires_federation_authentication,
+    ACCEPTANCE_KIND, AgentProviderRuntime, accepted_agent_binding_digest_with_encryptor,
+    accepted_agent_requires_federation_authentication_with_encryptor,
 };
 use acteon_state::{
     KeyKind,
@@ -234,8 +235,10 @@ impl ExecutionAuthorityRuntime {
                 let work = tokio::select! {
                     biased;
                     () = stop.cancelled() => break,
-                    result = tokio::time::timeout_at(deadline,
-                        select_agent_work(identity, &bindings, active, &key, &raw)) => match result {
+                    result = tokio::time::timeout_at(
+                        deadline,
+                        self.select_agent_work(identity, &bindings, active, &key, &raw),
+                    ) => match result {
                         Ok(Some(work)) => work,
                         Ok(None) => continue,
                         Err(_) => break,
@@ -262,64 +265,68 @@ impl ExecutionAuthorityRuntime {
         }
         Ok(out)
     }
-}
-
-// Discovery never authorizes execution. Observe current durable authority before
-// scheduling; resume checks it again at the existing executor admission boundary.
-async fn select_agent_work(
-    identity: &ScopeId,
-    bindings: &BTreeMap<&str, &Arc<AgentProviderRuntime>>,
-    active: &BTreeSet<WorkId>,
-    key: &str,
-    raw: &str,
-) -> Option<Work> {
-    if !background_resume_candidate(raw) {
-        return None;
-    }
-    let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
-    let runtime = bindings.get(value.get("binding_digest")?.as_str()?)?;
-    let id = runtime.acceptance_task_id(raw).ok()?;
-    let expected = acteon_state::StateKey::new(
-        identity.0.as_str(),
-        identity.1.as_str(),
-        KeyKind::Custom(ACCEPTANCE_KIND.into()),
-        id.to_string(),
-    )
-    .canonical();
-    let work_id = (identity.0.clone(), identity.1.clone(), id);
-    if key != expected || active.contains(&work_id) {
-        return None;
-    }
-    let observation = runtime.observe(id).await.ok()?;
-    if observation.future_starts_blocked {
-        return None;
-    }
-    if observation.execution.as_ref().is_some_and(|receipt| {
-        matches!(
-            receipt.status,
-            GovernedProviderStatus::Completed { .. }
-                | GovernedProviderStatus::InFlight { .. }
-                | GovernedProviderStatus::ReconciliationRequired { .. }
+    // Discovery never authorizes execution. Observe current durable authority before
+    // scheduling; resume checks it again at the existing executor admission boundary.
+    async fn select_agent_work(
+        &self,
+        identity: &ScopeId,
+        bindings: &BTreeMap<&str, &Arc<AgentProviderRuntime>>,
+        active: &BTreeSet<WorkId>,
+        key: &str,
+        raw: &str,
+    ) -> Option<Work> {
+        let encryptor = self.encryptor.as_deref();
+        if !background_resume_candidate(raw, encryptor) {
+            return None;
+        }
+        let digest = accepted_agent_binding_digest_with_encryptor(raw, encryptor).ok()?;
+        let runtime = bindings.get(digest.as_str())?;
+        let id = runtime.acceptance_task_id(raw).ok()?;
+        let expected = acteon_state::StateKey::new(
+            identity.0.as_str(),
+            identity.1.as_str(),
+            KeyKind::Custom(ACCEPTANCE_KIND.into()),
+            id.to_string(),
         )
-    }) {
-        return None;
+        .canonical();
+        let work_id = (identity.0.clone(), identity.1.clone(), id);
+        if key != expected || active.contains(&work_id) {
+            return None;
+        }
+        let observation = runtime.observe(id).await.ok()?;
+        if observation.future_starts_blocked {
+            return None;
+        }
+        if observation.execution.as_ref().is_some_and(|receipt| {
+            matches!(
+                receipt.status,
+                GovernedProviderStatus::Completed { .. }
+                    | GovernedProviderStatus::InFlight { .. }
+                    | GovernedProviderStatus::ReconciliationRequired { .. }
+            )
+        }) {
+            return None;
+        }
+        if !(matches!(
+            observation.task.status.state,
+            acteon_core::TaskState::Submitted | acteon_core::TaskState::Working
+        ) || (observation.continuation_pending
+            && observation.task.status.state == acteon_core::TaskState::InputRequired))
+        {
+            return None;
+        }
+        Some(((*runtime).clone(), work_id))
     }
-    if !(matches!(
-        observation.task.status.state,
-        acteon_core::TaskState::Submitted | acteon_core::TaskState::Working
-    ) || (observation.continuation_pending
-        && observation.task.status.state == acteon_core::TaskState::InputRequired))
-    {
-        return None;
-    }
-    Some(((*runtime).clone(), work_id))
 }
 
 // Only route a bounded hint. The fixed runtime checks the complete acceptance,
 // signature, lineage and original binding again. Federated work requires a peer.
-fn background_resume_candidate(raw: &str) -> bool {
-    raw.len() <= 2 * 1024 * 1024
-        && !accepted_agent_requires_federation_authentication(raw).unwrap_or(true)
+fn background_resume_candidate(
+    raw: &str,
+    encryptor: Option<&acteon_crypto::PayloadEncryptor>,
+) -> bool {
+    !accepted_agent_requires_federation_authentication_with_encryptor(raw, encryptor)
+        .unwrap_or(true)
 }
 
 // Seek directly to the next configured scope; never allocate the entire scope

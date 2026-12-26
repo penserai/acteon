@@ -108,19 +108,22 @@ pub fn parse_master_key(raw: &str) -> Result<MasterKey, CryptoError> {
     // Try hex first (64 hex chars = 32 bytes).
     if trimmed.len() == 64
         && let Ok(bytes) = hex::decode(trimmed)
-        && bytes.len() == 32
     {
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes);
-        return Ok(MasterKey(key));
+        let bytes = zeroize::Zeroizing::new(bytes);
+        if bytes.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            return Ok(MasterKey(key));
+        }
     }
     // Try base64.
-    if let Ok(bytes) = B64.decode(trimmed)
-        && bytes.len() == 32
-    {
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes);
-        return Ok(MasterKey(key));
+    if let Ok(bytes) = B64.decode(trimmed) {
+        let bytes = zeroize::Zeroizing::new(bytes);
+        if bytes.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            return Ok(MasterKey(key));
+        }
     }
     Err(CryptoError::InvalidKey(
         "must be 32 bytes encoded as 64 hex chars or base64".to_owned(),
@@ -142,6 +145,11 @@ pub fn decrypt_value(value: &str, master_key: &MasterKey) -> Result<SecretString
     let trimmed = value.trim();
 
     let Some(caps) = ENC_RE.captures(trimmed) else {
+        if trimmed.starts_with("ENC[") {
+            return Err(CryptoError::InvalidFormat(
+                "malformed ENC[...] envelope".to_owned(),
+            ));
+        }
         // Not an ENC[...] envelope — pass through unchanged.
         return Ok(SecretString::new(value.to_owned().into()));
     };
@@ -338,6 +346,11 @@ impl PayloadEncryptor {
         let trimmed = value.trim();
 
         if !ENC_RE.is_match(trimmed) {
+            if trimmed.starts_with("ENC[") {
+                return Err(CryptoError::InvalidFormat(
+                    "malformed ENC[...] envelope".to_owned(),
+                ));
+            }
             return Ok(SecretString::new(value.to_owned().into()));
         }
 
@@ -450,12 +463,17 @@ mod tests {
     }
 
     #[test]
-    fn malformed_enc_passes_through() {
+    fn malformed_enc_fails_closed() {
         let key = test_key();
-        // Looks like ENC but doesn't match the regex — treated as plain value.
+        // Malformed ENC[...] envelope must fail closed instead of silently
+        // passing ciphertext through as a literal secret/plaintext.
         let malformed = "ENC[AES256-GCM,garbage]";
-        let result = decrypt_value(malformed, &key).unwrap();
-        assert_eq!(result.expose_secret(), malformed);
+        let err = decrypt_value(malformed, &key).unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidFormat(_)));
+
+        let enc = PayloadEncryptor::new(key);
+        let err = enc.decrypt_str(malformed).unwrap_err();
+        assert!(matches!(err, CryptoError::InvalidFormat(_)));
     }
 
     // -----------------------------------------------------------------------

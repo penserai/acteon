@@ -263,14 +263,17 @@ impl AuditQuery {
 }
 
 impl AuditQuery {
+    /// Maximum offset permitted for legacy offset-based pagination.
+    pub const MAX_OFFSET: u32 = 10_000;
+
     /// Return the effective limit, clamped to 1..=1000, defaulting to 50.
     pub fn effective_limit(&self) -> u32 {
         self.limit.unwrap_or(50).clamp(1, 1000)
     }
 
-    /// Return the effective offset, defaulting to 0.
+    /// Return the effective offset, clamped to `0..=MAX_OFFSET`, defaulting to 0.
     pub fn effective_offset(&self) -> u32 {
-        self.offset.unwrap_or(0)
+        self.offset.unwrap_or(0).min(Self::MAX_OFFSET)
     }
 }
 

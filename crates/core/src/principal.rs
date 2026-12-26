@@ -141,7 +141,7 @@ impl TenantContext {
                 && value != ".."
                 && !value
                     .chars()
-                    .any(|c| c.is_control() || matches!(c, '*' | '/' | '\\' | ':'))
+                    .any(|c| c.is_control() || matches!(c, '*' | '/' | '\\' | ':' | '#'))
         })
     }
 

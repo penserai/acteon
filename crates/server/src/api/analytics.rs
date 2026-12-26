@@ -107,7 +107,7 @@ pub async fn query_analytics(
         from: params.from,
         to: params.to,
         group_by: params.group_by,
-        top_n: params.top_n,
+        top_n: params.top_n.map(|n| n.clamp(1, 1000)),
         tenant_scope: resolved.scope,
     };
 

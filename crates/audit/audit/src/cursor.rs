@@ -89,8 +89,17 @@ impl AuditCursor {
         Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
     }
 
+    /// Maximum encoded cursor length in bytes.
+    pub const MAX_ENCODED_LEN: usize = 4096;
+
     /// Decode an opaque cursor produced by [`AuditCursor::encode`].
     pub fn decode(s: &str) -> Result<Self, AuditError> {
+        if s.len() > Self::MAX_ENCODED_LEN {
+            return Err(AuditError::Serialization(format!(
+                "cursor exceeds maximum length of {} bytes",
+                Self::MAX_ENCODED_LEN
+            )));
+        }
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(s.as_bytes())
             .map_err(|e| AuditError::Serialization(format!("cursor decode: {e}")))?;
@@ -136,6 +145,7 @@ mod tests {
     fn decode_rejects_garbage() {
         assert!(AuditCursor::decode("not-base64!!!").is_err());
         assert!(AuditCursor::decode("aGVsbG8").is_err()); // valid b64 but not JSON
+        assert!(AuditCursor::decode(&"a".repeat(AuditCursor::MAX_ENCODED_LEN + 1)).is_err());
     }
 
     #[test]

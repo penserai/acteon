@@ -51,6 +51,7 @@ pub struct AgentRuntimeDependencies {
     pub clock: Arc<dyn Clock>,
     pub stream_tx: Option<tokio::sync::broadcast::Sender<StreamEvent>>,
     pub audit: Option<Arc<dyn acteon_audit::store::AuditStore>>,
+    pub encryptor: Option<Arc<acteon_crypto::PayloadEncryptor>>,
 }
 
 /// Identify accepted governed work from its durable journal, including when a
@@ -194,14 +195,42 @@ fn normalize_initial_push_configs(
     Ok(configs)
 }
 
+fn decrypt_durable_raw<'a>(
+    raw: &'a str,
+    encryptor: Option<&acteon_crypto::PayloadEncryptor>,
+) -> Result<std::borrow::Cow<'a, str>, AgentRuntimeError> {
+    if let Some(enc) = encryptor {
+        let plain = enc
+            .decrypt_str(raw)
+            .map_err(|_| AgentRuntimeError::Invalid)?;
+        if plain.len() > MAX_ACCEPTANCE_BYTES {
+            return Err(AgentRuntimeError::Invalid);
+        }
+        Ok(std::borrow::Cow::Owned(plain))
+    } else if raw.trim_start().starts_with("ENC[") {
+        Err(AgentRuntimeError::Invalid)
+    } else {
+        if raw.len() > MAX_ACCEPTANCE_BYTES {
+            return Err(AgentRuntimeError::Invalid);
+        }
+        Ok(std::borrow::Cow::Borrowed(raw))
+    }
+}
+
 /// Read the bounded binding selector used by a trusted recovery host. This is
 /// only a routing hint; the selected runtime must decode and verify the complete
 /// immutable acceptance before returning data or starting an effect.
 pub fn accepted_agent_binding_digest(raw: &str) -> Result<String, AgentRuntimeError> {
-    if raw.len() > MAX_ACCEPTANCE_BYTES {
-        return Err(AgentRuntimeError::Invalid);
-    }
-    let hint: AcceptanceRoutingHint = serde_json::from_str(raw)?;
+    accepted_agent_binding_digest_with_encryptor(raw, None)
+}
+
+/// Decrypt (when encrypted at rest) and read the bounded binding selector.
+pub fn accepted_agent_binding_digest_with_encryptor(
+    raw: &str,
+    encryptor: Option<&acteon_crypto::PayloadEncryptor>,
+) -> Result<String, AgentRuntimeError> {
+    let plain = decrypt_durable_raw(raw, encryptor)?;
+    let hint: AcceptanceRoutingHint = serde_json::from_str(&plain)?;
     if hint.binding_digest.len() != 64
         || !hint
             .binding_digest
@@ -219,10 +248,16 @@ pub fn accepted_agent_binding_digest(raw: &str) -> Result<String, AgentRuntimeEr
 pub fn accepted_agent_requires_federation_authentication(
     raw: &str,
 ) -> Result<bool, AgentRuntimeError> {
-    if raw.len() > MAX_ACCEPTANCE_BYTES {
-        return Err(AgentRuntimeError::Invalid);
-    }
-    let hint: AcceptanceRoutingHint = serde_json::from_str(raw)?;
+    accepted_agent_requires_federation_authentication_with_encryptor(raw, None)
+}
+
+/// Decrypt (when encrypted at rest) and read the federation routing hint.
+pub fn accepted_agent_requires_federation_authentication_with_encryptor(
+    raw: &str,
+    encryptor: Option<&acteon_crypto::PayloadEncryptor>,
+) -> Result<bool, AgentRuntimeError> {
+    let plain = decrypt_durable_raw(raw, encryptor)?;
+    let hint: AcceptanceRoutingHint = serde_json::from_str(&plain)?;
     Ok(hint.federation_invocation.is_some())
 }
 
@@ -290,7 +325,7 @@ impl AgentProviderRuntime {
             bound.clone(),
             settings,
             dependencies.clock.clone(),
-            None,
+            dependencies.encryptor.clone(),
         )?
         .require_credential_authority();
         let mut tasks =
@@ -443,15 +478,25 @@ impl AgentProviderRuntime {
         ))
     }
 
+    pub(super) fn encode_durable(&self, plaintext: String) -> Result<String, AgentRuntimeError> {
+        if plaintext.len() > MAX_ACCEPTANCE_BYTES {
+            return Err(AgentRuntimeError::Invalid);
+        }
+        if let Some(enc) = &self.dependencies.encryptor {
+            enc.encrypt_str(&plaintext)
+                .map_err(|_| AgentRuntimeError::Invalid)
+        } else {
+            Ok(plaintext)
+        }
+    }
+
     fn decode_continuation(
         &self,
         raw: &str,
         accepted: &Acceptance,
     ) -> Result<Continuation, AgentRuntimeError> {
-        if raw.len() > MAX_ACCEPTANCE_BYTES {
-            return Err(AgentRuntimeError::Invalid);
-        }
-        let continuation: Continuation = serde_json::from_str(raw)?;
+        let plain = decrypt_durable_raw(raw, self.dependencies.encryptor.as_deref())?;
+        let continuation: Continuation = serde_json::from_str(&plain)?;
         let expected_child =
             Self::continuation_execution_id(continuation.task_id, &continuation.challenge_id);
         let expected_predecessor = continuation
@@ -536,10 +581,8 @@ impl AgentProviderRuntime {
     }
 
     fn decode(&self, raw: &str) -> Result<Acceptance, AgentRuntimeError> {
-        if raw.len() > MAX_ACCEPTANCE_BYTES {
-            return Err(AgentRuntimeError::Invalid);
-        }
-        let accepted: Acceptance = serde_json::from_str(raw)?;
+        let plain = decrypt_durable_raw(raw, self.dependencies.encryptor.as_deref())?;
+        let accepted: Acceptance = serde_json::from_str(&plain)?;
         if accepted.schema != 1
             || accepted.binding_digest != self.binding.digest()
             || accepted.reference.principal() != self.binding.target()

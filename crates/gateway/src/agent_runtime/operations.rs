@@ -108,10 +108,7 @@ impl AgentProviderRuntime {
                 action,
                 state: ContinuationState::Registered,
             };
-            let encoded = serde_json::to_string(&proposed)?;
-            if encoded.len() > MAX_ACCEPTANCE_BYTES {
-                return Err(AgentRuntimeError::Invalid);
-            }
+            let encoded = self.encode_durable(serde_json::to_string(&proposed)?)?;
             let stored = match previous {
                 None => {
                     self.dependencies
@@ -197,7 +194,7 @@ impl AgentProviderRuntime {
             continuation.state = ContinuationState::Admitted {
                 reference: reference.clone(),
             };
-            let encoded = serde_json::to_string(&continuation)?;
+            let encoded = self.encode_durable(serde_json::to_string(&continuation)?)?;
             if matches!(
                 self.dependencies
                     .state

@@ -1047,9 +1047,9 @@ fn init_payload_encryptor(
             if pair.is_empty() {
                 continue;
             }
-            let (kid, hex) = pair.split_once(':').ok_or_else(|| {
-                format!("invalid ACTEON_PAYLOAD_KEYS entry (expected kid:hex): {pair}")
-            })?;
+            let (kid, hex) = pair
+                .split_once(':')
+                .ok_or_else(|| "invalid ACTEON_PAYLOAD_KEYS entry (expected kid:hex)".to_owned())?;
             let key = acteon_crypto::parse_master_key(hex)
                 .map_err(|e| format!("invalid key for kid={kid}: {e}"))?;
             entries.push(acteon_crypto::PayloadKeyEntry {

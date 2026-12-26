@@ -72,10 +72,7 @@ impl AgentProviderRuntime {
                     self.dependencies.clock.as_ref(),
                 )
                 .await?;
-            let payload = serde_json::to_string(&proposed)?;
-            if payload.len() > MAX_ACCEPTANCE_BYTES {
-                return Err(AgentRuntimeError::Invalid);
-            }
+            let payload = self.encode_durable(serde_json::to_string(&proposed)?)?;
             if self
                 .dependencies
                 .state
@@ -215,10 +212,7 @@ impl AgentProviderRuntime {
         if prepared != proposed.reference {
             return Err(AgentRuntimeError::Conflict);
         }
-        let payload = serde_json::to_string(&proposed)?;
-        if payload.len() > MAX_ACCEPTANCE_BYTES {
-            return Err(AgentRuntimeError::Invalid);
-        }
+        let payload = self.encode_durable(serde_json::to_string(&proposed)?)?;
         let raw = if self
             .dependencies
             .state

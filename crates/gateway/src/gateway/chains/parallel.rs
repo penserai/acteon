@@ -200,7 +200,7 @@ impl Gateway {
             let key = StateKey::new(
                 ctx.namespace,
                 ctx.tenant,
-                KeyKind::Dedup,
+                KeyKind::Custom("chain_step_dedup".into()),
                 format!(
                     "chain-step:{}:{}:{}",
                     ctx.chain_id, ctx.step_config.name, sub_step.name

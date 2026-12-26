@@ -336,7 +336,7 @@ impl Gateway {
         let dedup_key = StateKey::new(
             ctx.namespace,
             ctx.tenant,
-            KeyKind::Dedup,
+            KeyKind::Custom("chain_step_dedup".into()),
             format!(
                 "chain-step:{}:{}:a{current_attempt}",
                 ctx.chain_id, ctx.step_config.name

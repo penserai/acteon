@@ -420,6 +420,24 @@ impl AuthorityCoordinator {
             || now_ms >= imported.expires_at_ms
             || now_ms >= trust.trust.deadline_ms
             || state.revoked_subjects.contains(imported.target.id())
+            || std::iter::once(&imported.agent_resource)
+                .chain(
+                    std::iter::once(&imported.ingress_effect)
+                        .chain(&imported.effects)
+                        .flat_map(|effect| &effect.resources),
+                )
+                .any(|resource| state.closed_resources.contains(resource))
+            || crate::registry::mutation_pending(state, &imported.agent_resource)
+            || state
+                .agent_registry
+                .get(imported.agent_resource.id())
+                .is_some_and(|record| {
+                    let q = &record.qualification;
+                    record.retired
+                        || q.agent != imported.agent_resource
+                        || q.target != imported.target
+                        || q.bindings.get(&imported.skill) != Some(&imported.binding_digest)
+                })
             || !state.roots.get(&imported.root_id).is_some_and(|root| {
                 root.owner_subject == imported.target.id()
                     && root.limits == imported.limits
