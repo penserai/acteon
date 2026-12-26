@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 /// Configuration for connecting to an Acteon server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpsConfig {
     /// Acteon server endpoint URL (e.g. `http://localhost:8080`).
     pub endpoint: String,
@@ -11,6 +11,16 @@ pub struct OpsConfig {
     pub api_key: Option<String>,
     /// Request timeout.
     pub timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for OpsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpsConfig")
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl OpsConfig {

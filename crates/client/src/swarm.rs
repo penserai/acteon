@@ -7,29 +7,25 @@
 //! shape — the helpers here are for observing and controlling inflight
 //! runs, not for creating them.
 
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use percent_encoding::{AsciiSet, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 use crate::dispatch::ErrorResponse;
 use crate::{ActeonClient, Error};
 
 /// Characters that must be escaped inside a path segment.
-/// Everything non-unreserved per RFC 3986 plus `/`, `?`, `#` (which
-/// would otherwise break the path boundary).
-const PATH_SEGMENT: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'#')
-    .add(b'?')
-    .add(b'/')
-    .add(b'%')
-    .add(b'<')
-    .add(b'>')
-    .add(b'`')
-    .add(b'{')
-    .add(b'}');
+/// RFC 3986 unreserved characters stay literal; everything else (including `/`,
+/// `\`, `?`, `#`, `%`, spaces, and control characters) is percent-encoded.
+const PATH_SEGMENT: &AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 fn encode_segment(s: &str) -> String {
+    if matches!(s, "." | "..") {
+        return s.replace('.', "%2E");
+    }
     utf8_percent_encode(s, PATH_SEGMENT).to_string()
 }
 

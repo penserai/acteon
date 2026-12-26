@@ -72,6 +72,7 @@ impl ActeonClient {
         payload: Value,
         max_attempts: Option<u32>,
     ) -> Result<WorkerTask, Error> {
+        let queue = crate::encode_path_segment(queue)?;
         let url = format!("{}/v1/queues/{queue}/tasks", self.base_url);
         let body = serde_json::json!({
 
@@ -88,6 +89,7 @@ impl ActeonClient {
         queue: &str,
         options: &PollOptions,
     ) -> Result<Vec<WorkerTask>, Error> {
+        let queue = crate::encode_path_segment(queue)?;
         let url = format!("{}/v1/queues/{queue}/poll", self.base_url);
         let body = serde_json::json!({
 
@@ -106,6 +108,7 @@ impl ActeonClient {
         lease_token: &str,
         extend_seconds: Option<u64>,
     ) -> Result<WorkerTask, Error> {
+        let task_id = crate::encode_path_segment(task_id)?;
         let url = format!("{}/v1/queues/tasks/{task_id}/heartbeat", self.base_url);
         let body = serde_json::json!({
 
@@ -122,6 +125,7 @@ impl ActeonClient {
         lease_token: &str,
         result: Value,
     ) -> Result<WorkerTask, Error> {
+        let task_id = crate::encode_path_segment(task_id)?;
         let url = format!("{}/v1/queues/tasks/{task_id}/complete", self.base_url);
         let body = serde_json::json!({
 
@@ -140,6 +144,7 @@ impl ActeonClient {
         error: &str,
         retryable: bool,
     ) -> Result<WorkerTask, Error> {
+        let task_id = crate::encode_path_segment(task_id)?;
         let url = format!("{}/v1/queues/tasks/{task_id}/fail", self.base_url);
         let body = serde_json::json!({
 
@@ -152,6 +157,7 @@ impl ActeonClient {
 
     /// Get a worker task by ID.
     pub async fn get_task(&self, task_id: &str) -> Result<WorkerTask, Error> {
+        let task_id = crate::encode_path_segment(task_id)?;
         let url = format!("{}/v1/queues/tasks/{task_id}", self.base_url);
         let response = self
             .add_auth(self.client.get(&url))
@@ -178,6 +184,7 @@ impl ActeonClient {
         queue: &str,
         status: Option<&str>,
     ) -> Result<Vec<WorkerTask>, Error> {
+        let queue = crate::encode_path_segment(queue)?;
         let url = format!("{}/v1/queues/{queue}/tasks", self.base_url);
         let mut query: Vec<(&str, &str)> = vec![];
         if let Some(s) = status {

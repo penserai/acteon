@@ -164,6 +164,7 @@ impl ActeonClient {
         &self,
         name: &str,
     ) -> Result<Option<TimeIntervalResponse>, Error> {
+        let name = crate::encode_path_segment(name)?;
         let url = format!("{}/v1/time-intervals/{name}", self.base_url);
         let response = self
             .add_auth(self.client.get(&url))
@@ -192,6 +193,7 @@ impl ActeonClient {
         name: &str,
         req: &UpdateTimeIntervalRequest,
     ) -> Result<TimeIntervalResponse, Error> {
+        let name = crate::encode_path_segment(name)?;
         let url = format!("{}/v1/time-intervals/{name}", self.base_url);
         let response = self
             .add_auth(self.client.put(&url))
@@ -214,6 +216,7 @@ impl ActeonClient {
 
     /// Delete a time interval.
     pub async fn delete_time_interval(&self, name: &str) -> Result<(), Error> {
+        let name = crate::encode_path_segment(name)?;
         let url = format!("{}/v1/time-intervals/{name}", self.base_url);
         let response = self
             .add_auth(self.client.delete(&url))

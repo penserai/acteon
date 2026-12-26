@@ -1,6 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useIdentity } from './useIdentity'
-import { apiGet, apiPost, apiPut, apiDelete } from '../client'
+import { apiGet, apiPost, apiPut, apiDelete, encodePathSegment } from '../client'
 import type {
   RetentionPolicy,
   RetentionListResponse,
@@ -25,7 +25,7 @@ export function useRetentionPolicy(id: string | undefined) {
   const { data: identity } = useIdentity()
   return useQuery({
     queryKey: ['retention', identity, 'detail', id],
-    queryFn: () => apiGet<RetentionPolicy>(`/v1/retention/${id}`),
+    queryFn: () => apiGet<RetentionPolicy>(`/v1/retention/${encodePathSegment(id!)}`),
     enabled: !!id && !!identity,
   })
 }
@@ -43,7 +43,7 @@ export function useUpdateRetention() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: UpdateRetentionRequest }) =>
-      apiPut<RetentionPolicy>(`/v1/retention/${id}`, body),
+      apiPut<RetentionPolicy>(`/v1/retention/${encodePathSegment(id)}`, body),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['retention'] }),
   })
 }
@@ -51,7 +51,7 @@ export function useUpdateRetention() {
 export function useDeleteRetention() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (id: string) => apiDelete(`/v1/retention/${id}`),
+    mutationFn: (id: string) => apiDelete(`/v1/retention/${encodePathSegment(id)}`),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['retention'] }),
   })
 }

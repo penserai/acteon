@@ -340,7 +340,8 @@ impl ActeonClient {
     ///
     /// Returns `None` if not found.
     pub async fn get_quota(&self, id: &str) -> Result<Option<QuotaPolicy>, Error> {
-        let url = format!("{}/v1/quotas/{}", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/quotas/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -370,7 +371,8 @@ impl ActeonClient {
         id: &str,
         update: &UpdateQuotaRequest,
     ) -> Result<QuotaPolicy, Error> {
-        let url = format!("{}/v1/quotas/{}", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/quotas/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.put(&url))
@@ -405,7 +407,8 @@ impl ActeonClient {
 
     /// Delete a quota policy.
     pub async fn delete_quota(&self, id: &str) -> Result<(), Error> {
-        let url = format!("{}/v1/quotas/{}", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/quotas/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.delete(&url))
@@ -430,7 +433,8 @@ impl ActeonClient {
 
     /// Get current usage statistics for a quota policy.
     pub async fn get_quota_usage(&self, id: &str) -> Result<QuotaUsage, Error> {
-        let url = format!("{}/v1/quotas/{}/usage", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/quotas/{encoded_id}/usage", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))

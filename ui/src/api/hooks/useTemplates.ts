@@ -1,6 +1,6 @@
 import { useIdentity } from './useIdentity'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPost, apiPut, apiDelete } from '../client'
+import { apiGet, apiPost, apiPut, apiDelete, encodePathSegment } from '../client'
 import type {
   Template,
   TemplateProfile,
@@ -33,7 +33,7 @@ export function useTemplate(id: string | undefined) {
   const { data: identity } = useIdentity()
   return useQuery({
     queryKey: ['templates', identity, 'detail', id],
-    queryFn: () => apiGet<Template>(`/v1/templates/${id}`),
+    queryFn: () => apiGet<Template>(`/v1/templates/${encodePathSegment(id!)}`),
     enabled: !!id && !!identity,
   })
 }
@@ -51,7 +51,7 @@ export function useUpdateTemplate() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: UpdateTemplateRequest }) =>
-      apiPut<Template>(`/v1/templates/${id}`, body),
+      apiPut<Template>(`/v1/templates/${encodePathSegment(id)}`, body),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['templates'] }),
   })
 }
@@ -59,7 +59,7 @@ export function useUpdateTemplate() {
 export function useDeleteTemplate() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (id: string) => apiDelete(`/v1/templates/${id}`),
+    mutationFn: (id: string) => apiDelete(`/v1/templates/${encodePathSegment(id)}`),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['templates'] }),
   })
 }
@@ -81,7 +81,7 @@ export function useTemplateProfile(id: string | undefined) {
   const { data: identity } = useIdentity()
   return useQuery({
     queryKey: ['template-profiles', identity, 'detail', id],
-    queryFn: () => apiGet<TemplateProfile>(`/v1/templates/profiles/${id}`),
+    queryFn: () => apiGet<TemplateProfile>(`/v1/templates/profiles/${encodePathSegment(id!)}`),
     enabled: !!id && !!identity,
   })
 }
@@ -99,7 +99,7 @@ export function useUpdateProfile() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: UpdateProfileRequest }) =>
-      apiPut<TemplateProfile>(`/v1/templates/profiles/${id}`, body),
+      apiPut<TemplateProfile>(`/v1/templates/profiles/${encodePathSegment(id)}`, body),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['template-profiles'] }),
   })
 }
@@ -107,7 +107,7 @@ export function useUpdateProfile() {
 export function useDeleteProfile() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (id: string) => apiDelete(`/v1/templates/profiles/${id}`),
+    mutationFn: (id: string) => apiDelete(`/v1/templates/profiles/${encodePathSegment(id)}`),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['template-profiles'] }),
   })
 }

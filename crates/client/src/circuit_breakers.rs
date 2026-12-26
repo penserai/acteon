@@ -37,7 +37,8 @@ impl ActeonClient {
         &self,
         provider: &str,
     ) -> Result<CircuitBreakerActionResponse, Error> {
-        let url = format!("{}/admin/circuit-breakers/{}/trip", self.base_url, provider);
+        let provider = crate::encode_path_segment(provider)?;
+        let url = format!("{}/admin/circuit-breakers/{provider}/trip", self.base_url);
 
         let response = self
             .add_auth(self.client.post(&url))
@@ -71,10 +72,8 @@ impl ActeonClient {
         &self,
         provider: &str,
     ) -> Result<CircuitBreakerActionResponse, Error> {
-        let url = format!(
-            "{}/admin/circuit-breakers/{}/reset",
-            self.base_url, provider
-        );
+        let provider = crate::encode_path_segment(provider)?;
+        let url = format!("{}/admin/circuit-breakers/{provider}/reset", self.base_url);
 
         let response = self
             .add_auth(self.client.post(&url))

@@ -86,6 +86,17 @@ function App() {
     const refreshCredential = () => {
       if (localStorage.getItem('acteon-token') !== credential) {
         disconnectEvents()
+        // Clear tenant-scoped intent journals so another caller cannot inherit them.
+        try {
+          for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+            const key = localStorage.key(i)
+            if (key?.startsWith('acteon-registry-intent:')) {
+              localStorage.removeItem(key)
+            }
+          }
+        } catch {
+          // Ignore storage access failures before reload.
+        }
         // Drop cached records and mounted forms before loading another tenant.
         window.location.reload()
       }

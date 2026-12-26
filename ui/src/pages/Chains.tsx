@@ -80,7 +80,7 @@ export function Chains() {
         data={chains ?? []}
         columns={columns}
         loading={isLoading}
-        onRowClick={(row) => navigate(`/chains/${row.chain_id}`)}
+        onRowClick={(row) => navigate(`/chains/${encodeURIComponent(row.chain_id)}`)}
         emptyTitle="No chain executions"
         emptyDescription="Chain executions are created when a rule triggers a Chain action."
       />

@@ -154,11 +154,34 @@ pub use acteon_crypto::tls::{MinTlsVersion, PostQuantumTlsMode};
 /// Default request timeout.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// RFC 3986 unreserved characters are left literal; every other character
+/// (including `/`, `\`, `?`, `#`, `%`, spaces, and control characters) is
+/// percent-encoded so a caller-supplied identifier cannot traverse or inject
+/// path/query components.
+const PATH_SEGMENT_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// Validate and percent-encode a single HTTP path segment.
+///
+/// Rejects empty strings and dot-segments (`.` and `..`) to prevent path
+/// traversal or unintended route resolution.
+pub(crate) fn encode_path_segment(value: &str) -> Result<String, Error> {
+    if matches!(value, "" | "." | "..") {
+        return Err(Error::Configuration(format!(
+            "invalid path segment: {value:?}"
+        )));
+    }
+    Ok(percent_encoding::utf8_percent_encode(value, PATH_SEGMENT_SET).to_string())
+}
+
 /// HTTP client for the Acteon action gateway.
 ///
 /// Provides methods for dispatching actions, managing rules, and querying audit logs
 /// via the REST API.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ActeonClient {
     pub(crate) client: Client,
     pub(crate) stream_client: Client,
@@ -166,8 +189,16 @@ pub struct ActeonClient {
     pub(crate) api_key: Option<String>,
 }
 
+impl std::fmt::Debug for ActeonClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActeonClient")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish_non_exhaustive()
+    }
+}
+
 /// Builder for configuring an [`ActeonClient`].
-#[derive(Debug)]
 pub struct ActeonClientBuilder {
     base_url: String,
     timeout: Duration,
@@ -180,6 +211,27 @@ pub struct ActeonClientBuilder {
     danger_accept_invalid_certs: bool,
     min_tls_version: MinTlsVersion,
     post_quantum_tls: PostQuantumTlsMode,
+}
+
+impl std::fmt::Debug for ActeonClientBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActeonClientBuilder")
+            .field("base_url", &self.base_url)
+            .field("timeout", &self.timeout)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("has_custom_client", &self.client.is_some())
+            .field("has_custom_stream_client", &self.stream_client.is_some())
+            .field("has_ca_cert", &self.ca_cert_path.is_some())
+            .field("has_client_cert", &self.client_cert_path.is_some())
+            .field("has_client_key", &self.client_key_path.is_some())
+            .field(
+                "danger_accept_invalid_certs",
+                &self.danger_accept_invalid_certs,
+            )
+            .field("min_tls_version", &self.min_tls_version)
+            .field("post_quantum_tls", &self.post_quantum_tls)
+            .finish()
+    }
 }
 
 impl ActeonClientBuilder {
@@ -434,6 +486,16 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(client.api_key, Some("test-key".to_string()));
+        assert!(!format!("{client:?}").contains("test-key"));
+    }
+
+    #[test]
+    fn encode_path_segment_rejects_traversal_and_encodes_separators() {
+        assert!(encode_path_segment("").is_err());
+        assert!(encode_path_segment(".").is_err());
+        assert!(encode_path_segment("..").is_err());
+        assert_eq!(encode_path_segment("a/b?c#d").unwrap(), "a%2Fb%3Fc%23d");
+        assert_eq!(encode_path_segment("chain-1_v2.0").unwrap(), "chain-1_v2.0");
     }
 
     #[test]

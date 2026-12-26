@@ -97,6 +97,7 @@ impl ActeonClient {
     /// by id. Returns `Err(Error::Server { status: 404, .. })` when
     /// the task does not exist for the caller.
     pub async fn a2a_get_task(&self, task_id: &str) -> Result<Task, Error> {
+        let task_id = crate::encode_path_segment(task_id)?;
         let url = format!("{}/a2a/v1/tasks/{task_id}", self.base_url);
         let resp = self
             .add_auth(self.client.get(&url))
@@ -121,6 +122,7 @@ impl ActeonClient {
     /// success; surfaces `TaskNotCancelable` (HTTP 409) when the task
     /// is already terminal.
     pub async fn a2a_cancel_task(&self, task_id: &str) -> Result<Task, Error> {
+        let task_id = crate::encode_path_segment(task_id)?;
         let url = format!("{}/a2a/v1/tasks/{task_id}:cancel", self.base_url);
         let resp = self
             .add_auth(self.client.post(&url))
@@ -150,6 +152,7 @@ impl ActeonClient {
         task_id: &str,
         body: &PushConfigInput,
     ) -> Result<TaskPushNotificationConfig, Error> {
+        let task_id = crate::encode_path_segment(task_id)?;
         let url = format!(
             "{}/a2a/v1/tasks/{task_id}/pushNotificationConfigs",
             self.base_url
@@ -177,6 +180,7 @@ impl ActeonClient {
         &self,
         task_id: &str,
     ) -> Result<Vec<TaskPushNotificationConfig>, Error> {
+        let task_id = crate::encode_path_segment(task_id)?;
         let url = format!(
             "{}/a2a/v1/tasks/{task_id}/pushNotificationConfigs",
             self.base_url
@@ -202,6 +206,8 @@ impl ActeonClient {
         task_id: &str,
         config_id: &str,
     ) -> Result<TaskPushNotificationConfig, Error> {
+        let task_id = crate::encode_path_segment(task_id)?;
+        let config_id = crate::encode_path_segment(config_id)?;
         let url = format!(
             "{}/a2a/v1/tasks/{task_id}/pushNotificationConfigs/{config_id}",
             self.base_url
@@ -229,6 +235,8 @@ impl ActeonClient {
         task_id: &str,
         config_id: &str,
     ) -> Result<(), Error> {
+        let task_id = crate::encode_path_segment(task_id)?;
+        let config_id = crate::encode_path_segment(config_id)?;
         let url = format!(
             "{}/a2a/v1/tasks/{task_id}/pushNotificationConfigs/{config_id}",
             self.base_url
@@ -328,7 +336,7 @@ struct MessageSendBody<'a> {
 
 /// Body of `POST .../v1/tasks/{id}/pushNotificationConfigs`. Matches
 /// the JSON shape the server's `SetPushConfigInput` deserializes.
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PushConfigInput {
     /// Optional pre-allocated config id. Omit to mint a fresh one
@@ -346,6 +354,18 @@ pub struct PushConfigInput {
     /// Optional richer authentication metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authentication: Option<PushAuthentication>,
+}
+
+impl std::fmt::Debug for PushConfigInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushConfigInput")
+            .field("id", &self.id)
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_ref", &self.token_ref)
+            .field("authentication", &self.authentication)
+            .finish()
+    }
 }
 
 /// Minimal JSON-RPC 2.0 response envelope used by

@@ -249,7 +249,8 @@ impl ActeonClient {
     ///
     /// Returns `None` if not found.
     pub async fn get_template(&self, id: &str) -> Result<Option<TemplateInfo>, Error> {
-        let url = format!("{}/v1/templates/{id}", self.base_url);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/templates/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -279,7 +280,8 @@ impl ActeonClient {
         id: &str,
         update: &UpdateTemplateRequest,
     ) -> Result<TemplateInfo, Error> {
-        let url = format!("{}/v1/templates/{id}", self.base_url);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/templates/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.put(&url))
@@ -314,7 +316,8 @@ impl ActeonClient {
 
     /// Delete a template.
     pub async fn delete_template(&self, id: &str) -> Result<(), Error> {
-        let url = format!("{}/v1/templates/{id}", self.base_url);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/templates/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.delete(&url))
@@ -407,7 +410,8 @@ impl ActeonClient {
     ///
     /// Returns `None` if not found.
     pub async fn get_profile(&self, id: &str) -> Result<Option<TemplateProfileInfo>, Error> {
-        let url = format!("{}/v1/templates/profiles/{id}", self.base_url);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/templates/profiles/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -437,7 +441,8 @@ impl ActeonClient {
         id: &str,
         update: &UpdateProfileRequest,
     ) -> Result<TemplateProfileInfo, Error> {
-        let url = format!("{}/v1/templates/profiles/{id}", self.base_url);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/templates/profiles/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.put(&url))
@@ -472,7 +477,8 @@ impl ActeonClient {
 
     /// Delete a template profile.
     pub async fn delete_profile(&self, id: &str) -> Result<(), Error> {
-        let url = format!("{}/v1/templates/profiles/{id}", self.base_url);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/templates/profiles/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.delete(&url))

@@ -231,7 +231,8 @@ impl ActeonClient {
     /// # }
     /// ```
     pub async fn set_rule_enabled(&self, rule_name: &str, enabled: bool) -> Result<(), Error> {
-        let url = format!("{}/v1/rules/{}/enabled", self.base_url, rule_name);
+        let rule_name = crate::encode_path_segment(rule_name)?;
+        let url = format!("{}/v1/rules/{rule_name}/enabled", self.base_url);
 
         let response = self
             .add_auth(self.client.put(&url))

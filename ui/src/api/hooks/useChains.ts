@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPost } from '../client'
+import { apiGet, apiPost, encodePathSegment } from '../client'
 import type {
   ChainSummary,
   ChainDetailResponse,
@@ -23,7 +23,7 @@ export function useChainDetail(
 ) {
   return useQuery({
     queryKey: ['chain', chainId],
-    queryFn: () => apiGet<ChainDetailResponse>(`/v1/chains/${chainId}`),
+    queryFn: () => apiGet<ChainDetailResponse>(`/v1/chains/${encodePathSegment(chainId!)}`),
     enabled: !!chainId,
     refetchInterval: (query) => {
       const data = query.state.data as ChainDetailResponse | undefined
@@ -38,7 +38,7 @@ export function useChainDag(
   return useQuery({
     queryKey: ['chain-dag', chainId],
     queryFn: () =>
-      apiGet<DagResponse>(`/v1/chains/${chainId}/dag`),
+      apiGet<DagResponse>(`/v1/chains/${encodePathSegment(chainId!)}/dag`),
     enabled: !!chainId,
     refetchInterval: 5000,
   })
@@ -47,7 +47,7 @@ export function useChainDag(
 export function useChainDefinitionDag(name: string | undefined) {
   return useQuery({
     queryKey: ['chain-definition-dag', name],
-    queryFn: () => apiGet<DagResponse>(`/v1/chains/definitions/${name}/dag`),
+    queryFn: () => apiGet<DagResponse>(`/v1/chains/definitions/${encodePathSegment(name!)}/dag`),
     enabled: !!name,
   })
 }
@@ -57,7 +57,7 @@ export function useChainHistory(
 ) {
   return useQuery({
     queryKey: ['chain-history', chainId],
-    queryFn: () => apiGet<ChainHistoryResponse>(`/v1/chains/${chainId}/history`),
+    queryFn: () => apiGet<ChainHistoryResponse>(`/v1/chains/${encodePathSegment(chainId!)}/history`),
     enabled: !!chainId,
   })
 }
@@ -68,7 +68,7 @@ export function useExecutionHistory(
   return useQuery({
     queryKey: ['execution-history', executionId],
     queryFn: () =>
-      apiGet<ExecutionHistoryResponse>(`/v1/executions/${executionId}/history`),
+      apiGet<ExecutionHistoryResponse>(`/v1/executions/${encodePathSegment(executionId!)}/history`),
     enabled: !!executionId,
     refetchInterval: 5000,
   })
@@ -79,7 +79,7 @@ export function useSignalExecution() {
   return useMutation({
     mutationFn: ({ executionId, signalName, payload }: {
       executionId: string; signalName: string; payload?: unknown
-    }) => apiPost(`/v1/executions/${executionId}/signal/${signalName}`, { payload }),
+    }) => apiPost(`/v1/executions/${encodePathSegment(executionId)}/signal/${encodePathSegment(signalName)}`, { payload }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['chain'] })
       void qc.invalidateQueries({ queryKey: ['execution-history'] })
@@ -92,7 +92,7 @@ export function useCancelChain() {
   return useMutation({
     mutationFn: ({ chainId, reason }: {
       chainId: string; reason?: string
-    }) => apiPost(`/v1/chains/${chainId}/cancel`, { reason }),
+    }) => apiPost(`/v1/chains/${encodePathSegment(chainId)}/cancel`, { reason }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['chains'] })
       void qc.invalidateQueries({ queryKey: ['chain'] })

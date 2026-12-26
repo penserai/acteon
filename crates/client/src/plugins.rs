@@ -147,7 +147,8 @@ impl ActeonClient {
 
     /// Get details of a registered WASM plugin by name.
     pub async fn get_plugin(&self, name: &str) -> Result<Option<WasmPlugin>, Error> {
-        let url = format!("{}/v1/plugins/{name}", self.base_url);
+        let encoded_name = crate::encode_path_segment(name)?;
+        let url = format!("{}/v1/plugins/{encoded_name}", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -173,7 +174,8 @@ impl ActeonClient {
 
     /// Unregister (delete) a WASM plugin by name.
     pub async fn delete_plugin(&self, name: &str) -> Result<(), Error> {
-        let url = format!("{}/v1/plugins/{name}", self.base_url);
+        let encoded_name = crate::encode_path_segment(name)?;
+        let url = format!("{}/v1/plugins/{encoded_name}", self.base_url);
 
         let response = self
             .add_auth(self.client.delete(&url))
@@ -202,7 +204,8 @@ impl ActeonClient {
         name: &str,
         req: &PluginInvocationRequest,
     ) -> Result<PluginInvocationResponse, Error> {
-        let url = format!("{}/v1/plugins/{name}/invoke", self.base_url);
+        let encoded_name = crate::encode_path_segment(name)?;
+        let url = format!("{}/v1/plugins/{encoded_name}/invoke", self.base_url);
 
         let response = self
             .add_auth(self.client.post(&url))

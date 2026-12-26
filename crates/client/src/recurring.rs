@@ -297,7 +297,8 @@ impl ActeonClient {
     ///
     /// Returns `None` if not found.
     pub async fn get_recurring(&self, id: &str) -> Result<Option<RecurringDetail>, Error> {
-        let url = format!("{}/v1/recurring/{}", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/recurring/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -327,7 +328,8 @@ impl ActeonClient {
         id: &str,
         update: &UpdateRecurringAction,
     ) -> Result<RecurringDetail, Error> {
-        let url = format!("{}/v1/recurring/{}", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/recurring/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.put(&url))
@@ -362,7 +364,8 @@ impl ActeonClient {
 
     /// Delete a recurring action.
     pub async fn delete_recurring(&self, id: &str) -> Result<(), Error> {
-        let url = format!("{}/v1/recurring/{}", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/recurring/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.delete(&url))
@@ -387,7 +390,8 @@ impl ActeonClient {
 
     /// Pause a recurring action, removing it from the schedule.
     pub async fn pause_recurring(&self, id: &str) -> Result<RecurringDetail, Error> {
-        let url = format!("{}/v1/recurring/{}/pause", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/recurring/{encoded_id}/pause", self.base_url);
 
         let response = self
             .add_auth(self.client.post(&url))
@@ -422,7 +426,8 @@ impl ActeonClient {
 
     /// Resume a paused recurring action.
     pub async fn resume_recurring(&self, id: &str) -> Result<RecurringDetail, Error> {
-        let url = format!("{}/v1/recurring/{}/resume", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/recurring/{encoded_id}/resume", self.base_url);
 
         let response = self
             .add_auth(self.client.post(&url))
@@ -494,7 +499,8 @@ impl ActeonClient {
         end: &str,
         limit: Option<usize>,
     ) -> Result<BackfillResponse, Error> {
-        let url = format!("{}/v1/recurring/{}/backfill", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/recurring/{encoded_id}/backfill", self.base_url);
 
         let response = self
             .add_auth(self.client.post(&url))

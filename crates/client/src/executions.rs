@@ -143,6 +143,7 @@ impl ActeonClient {
 
     /// Get one execution's visibility summary.
     pub async fn get_execution(&self, execution_id: &str) -> Result<ExecutionSummary, Error> {
+        let execution_id = crate::encode_path_segment(execution_id)?;
         let url = format!("{}/v1/executions/{execution_id}", self.base_url);
         let response = self
             .add_auth(self.client.get(&url))
@@ -169,6 +170,7 @@ impl ActeonClient {
         &self,
         execution_id: &str,
     ) -> Result<ExecutionHistoryResponse, Error> {
+        let execution_id = crate::encode_path_segment(execution_id)?;
         let url = format!("{}/v1/executions/{execution_id}/history", self.base_url);
         let response = self
             .add_auth(self.client.get(&url))
@@ -229,6 +231,7 @@ impl ActeonClient {
         execution_id: &str,
         attributes: HashMap<String, Value>,
     ) -> Result<ExecutionSummary, Error> {
+        let execution_id = crate::encode_path_segment(execution_id)?;
         let url = format!("{}/v1/executions/{execution_id}/attributes", self.base_url);
         let body = serde_json::json!({
 
@@ -268,6 +271,7 @@ impl ActeonClient {
         step: &str,
         reason: Option<&str>,
     ) -> Result<ExecutionSummary, Error> {
+        let execution_id = crate::encode_path_segment(execution_id)?;
         let url = format!("{}/v1/executions/{execution_id}/reset", self.base_url);
         let body = serde_json::json!({
 

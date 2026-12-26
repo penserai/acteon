@@ -116,7 +116,7 @@ export function Executions() {
         data={executions ?? []}
         columns={columns}
         loading={isLoading}
-        onRowClick={(row) => navigate(`/chains/${row.execution_id}`)}
+        onRowClick={(row) => navigate(`/chains/${encodeURIComponent(row.execution_id)}`)}
         emptyTitle="No executions"
         emptyDescription="Enter a namespace and tenant to list chain executions, including terminal ones."
       />

@@ -374,13 +374,14 @@ fn emit_keypair(
     eprintln!("# Append the block on stdout to your server config:");
 
     // --- TOML stub on stdout — safe to pipe into a file ---
+    let toml_str = |s: &str| toml::Value::String(s.to_owned()).to_string();
     println!("[[signing.keyring]]");
-    println!("signer_id = \"{signer_id}\"");
-    println!("kid = \"{kid}\"");
+    println!("signer_id = {}", toml_str(signer_id));
+    println!("kid = {}", toml_str(kid));
     if algorithm != SigningAlgorithm::Ed25519 {
-        println!("algorithm = \"{algorithm}\"");
+        println!("algorithm = {}", toml_str(&algorithm.to_string()));
     }
-    println!("public_key = \"{}\"", B64.encode(&public_bytes));
+    println!("public_key = {}", toml_str(&B64.encode(&public_bytes)));
     println!("# tenants = [\"*\"]      # uncomment to scope");
     println!("# namespaces = [\"*\"]   # uncomment to scope");
 
@@ -397,21 +398,52 @@ fn emit_keypair(
 fn write_secret_file(path: &Path, contents: &str) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            anyhow::bail!(
+                "refusing to write secret key through symlink {}",
+                path.display()
+            );
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("secret");
+        let tmp_name = format!(".{file_name}.tmp.{}", std::process::id());
+        let tmp_path = parent.join(tmp_name);
+        let _ = std::fs::remove_file(&tmp_path);
         let mut f = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
-            .open(path)
-            .with_context(|| format!("failed to open {} for writing", path.display()))?;
-        f.write_all(contents.as_bytes())
-            .with_context(|| format!("failed to write secret to {}", path.display()))?;
-        // Trailing newline is convenient when the file is `cat`ed,
-        // and harmless when parsed back by `parse_signing_key`
-        // (which `.trim()`s its input).
-        f.write_all(b"\n")
-            .with_context(|| format!("failed to write newline to {}", path.display()))?;
+            .open(&tmp_path)
+            .with_context(|| {
+                format!(
+                    "failed to create temporary secret file {}",
+                    tmp_path.display()
+                )
+            })?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set 0600 permissions on {}", tmp_path.display()))?;
+        if let Err(e) = f
+            .write_all(contents.as_bytes())
+            .and_then(|()| f.write_all(b"\n"))
+            .and_then(|()| f.sync_all())
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| format!("failed to write secret to {}", path.display()));
+        }
+        drop(f);
+        std::fs::rename(&tmp_path, path).with_context(|| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("failed to move secret into {}", path.display())
+        })?;
     }
     #[cfg(not(unix))]
     {
@@ -646,5 +678,35 @@ public_key = "BBBB"
         assert_eq!(next_kid_for(&entries, "deploy-svc"), "k8");
         // A signer that doesn't exist yet starts at k1 too.
         assert_eq!(next_kid_for(&entries, "phantom"), "k1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_file_sets_0600_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("acteon-cli-keys-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let secret_path = dir.join("secret.key");
+        write_secret_file(&secret_path, "super-secret").unwrap();
+        let mode = std::fs::metadata(&secret_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&secret_path).unwrap(),
+            "super-secret\n"
+        );
+
+        let link_path = dir.join("secret-link.key");
+        std::os::unix::fs::symlink(&secret_path, &link_path).unwrap();
+        let err = write_secret_file(&link_path, "overwrite").unwrap_err();
+        assert!(err.to_string().contains("symlink"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

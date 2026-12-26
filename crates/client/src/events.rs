@@ -123,7 +123,8 @@ impl ActeonClient {
     /// # }
     /// ```
     pub async fn get_event(&self, fingerprint: &str) -> Result<Option<EventState>, Error> {
-        let url = format!("{}/v1/events/{}", self.base_url, fingerprint);
+        let encoded_fp = crate::encode_path_segment(fingerprint)?;
+        let url = format!("{}/v1/events/{encoded_fp}", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -169,7 +170,8 @@ impl ActeonClient {
         fingerprint: &str,
         to_state: &str,
     ) -> Result<TransitionResponse, Error> {
-        let url = format!("{}/v1/events/{}/transition", self.base_url, fingerprint);
+        let encoded_fp = crate::encode_path_segment(fingerprint)?;
+        let url = format!("{}/v1/events/{encoded_fp}/transition", self.base_url);
 
         let body = serde_json::json!({
             "to": to_state,

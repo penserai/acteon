@@ -206,7 +206,8 @@ impl ActeonClient {
 
     /// Get a single retention policy by ID.
     pub async fn get_retention(&self, id: &str) -> Result<Option<RetentionPolicy>, Error> {
-        let url = format!("{}/v1/retention/{}", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/retention/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.get(&url))
@@ -236,7 +237,8 @@ impl ActeonClient {
         id: &str,
         update: &UpdateRetentionRequest,
     ) -> Result<RetentionPolicy, Error> {
-        let url = format!("{}/v1/retention/{}", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/retention/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.put(&url))
@@ -266,7 +268,8 @@ impl ActeonClient {
 
     /// Delete a retention policy.
     pub async fn delete_retention(&self, id: &str) -> Result<(), Error> {
-        let url = format!("{}/v1/retention/{}", self.base_url, id);
+        let encoded_id = crate::encode_path_segment(id)?;
+        let url = format!("{}/v1/retention/{encoded_id}", self.base_url);
 
         let response = self
             .add_auth(self.client.delete(&url))

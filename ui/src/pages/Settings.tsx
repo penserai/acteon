@@ -22,7 +22,7 @@ export function Settings() {
   const location = useLocation()
   const subPath = location.pathname.replace('/settings/', '').replace('/settings', '')
 
-  if (!subPath || !settingsRoutes[subPath]) {
+  if (!subPath || !Object.hasOwn(settingsRoutes, subPath)) {
     return <Navigate to="/settings/config" replace />
   }
 
