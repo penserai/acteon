@@ -462,12 +462,22 @@ impl BusBackend for KafkaBackend {
         )
         .await;
 
+        if position.offset < 0 {
+            return Err(BusError::Transport(format!(
+                "invalid commit offset: {}",
+                position.offset
+            )));
+        }
+        let next_offset = position
+            .offset
+            .checked_add(1)
+            .ok_or_else(|| BusError::Transport("commit offset overflow".into()))?;
         let mut tpl = TopicPartitionList::new();
         // Kafka commits the "next offset to read," hence `+1`.
         tpl.add_partition_offset(
             kafka_topic,
             position.partition,
-            rdkafka::Offset::Offset(position.offset + 1),
+            rdkafka::Offset::Offset(next_offset),
         )
         .map_err(|e| BusError::Transport(format!("tpl: {e}")))?;
         consumer
@@ -567,42 +577,7 @@ impl BusBackend for KafkaBackend {
             .iter()
             .find(|t| t.name() == kafka_topic)
             .ok_or_else(|| BusError::TopicNotFound(kafka_topic.into()))?;
-        let mut tpl = TopicPartitionList::new();
-        match &from {
-            ScanFrom::Earliest => {
-                for p in topic_meta.partitions() {
-                    tpl.add_partition_offset(kafka_topic, p.id(), rdkafka::Offset::Beginning)
-                        .map_err(|e| BusError::Transport(format!("tpl: {e}")))?;
-                }
-            }
-            ScanFrom::Latest => {
-                for p in topic_meta.partitions() {
-                    tpl.add_partition_offset(kafka_topic, p.id(), rdkafka::Offset::End)
-                        .map_err(|e| BusError::Transport(format!("tpl: {e}")))?;
-                }
-            }
-            ScanFrom::FromOffsets(offsets) => {
-                // Listed partitions resume at `last_seen + 1`;
-                // partitions absent from the map default to `End`
-                // (the broker's high-water mark at scan start). The
-                // earlier "skip absent" contract silently locked
-                // single-partition cursors (e.g. a `ToolCall`
-                // receipt) to one partition, so reply_to flows that
-                // routed the result to a different partition would
-                // never see it. The new shape preserves the
-                // caller's resume intent on listed partitions while
-                // letting unlisted ones still observe new records.
-                for p in topic_meta.partitions() {
-                    let offset = offsets
-                        .get(&p.id())
-                        .map_or(rdkafka::Offset::End, |&last_seen| {
-                            rdkafka::Offset::Offset(last_seen + 1)
-                        });
-                    tpl.add_partition_offset(kafka_topic, p.id(), offset)
-                        .map_err(|e| BusError::Transport(format!("tpl: {e}")))?;
-                }
-            }
-        }
+        let tpl = build_scan_tpl(kafka_topic, topic_meta, &from)?;
         consumer
             .assign(&tpl)
             .map_err(|e| BusError::Transport(format!("assign: {e}")))?;
@@ -682,6 +657,53 @@ impl BusBackend for KafkaBackend {
         }
         Ok(ScanWatermarks { high_water_marks })
     }
+}
+
+fn build_scan_tpl(
+    kafka_topic: &str,
+    topic_meta: &rdkafka::metadata::MetadataTopic,
+    from: &ScanFrom,
+) -> Result<TopicPartitionList, BusError> {
+    let mut tpl = TopicPartitionList::new();
+    match from {
+        ScanFrom::Earliest => {
+            for p in topic_meta.partitions() {
+                tpl.add_partition_offset(kafka_topic, p.id(), rdkafka::Offset::Beginning)
+                    .map_err(|e| BusError::Transport(format!("tpl: {e}")))?;
+            }
+        }
+        ScanFrom::Latest => {
+            for p in topic_meta.partitions() {
+                tpl.add_partition_offset(kafka_topic, p.id(), rdkafka::Offset::End)
+                    .map_err(|e| BusError::Transport(format!("tpl: {e}")))?;
+            }
+        }
+        ScanFrom::FromOffsets(offsets) => {
+            for p in topic_meta.partitions() {
+                let offset = match offsets.get(&p.id()) {
+                    None => rdkafka::Offset::End,
+                    Some(&last_seen) => {
+                        if last_seen < -1 {
+                            return Err(BusError::Transport(format!(
+                                "invalid scan offset for partition {}: {last_seen}",
+                                p.id()
+                            )));
+                        }
+                        let next = last_seen.checked_add(1).ok_or_else(|| {
+                            BusError::Transport(format!(
+                                "scan offset overflow for partition {}",
+                                p.id()
+                            ))
+                        })?;
+                        rdkafka::Offset::Offset(next)
+                    }
+                };
+                tpl.add_partition_offset(kafka_topic, p.id(), offset)
+                    .map_err(|e| BusError::Transport(format!("tpl: {e}")))?;
+            }
+        }
+    }
+    Ok(tpl)
 }
 
 #[cfg(test)]

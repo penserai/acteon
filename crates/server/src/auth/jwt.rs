@@ -66,8 +66,8 @@ impl JwtManager {
         state_store: &Arc<dyn StateStore>,
     ) -> Result<(String, u64), String> {
         let jti = uuid::Uuid::new_v4().to_string();
-        #[allow(clippy::cast_possible_truncation)]
-        let exp = jsonwebtoken::get_current_timestamp() as usize + self.expiry_seconds as usize;
+        let exp_secs = jsonwebtoken::get_current_timestamp().saturating_add(self.expiry_seconds);
+        let exp = usize::try_from(exp_secs).unwrap_or(usize::MAX);
 
         let claims = Claims {
             scope: identity.scope.clone(),

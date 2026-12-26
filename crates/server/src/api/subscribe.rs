@@ -290,8 +290,14 @@ where
 
     tokio::spawn(async move {
         let mut det = tokio_stream::wrappers::BroadcastStream::new(detector_rx);
-        let mut signal_tx = Some(signal_tx);
-        while let Some(item) = det.next().await {
+        let mut signal_tx = signal_tx;
+        loop {
+            let item = tokio::select! {
+                biased;
+                () = signal_tx.closed() => break,
+                item = det.next() => item,
+            };
+            let Some(item) = item else { break };
             let Ok(event) = item else { continue };
             if !identity.scope.matches(&event.namespace, &event.tenant) {
                 continue;
@@ -302,9 +308,7 @@ where
                 if let Ok(mut slot) = reason_for_detector.lock() {
                     *slot = Some(reason);
                 }
-                if let Some(tx) = signal_tx.take() {
-                    let _ = tx.send(());
-                }
+                let _ = signal_tx.send(());
                 break;
             }
         }

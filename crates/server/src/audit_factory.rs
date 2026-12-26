@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use acteon_audit::store::AuditStore;
-use acteon_audit::{RedactConfig, RedactingAuditStore};
 #[cfg(feature = "clickhouse")]
 use acteon_audit_clickhouse::{ClickHouseAuditConfig, ClickHouseAuditStore};
 #[cfg(feature = "dynamodb")]
@@ -126,14 +125,8 @@ pub async fn create_audit_store(
         }
     };
 
-    // Wrap with redaction if enabled.
-    if config.redact.enabled && !config.redact.fields.is_empty() {
-        let redact_config = RedactConfig {
-            fields: config.redact.fields.clone(),
-            placeholder: config.redact.placeholder.clone(),
-        };
-        Ok(Arc::new(RedactingAuditStore::new(store, &redact_config)))
-    } else {
-        Ok(store)
-    }
+    // Redaction and payload encryption are applied together in
+    // `main::decorate_audit_store` so redaction always runs on plaintext
+    // before encryption.
+    Ok(store)
 }

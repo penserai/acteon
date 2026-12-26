@@ -1116,7 +1116,7 @@ pub async fn replay_conversation_messages(
             return resp;
         }
         let limit = params.limit.unwrap_or(200).min(1000);
-        let timeout_ms = params.timeout_ms.unwrap_or(1500);
+        let timeout_ms = params.timeout_ms.unwrap_or(1500).clamp(1, 30_000);
         let events_topic = conv.effective_events_topic();
         let watermarks = match backend.scan_topic_watermarks(&events_topic).await {
             Ok(w) => w,
@@ -1246,7 +1246,9 @@ async fn drain_conversation_replay(
     limit: usize,
     timeout_ms: u64,
 ) -> (Vec<ReplayMessageEntry>, ReplayExitReason) {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_millis(timeout_ms))
+        .unwrap_or_else(tokio::time::Instant::now);
     let mut messages: Vec<ReplayMessageEntry> = Vec::new();
     let mut replay_skipped: u32 = 0;
     let exit_reason = loop {

@@ -120,6 +120,18 @@ fn reconstruct_action(record: &acteon_audit::AuditRecord) -> Option<Action> {
     Some(action)
 }
 
+fn replay_error(
+    status: StatusCode,
+    error: impl Into<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        status,
+        Json(serde_json::json!(ErrorResponse {
+            error: error.into(),
+        })),
+    )
+}
+
 /// `POST /v1/audit/{action_id}/replay` -- replay a single action from the audit trail.
 #[utoipa::path(
     post,
@@ -143,44 +155,37 @@ pub async fn replay_action(
 ) -> impl IntoResponse {
     // Check role permission (replay requires dispatch permission).
     if !identity.role.has_permission(Permission::Dispatch) {
-        return (
+        return replay_error(
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!(ErrorResponse {
-                error:
-                    "insufficient permissions: replay requires admin, operator, or executor role"
-                        .into(),
-            })),
+            "insufficient permissions: replay requires admin, operator, or executor role",
+        );
+    }
+
+    if state
+        .signature_verifier
+        .as_ref()
+        .is_some_and(|v| v.reject_unsigned())
+    {
+        return replay_error(
+            StatusCode::BAD_REQUEST,
+            "cannot replay unsigned actions while signing.reject_unsigned is enabled",
         );
     }
 
     let Some(ref audit) = state.audit else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!(ErrorResponse {
-                error: "audit is not enabled".into(),
-            })),
-        );
+        return replay_error(StatusCode::NOT_FOUND, "audit is not enabled");
     };
 
     // Fetch the audit record.
     let record = match audit.get_by_action_id(&action_id).await {
         Ok(Some(r)) => r,
         Ok(None) => {
-            return (
+            return replay_error(
                 StatusCode::NOT_FOUND,
-                Json(serde_json::json!(ErrorResponse {
-                    error: format!("no audit record found for action: {action_id}"),
-                })),
+                format!("no audit record found for action: {action_id}"),
             );
         }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!(ErrorResponse {
-                    error: e.to_string(),
-                })),
-            );
-        }
+        Err(e) => return replay_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
     // Verify the caller has access to this record's tenant/namespace/provider.
@@ -190,21 +195,28 @@ pub async fn replay_action(
         &record.provider,
         &record.action_type,
     ) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!(ErrorResponse {
-                error: "no grant covers this audit record".into(),
-            })),
-        );
+        return replay_error(StatusCode::FORBIDDEN, "no grant covers this audit record");
     }
+
+    if let Some(ref limiter) = state.rate_limiter
+        && limiter.config().tenants.enabled
+        && limiter.check_tenant_limit(&record.tenant).await.is_err()
+    {
+        return replay_error(StatusCode::TOO_MANY_REQUESTS, "tenant rate limit exceeded");
+    }
+
+    let Ok(_permit) = state.dispatch_semaphore.try_acquire() else {
+        return replay_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "dispatch concurrency limit exceeded",
+        );
+    };
 
     // Reconstruct the action from the audit record.
     let Some(action) = reconstruct_action(&record) else {
-        return (
+        return replay_error(
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!(ErrorResponse {
-                error: "audit record has no stored payload (privacy mode was enabled)".into(),
-            })),
+            "audit record has no stored payload (privacy mode was enabled)",
         );
     };
 
@@ -294,6 +306,20 @@ pub async fn replay_audit(
         );
     }
 
+    if state
+        .signature_verifier
+        .as_ref()
+        .is_some_and(|v| v.reject_unsigned())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!(ErrorResponse {
+                error: "cannot replay unsigned actions while signing.reject_unsigned is enabled"
+                    .into(),
+            })),
+        );
+    }
+
     let Some(ref audit) = state.audit else {
         return (
             StatusCode::NOT_FOUND,
@@ -372,6 +398,25 @@ async fn replay_single_record(
 
     let action = reconstruct_action(record)?;
     let new_action_id = action.id.to_string();
+    if let Some(ref limiter) = state.rate_limiter
+        && limiter.config().tenants.enabled
+        && limiter.check_tenant_limit(&record.tenant).await.is_err()
+    {
+        return Some(ReplayResult {
+            original_action_id: record.action_id.clone(),
+            new_action_id,
+            success: false,
+            error: Some("tenant rate limit exceeded".into()),
+        });
+    }
+    let Ok(_permit) = state.dispatch_semaphore.try_acquire() else {
+        return Some(ReplayResult {
+            original_action_id: record.action_id.clone(),
+            new_action_id,
+            success: false,
+            error: Some("dispatch concurrency limit exceeded".into()),
+        });
+    };
     let result = match state.gateway.as_ref().dispatch(action, Some(caller)).await {
         Ok(_) => ReplayResult {
             original_action_id: record.action_id.clone(),

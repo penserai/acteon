@@ -257,30 +257,48 @@ impl AuthProvider {
         username: &str,
         password_candidate: &str,
     ) -> Result<(String, u64), String> {
-        let tables = self.tables.read().await;
-        let user = tables
-            .users
-            .get(username)
-            .ok_or_else(|| "invalid credentials".to_owned())?;
+        let (user_exists, password_hash) = {
+            let tables = self.tables.read().await;
+            tables.users.get(username).map_or_else(
+                || (false, password::DUMMY_PASSWORD_HASH.to_owned()),
+                |u| (true, u.password_hash.expose_secret().to_owned()),
+            )
+        };
 
-        if !password::verify_password(user.password_hash.expose_secret(), password_candidate) {
+        // Run CPU-intensive Argon2id verification off the async worker threads
+        // without holding the auth-tables lock. Always verify against a dummy
+        // hash when the user does not exist to prevent timing-based account
+        // enumeration.
+        let candidate = password_candidate.to_owned();
+        let verified = tokio::task::spawn_blocking(move || {
+            password::verify_password(&password_hash, &candidate)
+        })
+        .await
+        .map_err(|_| "authentication failed".to_owned())?;
+
+        if !user_exists || !verified {
             return Err("invalid credentials".to_owned());
         }
 
-        let identity = CallerIdentity {
-            scope: user.scope.clone(),
-            id: username.to_owned(),
-            principal: user.principal.clone(),
-            role: user.role,
-            grants: user.grants.clone(),
-            auth_method: "jwt".to_owned(),
+        let (identity, authority_id) = {
+            let tables = self.tables.read().await;
+            let user = tables
+                .users
+                .get(username)
+                .ok_or_else(|| "invalid credentials".to_owned())?;
+
+            let identity = CallerIdentity {
+                scope: user.scope.clone(),
+                id: username.to_owned(),
+                principal: user.principal.clone(),
+                role: user.role,
+                grants: user.grants.clone(),
+                auth_method: "jwt".to_owned(),
+            };
+
+            self.bind_identity(&tables, &identity).await?;
+            (identity, user.authority_id.clone())
         };
-
-        self.bind_identity(&tables, &identity).await?;
-        let authority_id = user.authority_id.clone();
-
-        // Drop the read lock before issuing the token (which may also need state access).
-        drop(tables);
 
         self.jwt_manager
             .issue_token_with_credential(&identity, authority_id.as_deref(), &self.state_store)

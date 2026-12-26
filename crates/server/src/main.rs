@@ -475,7 +475,8 @@ where
     )
     .await;
 
-    let cleanup_handle = spawn_audit_cleanup_task(config, storage.audit_store.as_ref());
+    let effective_audit = built.gateway.audit_store();
+    let cleanup_handle = spawn_audit_cleanup_task(config, effective_audit.as_ref());
 
     // Snapshot the SSE broadcast sender before sharing the runtime.
     let bg_stream_tx = built.gateway.stream_tx().clone();
@@ -649,7 +650,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         AppRouterInputs {
             gateway: Arc::clone(&runtime.gateway),
             gateway_metrics: runtime.gateway_metrics,
-            audit_store: storage.audit_store,
+            audit_store: runtime.gateway.audit_store(),
             auth_provider: runtime.auth_provider,
             execution_runtime: runtime.execution_runtime,
             rate_limiter: storage.rate_limiter,
@@ -1020,6 +1021,7 @@ fn load_rate_limiter(
     })?;
     let rl_config: RateLimitFileConfig = toml::from_str(&rl_contents)
         .map_err(|e| format!("failed to parse rate limit config: {e}"))?;
+    rl_config.validate()?;
 
     info!(path = %rl_path.display(), "rate limiter initialized");
     Ok(Some(Arc::new(RateLimiter::new(
@@ -1081,27 +1083,28 @@ fn init_payload_encryptor(
     }
 }
 
-/// Wrap the audit store with redaction (runs first on plaintext) and encryption.
+/// Wrap the audit store with encryption (inner) and redaction (outermost,
+/// running first on plaintext before encryption).
 fn decorate_audit_store(
     audit_store: Option<Arc<dyn acteon_audit::store::AuditStore>>,
     config: &ActeonConfig,
     payload_encryptor: Option<&Arc<acteon_crypto::PayloadEncryptor>>,
 ) -> Option<Arc<dyn acteon_audit::store::AuditStore>> {
     let store = audit_store?;
-    let store = if config.audit.redact.enabled {
-        let redact_config = acteon_audit::RedactConfig::new(config.audit.redact.fields.clone())
-            .with_placeholder(&config.audit.redact.placeholder);
-        Arc::new(acteon_audit::RedactingAuditStore::new(
+    let store = if let Some(enc) = payload_encryptor {
+        Arc::new(acteon_audit::EncryptingAuditStore::new(
             store,
-            &redact_config,
+            Arc::clone(enc),
         )) as Arc<dyn acteon_audit::store::AuditStore>
     } else {
         store
     };
-    if let Some(enc) = payload_encryptor {
-        Some(Arc::new(acteon_audit::EncryptingAuditStore::new(
+    if config.audit.redact.enabled && !config.audit.redact.fields.is_empty() {
+        let redact_config = acteon_audit::RedactConfig::new(config.audit.redact.fields.clone())
+            .with_placeholder(&config.audit.redact.placeholder);
+        Some(Arc::new(acteon_audit::RedactingAuditStore::new(
             store,
-            Arc::clone(enc),
+            &redact_config,
         )) as Arc<dyn acteon_audit::store::AuditStore>)
     } else {
         Some(store)

@@ -18,6 +18,11 @@ pub struct ApiKeyEntry {
     pub grants: Vec<Grant>,
 }
 
+/// SHA-256 hex digest of the empty string; rejecting this prevents
+/// misconfigured empty API keys from authenticating every blank header.
+const EMPTY_STRING_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 /// Build an in-memory lookup from `sha256_hex(raw_key) -> ApiKeyEntry`.
 ///
 /// The config stores pre-computed SHA-256 hashes of the raw keys.
@@ -29,11 +34,24 @@ pub fn build_api_key_table(
         super::validate_tenant_context(&cfg.scope, &cfg.grants)?;
         let role = Role::from_str_loose(&cfg.role)
             .ok_or_else(|| format!("invalid role for API key '{}'", cfg.name))?;
-        if map.contains_key(cfg.key_hash.expose_secret()) {
+        let hash = cfg.key_hash.expose_secret();
+        if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(format!(
+                "invalid key_hash for API key '{}': expected 64 lowercase hex SHA-256 characters",
+                cfg.name
+            ));
+        }
+        if hash == EMPTY_STRING_SHA256 {
+            return Err(format!(
+                "invalid key_hash for API key '{}': hash of empty string is not allowed",
+                cfg.name
+            ));
+        }
+        if map.contains_key(hash) {
             return Err("duplicate API key hash".into());
         }
         map.insert(
-            cfg.key_hash.expose_secret().to_string(),
+            hash.to_string(),
             ApiKeyEntry {
                 scope: cfg.scope.clone(),
                 name: cfg.name.clone(),
@@ -87,4 +105,37 @@ pub(super) fn authenticate_api_key_bound(
     )
     .ok()?;
     Some((identity, binding))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::crypto::SecretString;
+
+    fn make_key_config(hash: &str) -> ApiKeyConfig {
+        ApiKeyConfig {
+            name: "test-key".to_owned(),
+            key_hash: SecretString::new(hash.to_owned().into()),
+            role: "operator".to_owned(),
+            scope: acteon_core::TenantContext::new("ns", "t1"),
+            authority_id: None,
+            principal: None,
+            grants: vec![Grant {
+                tenants: vec!["t1".to_owned()],
+                namespaces: vec!["ns".to_owned()],
+                providers: vec!["*".to_owned()],
+                actions: vec!["*".to_owned()],
+                agent_id: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn build_api_key_table_rejects_malformed_and_empty_hashes() {
+        assert!(build_api_key_table(&[make_key_config("short")]).is_err());
+        assert!(build_api_key_table(&[make_key_config(&"A".repeat(64))]).is_err());
+        assert!(build_api_key_table(&[make_key_config(&"g".repeat(64))]).is_err());
+        assert!(build_api_key_table(&[make_key_config(&hash_api_key(""))]).is_err());
+        assert!(build_api_key_table(&[make_key_config(&hash_api_key("valid-secret"))]).is_ok());
+    }
 }

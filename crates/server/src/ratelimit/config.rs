@@ -13,6 +13,30 @@ pub struct RateLimitFileConfig {
     pub tenants: TenantRateLimitConfig,
 }
 
+impl RateLimitFileConfig {
+    /// Validate that every configured tier uses a positive window duration.
+    pub fn validate(&self) -> Result<(), String> {
+        let check = |name: &str, tier: &RateLimitTier| {
+            if tier.window_seconds == 0 {
+                return Err(format!(
+                    "rate limit tier '{name}' must have window_seconds > 0"
+                ));
+            }
+            Ok(())
+        };
+        check("callers.default", &self.callers.default)?;
+        check("callers.anonymous", &self.callers.anonymous)?;
+        for (id, tier) in &self.callers.overrides {
+            check(&format!("callers.overrides.{id}"), tier)?;
+        }
+        check("tenants.default", &self.tenants.default)?;
+        for (id, tier) in &self.tenants.overrides {
+            check(&format!("tenants.overrides.{id}"), tier)?;
+        }
+        Ok(())
+    }
+}
+
 /// Configuration for per-caller rate limiting.
 #[derive(Debug, Default, Deserialize)]
 pub struct CallerRateLimitConfig {
@@ -80,5 +104,18 @@ fn default_tenant_tier() -> RateLimitTier {
     RateLimitTier {
         requests_per_window: 10000,
         window_seconds: 60,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rejects_zero_window_seconds() {
+        let mut cfg = RateLimitFileConfig::default();
+        assert!(cfg.validate().is_ok());
+        cfg.tenants.default.window_seconds = 0;
+        assert!(cfg.validate().is_err());
     }
 }

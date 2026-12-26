@@ -121,6 +121,7 @@ impl HashChainAuditStore {
         let mut cursor: Option<String> = None;
         let mut records_checked: u64 = 0;
         let mut previous_hash: Option<String> = None;
+        let mut previous_seq: Option<u64> = None;
         let mut first_record_id: Option<String> = None;
         let mut last_record_id: Option<String> = None;
 
@@ -137,19 +138,42 @@ impl HashChainAuditStore {
             };
 
             let page = self.inner.query(&query).await?;
-            if page.records.is_empty() {
+            if page.records.is_empty() && page.next_cursor.is_none() {
                 break;
             }
 
-            let fetched = page.records.len();
             let records = page.records;
 
             for record in &records {
-                if first_record_id.is_none() {
+                let is_first = first_record_id.is_none();
+                if is_first {
                     first_record_id = Some(record.id.clone());
+                    // When a windowed `from` query begins mid-chain, anchor
+                    // the expected predecessor hash to the first record's
+                    // recorded `previous_hash` (still requiring `None` at
+                    // genesis sequence 0 or when no `from` filter is set).
+                    if from.is_some() && record.sequence_number.is_some_and(|s| s > 0) {
+                        previous_hash.clone_from(&record.previous_hash);
+                    }
                 }
                 last_record_id = Some(record.id.clone());
                 records_checked += 1;
+
+                // Verify sequence continuity when sequence numbers are present.
+                if let (Some(prev), Some(curr)) = (previous_seq, record.sequence_number)
+                    && curr != prev.saturating_add(1)
+                {
+                    return Ok(HashChainVerification {
+                        valid: false,
+                        records_checked,
+                        first_broken_at: Some(record.id.clone()),
+                        first_record_id,
+                        last_record_id,
+                    });
+                }
+                if record.sequence_number.is_some() {
+                    previous_seq = record.sequence_number;
+                }
 
                 // Verify previous_hash linkage.
                 if record.previous_hash != previous_hash {
@@ -181,12 +205,9 @@ impl HashChainAuditStore {
             }
 
             // Drop `records` here — only `previous_hash` carries forward.
-            if fetched < usize::try_from(page_size).unwrap_or(usize::MAX) {
-                break;
-            }
-            // Resume from the cursor returned with this page. If the
-            // backend didn't supply one (older mock or a backend that
-            // can't keyset-paginate), bail out — we'd otherwise loop.
+            // Rely solely on `next_cursor` (not `fetched < page_size`) so
+            // resumable partial pages (e.g. DynamoDB page cap) are fully
+            // traversed before concluding the chain is valid.
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
                 None => break,
@@ -1271,5 +1292,91 @@ mod tests {
                 .to_string()
                 .contains("connection refused")
         );
+    }
+
+    #[tokio::test]
+    async fn verify_chain_continues_across_partial_pages_and_supports_windowed_from() {
+        /// Store that deliberately returns 1 record per page (fewer than `limit`)
+        /// with a `next_cursor` to verify `verify_chain` never exits early before
+        /// `next_cursor` is `None`.
+        struct OnePerPageAudit {
+            inner: MemoryAudit,
+        }
+
+        #[async_trait]
+        impl AuditStore for OnePerPageAudit {
+            async fn record(&self, entry: AuditRecord) -> Result<(), AuditError> {
+                self.inner.record(entry).await
+            }
+            async fn get_by_action_id(&self, id: &str) -> Result<Option<AuditRecord>, AuditError> {
+                self.inner.get_by_action_id(id).await
+            }
+            async fn get_by_id(&self, id: &str) -> Result<Option<AuditRecord>, AuditError> {
+                self.inner.get_by_id(id).await
+            }
+            async fn query(&self, query: &AuditQuery) -> Result<AuditPage, AuditError> {
+                let mut all = self.inner.raw_records();
+                all.retain(|r| {
+                    query.namespace.as_deref().is_none_or(|n| r.namespace == n)
+                        && query.tenant.as_deref().is_none_or(|t| r.tenant == t)
+                        && query.from.is_none_or(|f| r.dispatched_at >= f)
+                        && query.to.is_none_or(|to| r.dispatched_at <= to)
+                });
+                all.sort_by_key(|r| r.sequence_number);
+                if query.sort_by_sequence_desc {
+                    all.reverse();
+                }
+                let idx = query
+                    .cursor
+                    .as_deref()
+                    .and_then(|c| c.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if idx >= all.len() {
+                    return Ok(AuditPage {
+                        records: Vec::new(),
+                        total: Some(all.len() as u64),
+                        limit: query.effective_limit(),
+                        offset: 0,
+                        next_cursor: None,
+                    });
+                }
+                let next_cursor = (idx + 1 < all.len()).then(|| (idx + 1).to_string());
+                Ok(AuditPage {
+                    records: vec![all[idx].clone()],
+                    total: Some(all.len() as u64),
+                    limit: query.effective_limit(),
+                    offset: 0,
+                    next_cursor,
+                })
+            }
+            async fn cleanup_expired(&self) -> Result<u64, AuditError> {
+                Ok(0)
+            }
+        }
+
+        let inner = Arc::new(OnePerPageAudit {
+            inner: MemoryAudit::new(),
+        });
+        let chained = HashChainAuditStore::new(inner.clone() as Arc<dyn AuditStore>);
+        let t0 = chrono::Utc::now() - chrono::Duration::minutes(5);
+        for i in 0..3 {
+            let mut rec = make_record(&format!("r{i}"), "ns", "t1");
+            rec.dispatched_at = t0 + chrono::Duration::minutes(i);
+            chained.record(rec).await.unwrap();
+        }
+
+        // Full chain across 3 partial pages (1 record each < page_size 500).
+        let full = chained.verify_chain("ns", "t1", None, None).await.unwrap();
+        assert!(full.valid);
+        assert_eq!(full.records_checked, 3);
+
+        // Windowed query starting mid-chain (skips seq 1, starts at seq 2).
+        let mid = chained
+            .verify_chain("ns", "t1", Some(t0 + chrono::Duration::minutes(1)), None)
+            .await
+            .unwrap();
+        assert!(mid.valid);
+        assert_eq!(mid.records_checked, 2);
+        assert_eq!(mid.first_record_id.as_deref(), Some("r1"));
     }
 }

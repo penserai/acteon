@@ -380,6 +380,10 @@ pub(super) fn encode_source_context(
         .map(|raw| raw.map(|raw| URL_SAFE_NO_PAD.encode(raw)))
 }
 
+/// Maximum time a synchronous governed `SendMessage` waits for completion
+/// before returning the latest observed task snapshot.
+const GOVERNED_SEND_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub(super) async fn await_governed_agent_task(
     runtime: &crate::execution_authority::ExecutionAuthorityRuntime,
     namespace: &str,
@@ -389,6 +393,7 @@ pub(super) async fn await_governed_agent_task(
     proof: &AuthenticatedExecutionConfiguration,
     source: Option<&acteon_core::ExecutionContextReference>,
 ) -> Result<Task, AgentRpcFailure> {
+    let deadline = tokio::time::Instant::now() + GOVERNED_SEND_WAIT_TIMEOUT;
     loop {
         let observed = runtime
             .observe_agent_service(AgentServiceObservation {
@@ -403,7 +408,11 @@ pub(super) async fn await_governed_agent_task(
         if observed.task.status.state.is_terminal() || observed.task.status.state.is_interrupt() {
             return Ok(observed.task);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(observed.task);
+        }
+        tokio::time::sleep(Duration::from_millis(100).min(deadline - now)).await;
     }
 }
 

@@ -228,55 +228,34 @@ pub async fn reload_rules(
     axum::Extension(identity): axum::Extension<CallerIdentity>,
     body: Option<Json<ReloadRequest>>,
 ) -> impl IntoResponse {
-    if !identity.role.has_permission(Permission::RulesManage) {
+    if identity.role != crate::auth::role::Role::Admin {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!(ErrorResponse {
-                error: "insufficient permissions: rules management requires admin or operator role"
-                    .into(),
+                error: "insufficient permissions: global rules reload requires admin role".into(),
             })),
         );
     }
 
-    let dir = body.and_then(|b| b.0.directory.clone());
-
-    let Some(dir) = dir else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!(ErrorResponse {
-                error: "missing 'directory' field in request body".into(),
-            })),
-        );
-    };
-
-    let path = Path::new(&dir);
-    if !tokio::fs::metadata(path)
-        .await
-        .is_ok_and(|metadata| metadata.is_dir())
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!(ErrorResponse {
-                error: format!("directory not found: {dir}"),
-            })),
-        );
-    }
+    let requested_dir = body.and_then(|b| b.0.directory.clone());
+    let (canonical_path, display_dir) =
+        match resolve_rules_reload_dir(&state, requested_dir.as_deref()).await {
+            Ok(resolved) => resolved,
+            Err(err_resp) => return err_resp,
+        };
 
     match state
         .gateway
-        .load_rules_from_directory_async(
-            path.to_path_buf(),
-            vec![std::sync::Arc::new(YamlFrontend)],
-        )
+        .load_rules_from_directory_async(canonical_path, vec![std::sync::Arc::new(YamlFrontend)])
         .await
     {
         Ok(count) => {
-            info!(count, directory = %dir, "rules reloaded");
+            info!(count, directory = %display_dir, "rules reloaded");
             (
                 StatusCode::OK,
                 Json(serde_json::json!(ReloadResponse {
                     reloaded: count,
-                    directory: dir,
+                    directory: display_dir,
                 })),
             )
         }
@@ -287,6 +266,87 @@ pub async fn reload_rules(
             })),
         ),
     }
+}
+
+/// Resolve and confine the directory passed to `POST /v1/rules/reload`.
+///
+/// - When `[rules].directory` is configured on the server, any supplied path
+///   must canonicalize within that configured root (omitting `directory`
+///   reloads the configured root directly).
+/// - When `[rules].directory` is unset and authentication is enabled, caller-
+///   supplied arbitrary filesystem paths are rejected.
+async fn resolve_rules_reload_dir(
+    state: &AppState,
+    requested_dir: Option<&str>,
+) -> Result<(std::path::PathBuf, String), (StatusCode, Json<serde_json::Value>)> {
+    if let Some(configured_root) = state.config.rules.directory.as_deref() {
+        let canonical_root = tokio::fs::canonicalize(Path::new(configured_root))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!(ErrorResponse {
+                        error: "configured rules directory is unavailable".into(),
+                    })),
+                )
+            })?;
+        let target_str = requested_dir.unwrap_or(configured_root);
+        let canonical_target = tokio::fs::canonicalize(Path::new(target_str))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!(ErrorResponse {
+                        error: "invalid rules directory".into(),
+                    })),
+                )
+            })?;
+        if !canonical_target.starts_with(&canonical_root)
+            || !tokio::fs::metadata(&canonical_target)
+                .await
+                .is_ok_and(|m| m.is_dir())
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!(ErrorResponse {
+                    error: "directory must be within the configured rules directory".into(),
+                })),
+            ));
+        }
+        return Ok((canonical_target, target_str.to_owned()));
+    }
+
+    if state.auth.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!(ErrorResponse {
+                error: "no rules directory configured ([rules].directory is unset)".into(),
+            })),
+        ));
+    }
+
+    let Some(dir) = requested_dir else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!(ErrorResponse {
+                error: "missing 'directory' field in request body".into(),
+            })),
+        ));
+    };
+
+    let path = Path::new(dir);
+    if !tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!(ErrorResponse {
+                error: format!("directory not found: {dir}"),
+            })),
+        ));
+    }
+    Ok((path.to_path_buf(), dir.to_owned()))
 }
 
 /// `PUT /v1/rules/{name}/enabled` -- enable or disable a rule by name.
@@ -312,12 +372,11 @@ pub async fn set_rule_enabled(
     extract::Path(name): extract::Path<String>,
     Json(body): Json<SetEnabledRequest>,
 ) -> impl IntoResponse {
-    if !identity.role.has_permission(Permission::RulesManage) {
+    if identity.role != crate::auth::role::Role::Admin {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!(ErrorResponse {
-                error: "insufficient permissions: rules management requires admin or operator role"
-                    .into(),
+                error: "insufficient permissions: toggling global rules requires admin role".into(),
             })),
         );
     }

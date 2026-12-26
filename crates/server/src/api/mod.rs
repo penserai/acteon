@@ -213,9 +213,40 @@ pub fn router(state: AppState) -> Router {
 
     router
         .with_state(state)
+        // Baseline HTTP security headers (clickjacking, MIME sniffing, referrer, CSP).
+        .layer(middleware::from_fn(apply_security_headers))
         // W3C Trace Context propagation (extracts traceparent/tracestate from
         // incoming requests so OTel can link server spans to the caller's trace).
         .layer(middleware::from_fn(trace_context::propagate_trace_context))
         .layer(TraceLayer::new_for_http())
         .layer(cors)
+}
+
+/// Attach baseline HTTP security headers to every response without
+/// overwriting route-specific headers.
+async fn apply_security_headers(
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    use axum::http::header::{HeaderName, HeaderValue};
+
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(HeaderName::from_static("x-content-type-options"))
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(HeaderName::from_static("x-frame-options"))
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(HeaderName::from_static("referrer-policy"))
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(HeaderName::from_static("content-security-policy"))
+        .or_insert_with(|| {
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            )
+        });
+    response
 }
