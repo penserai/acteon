@@ -50,7 +50,7 @@ impl From<reqwest::Error> for PagerDutyError {
 impl From<PagerDutyError> for ProviderError {
     fn from(err: PagerDutyError) -> Self {
         match err {
-            PagerDutyError::Http(e) => ProviderError::Connection(e.to_string()),
+            PagerDutyError::Http(e) => ProviderError::Connection(e.without_url().to_string()),
             PagerDutyError::Api(msg) => ProviderError::ExecutionFailed(msg),
             PagerDutyError::InvalidPayload(msg) => ProviderError::Serialization(msg),
             PagerDutyError::RateLimited => ProviderError::RateLimited,

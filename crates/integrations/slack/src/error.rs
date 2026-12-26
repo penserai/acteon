@@ -46,7 +46,7 @@ impl From<reqwest::Error> for SlackError {
 impl From<SlackError> for ProviderError {
     fn from(err: SlackError) -> Self {
         match err {
-            SlackError::Http(e) => ProviderError::Connection(e.to_string()),
+            SlackError::Http(e) => ProviderError::Connection(e.without_url().to_string()),
             SlackError::Api(msg) => ProviderError::ExecutionFailed(msg),
             SlackError::Transient(msg) => ProviderError::Connection(msg),
             SlackError::InvalidPayload(msg) => ProviderError::Serialization(msg),

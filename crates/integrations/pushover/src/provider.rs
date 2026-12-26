@@ -297,7 +297,7 @@ impl Provider for PushoverProvider {
             .get(&url)
             .send()
             .await
-            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+            .map_err(|e| ProviderError::Connection(e.without_url().to_string()))?;
         debug!(status = %response.status(), "Pushover health check response");
         Ok(())
     }

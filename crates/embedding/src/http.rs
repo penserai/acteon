@@ -8,6 +8,46 @@ use crate::config::EmbeddingConfig;
 use crate::error::EmbeddingError;
 use crate::provider::EmbeddingProvider;
 
+/// Maximum bytes read from an embedding API error response (64 KiB).
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum bytes read from a successful embedding API response (16 MiB).
+const MAX_EMBEDDING_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum error-body snippet included in returned error messages.
+const MAX_ERROR_SNIPPET_BYTES: usize = 512;
+
+async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, EmbeddingError> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| EmbeddingError::HttpError(e.without_url().to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(EmbeddingError::ParseError(format!(
+                "embedding response body exceeds maximum of {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn truncate_snippet(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}...[truncated]", &s[..cut])
+}
+
 /// An embedding provider that calls an OpenAI-compatible `/v1/embeddings` API.
 pub struct HttpEmbeddingProvider {
     client: reqwest::Client,
@@ -22,6 +62,7 @@ impl HttpEmbeddingProvider {
         let client = reqwest::Client::builder()
             .use_rustls_tls()
             .timeout(Duration::from_secs(config.timeout_seconds))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| EmbeddingError::HttpError(e.to_string()))?;
 
@@ -81,23 +122,25 @@ impl EmbeddingProvider for HttpEmbeddingProvider {
                 if e.is_timeout() {
                     EmbeddingError::Timeout
                 } else {
-                    EmbeddingError::HttpError(e.to_string())
+                    EmbeddingError::HttpError(e.without_url().to_string())
                 }
             })?;
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response
-                .text()
+            let raw = read_bounded_bytes(response, MAX_ERROR_BODY_BYTES)
                 .await
-                .unwrap_or_else(|_| "failed to read body".to_owned());
-            return Err(EmbeddingError::ApiError(format!("status {status}: {body}")));
+                .unwrap_or_default();
+            let body = String::from_utf8_lossy(&raw);
+            return Err(EmbeddingError::ApiError(format!(
+                "status {status}: {}",
+                truncate_snippet(&body, MAX_ERROR_SNIPPET_BYTES)
+            )));
         }
 
-        let result: EmbeddingResponse = response
-            .json()
-            .await
-            .map_err(|e| EmbeddingError::ParseError(e.to_string()))?;
+        let raw = read_bounded_bytes(response, MAX_EMBEDDING_RESPONSE_BYTES).await?;
+        let result: EmbeddingResponse =
+            serde_json::from_slice(&raw).map_err(|e| EmbeddingError::ParseError(e.to_string()))?;
 
         result
             .data

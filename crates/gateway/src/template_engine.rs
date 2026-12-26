@@ -14,8 +14,79 @@ use crate::error::GatewayError;
 /// Maximum rendered output size per field (1 MB).
 const MAX_RENDERED_BYTES: usize = 1_024 * 1_024;
 
+/// Maximum cumulative rendered output size across all fields in a profile (4 MB).
+const MAX_TOTAL_RENDERED_BYTES: usize = 4 * 1_024 * 1_024;
+
 /// Fuel limit for `MiniJinja` template evaluation (denial-of-service protection).
 const FUEL_LIMIT: u64 = 100_000;
+
+/// Maximum recursion depth for `MiniJinja` includes, macros, and expressions.
+const MAX_RECURSION_DEPTH: usize = 64;
+
+/// Maximum number of items returned by `range(...)` inside a template.
+const MAX_RANGE_LEN: usize = 10_000;
+
+/// Bounded replacement for `MiniJinja`'s built-in `range()` function.
+///
+/// Rejects huge ranges immediately instead of letting templates spin until
+/// fuel runs out or allocate giant intermediate sequences.
+fn capped_range(
+    first: i64,
+    second: Option<i64>,
+    stride: Option<i64>,
+) -> Result<Vec<i64>, minijinja::Error> {
+    let (start, end) = match second {
+        Some(limit) => (first, limit),
+        None => (0, first),
+    };
+    let stride = stride.unwrap_or(1);
+    if stride == 0 {
+        return Err(minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            "range() step cannot be zero",
+        ));
+    }
+    let count: u128 = if stride > 0 {
+        if end <= start {
+            0
+        } else {
+            let span = i128::from(end) - i128::from(start);
+            let step_i = i128::from(stride);
+            u128::try_from((span + step_i - 1) / step_i).unwrap_or(u128::MAX)
+        }
+    } else if start <= end {
+        0
+    } else {
+        let span = i128::from(start) - i128::from(end);
+        let step_i = -i128::from(stride);
+        u128::try_from((span + step_i - 1) / step_i).unwrap_or(u128::MAX)
+    };
+
+    if count > MAX_RANGE_LEN as u128 {
+        return Err(minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            format!("range() length ({count}) exceeds maximum of {MAX_RANGE_LEN}"),
+        ));
+    }
+
+    let len = usize::try_from(count).unwrap_or(0);
+    let mut out = Vec::with_capacity(len);
+    let mut current = start;
+    for _ in 0..len {
+        out.push(current);
+        current = current.saturating_add(stride);
+    }
+    Ok(out)
+}
+
+/// Disable `namespace()` to prevent mutable cross-iteration string-doubling
+/// accumulators (`ns.s = ns.s ~ ns.s`) that bypass output-writer caps.
+fn disabled_namespace(_args: &[minijinja::Value]) -> Result<minijinja::Value, minijinja::Error> {
+    Err(minijinja::Error::new(
+        minijinja::ErrorKind::InvalidOperation,
+        "namespace() is disabled in Acteon templates for memory safety",
+    ))
+}
 
 /// A writer that aborts once a byte-count limit is exceeded.
 struct SizeLimitedWriter {
@@ -149,8 +220,14 @@ pub fn render_profile<S: ::std::hash::BuildHasher>(
     payload: &serde_json::Value,
     attachments: &[acteon_core::Attachment],
 ) -> Result<RenderResult, GatewayError> {
+    acteon_core::template::validate_profile_field_count(profile.fields.len())
+        .map_err(GatewayError::TemplateRender)?;
+
     let mut env = minijinja::Environment::new();
     env.set_fuel(Some(FUEL_LIMIT));
+    env.set_recursion_limit(MAX_RECURSION_DEPTH);
+    env.add_function("range", capped_range);
+    env.add_function("namespace", disabled_namespace);
 
     // Auto-escape HTML only for templates with .html/.htm file extensions.
     // Most Acteon templates produce API payloads (JSON, plain text) where
@@ -194,8 +271,10 @@ pub fn render_profile<S: ::std::hash::BuildHasher>(
     let ctx = build_template_context(payload, attachments);
 
     let mut rendered_fields = HashMap::new();
+    let mut remaining_total_bytes = MAX_TOTAL_RENDERED_BYTES;
 
     for (field_name, field) in &profile.fields {
+        let field_limit = MAX_RENDERED_BYTES.min(remaining_total_bytes);
         let rendered = match field {
             TemplateProfileField::Inline(literal) => {
                 // Add the inline literal as a named template so we can use
@@ -213,7 +292,7 @@ pub fn render_profile<S: ::std::hash::BuildHasher>(
                         "error loading inline field '{field_name}': {e}"
                     ))
                 })?;
-                let mut writer = SizeLimitedWriter::new(MAX_RENDERED_BYTES);
+                let mut writer = SizeLimitedWriter::new(field_limit);
                 tmpl.render_captured_to(&ctx, &mut writer).map_err(|e| {
                     GatewayError::TemplateRender(format!(
                         "error rendering inline field '{field_name}' in profile '{}': {e}",
@@ -228,7 +307,7 @@ pub fn render_profile<S: ::std::hash::BuildHasher>(
                         "failed to load template '{template_ref}': {e}"
                     ))
                 })?;
-                let mut writer = SizeLimitedWriter::new(MAX_RENDERED_BYTES);
+                let mut writer = SizeLimitedWriter::new(field_limit);
                 tmpl.render_captured_to(&ctx, &mut writer).map_err(|e| {
                     GatewayError::TemplateRender(format!(
                         "error rendering template '{template_ref}' for field '{field_name}' in profile '{}': {e}",
@@ -239,6 +318,7 @@ pub fn render_profile<S: ::std::hash::BuildHasher>(
             }
         };
 
+        remaining_total_bytes = remaining_total_bytes.saturating_sub(rendered.len());
         rendered_fields.insert(field_name.clone(), rendered);
     }
 
@@ -741,5 +821,49 @@ mod tests {
             "expected HTML escaping for .html template, got: {rendered}"
         );
         assert!(rendered.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn render_rejects_excessive_range_length() {
+        let mut fields = HashMap::new();
+        fields.insert(
+            "loop".to_string(),
+            TemplateProfileField::Inline("{% for i in range(1000000) %}x{% endfor %}".to_string()),
+        );
+        let profile = make_profile("big-range", fields);
+        let err =
+            render_profile(&profile, &HashMap::new(), &serde_json::json!({}), &[]).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"));
+    }
+
+    #[test]
+    fn render_blocks_namespace_string_doubling_bomb() {
+        let mut fields = HashMap::new();
+        fields.insert(
+            "bomb".to_string(),
+            TemplateProfileField::Inline(
+                "{% set ns = namespace(s='a') %}{% for _ in range(30) %}{% set ns.s = ns.s ~ ns.s %}{% endfor %}{{ ns.s }}"
+                    .to_string(),
+            ),
+        );
+        let profile = make_profile("ns-bomb", fields);
+        let err =
+            render_profile(&profile, &HashMap::new(), &serde_json::json!({}), &[]).unwrap_err();
+        assert!(err.to_string().contains("namespace() is disabled"));
+    }
+
+    #[test]
+    fn render_rejects_profile_exceeding_max_fields() {
+        let mut fields = HashMap::new();
+        for i in 0..=acteon_core::template::MAX_PROFILE_FIELDS {
+            fields.insert(
+                format!("f{i}"),
+                TemplateProfileField::Inline("ok".to_string()),
+            );
+        }
+        let profile = make_profile("too-many-fields", fields);
+        let err =
+            render_profile(&profile, &HashMap::new(), &serde_json::json!({}), &[]).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"));
     }
 }

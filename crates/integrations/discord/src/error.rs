@@ -46,7 +46,7 @@ impl From<reqwest::Error> for DiscordError {
 impl From<DiscordError> for ProviderError {
     fn from(err: DiscordError) -> Self {
         match err {
-            DiscordError::Http(e) => ProviderError::Connection(e.to_string()),
+            DiscordError::Http(e) => ProviderError::Connection(e.without_url().to_string()),
             DiscordError::Api(msg) => ProviderError::ExecutionFailed(msg),
             DiscordError::Transient(msg) => ProviderError::Connection(msg),
             DiscordError::InvalidPayload(msg) => ProviderError::Serialization(msg),

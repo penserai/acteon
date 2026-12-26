@@ -1,6 +1,41 @@
 use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
+
+/// Maximum compiled regex size (bytes) and DFA cache size (bytes) permitted
+/// in rule evaluation to bound compile-time memory and CPU from untrusted or
+/// complex regular expressions.
+const MAX_REGEX_SIZE_BYTES: usize = 256 * 1024;
+
+/// Maximum number of compiled regular expressions retained in the process-wide
+/// rule-engine cache.
+const MAX_REGEX_CACHE_ENTRIES: usize = 1024;
+
+static REGEX_CACHE: OnceLock<RwLock<HashMap<String, Regex>>> = OnceLock::new();
+
+/// Compile (or fetch from a bounded cache) a regular expression with explicit
+/// size and DFA limits.
+pub(crate) fn compile_bounded_regex(pattern: &str) -> Result<Regex, RuleError> {
+    let cache = REGEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read()
+        && let Some(re) = guard.get(pattern)
+    {
+        return Ok(re.clone());
+    }
+    let re = RegexBuilder::new(pattern)
+        .size_limit(MAX_REGEX_SIZE_BYTES)
+        .dfa_size_limit(MAX_REGEX_SIZE_BYTES)
+        .build()
+        .map_err(|e| RuleError::InvalidRegex(e.to_string()))?;
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= MAX_REGEX_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(pattern.to_owned(), re.clone());
+    }
+    Ok(re)
+}
 
 use crate::engine::builtins::call_builtin_at;
 use crate::engine::context::EvalContext;
@@ -263,7 +298,9 @@ pub(crate) fn eval_unary(op: UnaryOp, val: &Value) -> Result<Value, RuleError> {
     match op {
         UnaryOp::Not => Ok(Value::Bool(!val.is_truthy())),
         UnaryOp::Neg => match val {
-            Value::Int(n) => Ok(Value::Int(-n)),
+            Value::Int(n) => n.checked_neg().map(Value::Int).ok_or_else(|| {
+                RuleError::Evaluation("integer negation overflow (i64::MIN)".into())
+            }),
             Value::Float(f) => Ok(Value::Float(-f)),
             _ => Err(RuleError::TypeError(format!(
                 "cannot negate {}",
@@ -519,7 +556,7 @@ fn eval_ends_with(left: &Value, right: &Value) -> Result<Value, RuleError> {
 fn eval_matches(left: &Value, right: &Value) -> Result<Value, RuleError> {
     match (left, right) {
         (Value::String(s), Value::String(pattern)) => {
-            let re = Regex::new(pattern).map_err(|e| RuleError::InvalidRegex(e.to_string()))?;
+            let re = compile_bounded_regex(pattern)?;
             Ok(Value::Bool(re.is_match(s)))
         }
         _ => Err(RuleError::TypeError(format!(
@@ -597,6 +634,23 @@ mod arithmetic_safety_tests {
     fn modulo_of_i64_min_by_neg_one_errors_not_panics() {
         let r = eval_mod(&Value::Int(i64::MIN), &Value::Int(-1));
         assert!(matches!(r, Err(RuleError::Evaluation(_))), "got {r:?}");
+    }
+
+    #[test]
+    fn unary_neg_of_i64_min_errors_not_panics() {
+        let r = eval_unary(UnaryOp::Neg, &Value::Int(i64::MIN));
+        assert!(matches!(r, Err(RuleError::Evaluation(_))), "got {r:?}");
+    }
+
+    #[test]
+    fn oversized_regex_is_rejected_by_size_limit() {
+        // A huge bounded repetition compiles into an NFA that exceeds the
+        // 256 KiB size limit.
+        let r = eval_matches(
+            &Value::String("a".into()),
+            &Value::String("a{50000}".into()),
+        );
+        assert!(matches!(r, Err(RuleError::InvalidRegex(_))), "got {r:?}");
     }
 
     #[test]

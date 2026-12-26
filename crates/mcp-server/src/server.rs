@@ -1,5 +1,7 @@
 //! MCP server handler for Acteon.
 
+use std::path::PathBuf;
+
 use acteon_ops::OpsClient;
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -22,6 +24,7 @@ use crate::resources;
 #[derive(Clone)]
 pub struct ActeonMcpServer {
     pub(crate) ops: OpsClient,
+    pub(crate) fixtures_dir: Option<PathBuf>,
     tool_router: ToolRouter<Self>,
     prompt_router: PromptRouter<Self>,
 }
@@ -33,9 +36,17 @@ impl ActeonMcpServer {
         let prompt_router = Self::create_prompt_router();
         Self {
             ops,
+            fixtures_dir: None,
             tool_router,
             prompt_router,
         }
+    }
+
+    /// Confine `test_rules` fixture file reads to `dir`.
+    #[must_use]
+    pub fn with_fixtures_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.fixtures_dir = dir;
+        self
     }
 }
 

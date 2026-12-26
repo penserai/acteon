@@ -100,7 +100,7 @@ impl Provider for TeamsProvider {
         )
         .send()
         .await
-        .map_err(TeamsError::Http)?;
+        .map_err(TeamsError::from)?;
 
         let status = response.status();
 
@@ -153,7 +153,7 @@ impl Provider for TeamsProvider {
             .json(&serde_json::json!({ "text": "health check" }))
             .send()
             .await
-            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+            .map_err(|e| ProviderError::Connection(e.without_url().to_string()))?;
 
         let status = response.status();
 

@@ -220,7 +220,7 @@ impl Provider for PagerDutyProvider {
             .json(&serde_json::json!({}))
             .send()
             .await
-            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+            .map_err(|e| ProviderError::Connection(e.without_url().to_string()))?;
 
         debug!(status = %response.status(), "PagerDuty health check response");
 

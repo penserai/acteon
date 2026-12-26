@@ -46,7 +46,7 @@ impl From<reqwest::Error> for TwilioError {
 impl From<TwilioError> for ProviderError {
     fn from(err: TwilioError) -> Self {
         match err {
-            TwilioError::Http(e) => ProviderError::Connection(e.to_string()),
+            TwilioError::Http(e) => ProviderError::Connection(e.without_url().to_string()),
             TwilioError::Api(msg) => ProviderError::ExecutionFailed(msg),
             TwilioError::Transient(msg) => ProviderError::Connection(msg),
             TwilioError::InvalidPayload(msg) => ProviderError::Serialization(msg),

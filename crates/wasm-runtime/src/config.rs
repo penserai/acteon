@@ -119,9 +119,9 @@ impl WasmPluginConfig {
             ));
         }
         if self.name.len() > 128 {
+            let preview: String = self.name.chars().take(32).collect();
             return Err(WasmError::InvalidConfig(format!(
-                "plugin name '{}...' exceeds 128 characters",
-                &self.name[..32]
+                "plugin name '{preview}...' exceeds 128 characters"
             )));
         }
         if !self
@@ -316,6 +316,15 @@ mod tests {
     #[test]
     fn validate_name_too_long() {
         let long_name = "a".repeat(200);
+        let config = WasmPluginConfig::new(long_name);
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("exceeds 128 characters"));
+    }
+
+    #[test]
+    fn validate_multibyte_name_too_long_does_not_panic() {
+        // Multi-byte UTF-8 where byte index 32 falls inside a character ('€' is 3 bytes).
+        let long_name = "€".repeat(60);
         let config = WasmPluginConfig::new(long_name);
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("exceeds 128 characters"));

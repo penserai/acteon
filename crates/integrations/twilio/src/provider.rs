@@ -186,7 +186,7 @@ impl Provider for TwilioProvider {
             .basic_auth(&self.config.account_sid, Some(&self.config.auth_token))
             .send()
             .await
-            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+            .map_err(|e| ProviderError::Connection(e.without_url().to_string()))?;
 
         let status = response.status();
 

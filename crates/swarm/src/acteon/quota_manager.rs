@@ -1,5 +1,16 @@
+use std::time::Duration;
+
 use crate::config::SwarmConfig;
 use crate::error::SwarmError;
+
+fn build_acteon_http_client() -> Result<reqwest::Client, SwarmError> {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| SwarmError::Acteon(format!("failed to build HTTP client: {e}")))
+}
 
 /// Create a per-run quota in Acteon.
 ///
@@ -10,7 +21,7 @@ pub async fn create_run_quota(
     run_id: &str,
     estimated_actions: u64,
 ) -> Result<String, SwarmError> {
-    let client = reqwest::Client::new();
+    let client = build_acteon_http_client()?;
     let quota_id = format!("swarm-{run_id}");
 
     // 50% buffer over estimated actions.
@@ -38,7 +49,7 @@ pub async fn create_run_quota(
     let resp = req
         .send()
         .await
-        .map_err(|e| SwarmError::Acteon(format!("failed to create quota: {e}")))?;
+        .map_err(|e| SwarmError::Acteon(format!("failed to create quota: {}", e.without_url())))?;
 
     if resp.status().is_success() {
         tracing::info!(quota_id = %quota_id, max_actions, "created run quota");
@@ -54,7 +65,7 @@ pub async fn create_run_quota(
 
 /// Delete a per-run quota from Acteon.
 pub async fn delete_run_quota(config: &SwarmConfig, quota_id: &str) -> Result<(), SwarmError> {
-    let client = reqwest::Client::new();
+    let client = build_acteon_http_client()?;
     let url = format!("{}/v1/quotas/{quota_id}", config.acteon.endpoint);
 
     let mut req = client.delete(&url);
@@ -65,7 +76,7 @@ pub async fn delete_run_quota(config: &SwarmConfig, quota_id: &str) -> Result<()
     let resp = req
         .send()
         .await
-        .map_err(|e| SwarmError::Acteon(format!("failed to delete quota: {e}")))?;
+        .map_err(|e| SwarmError::Acteon(format!("failed to delete quota: {}", e.without_url())))?;
 
     if resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND {
         tracing::info!(quota_id = %quota_id, "deleted run quota");
@@ -99,7 +110,7 @@ pub async fn delete_run_quota(config: &SwarmConfig, quota_id: &str) -> Result<()
 /// Returns an error if Acteon is unreachable or rejects the create/update, so
 /// the CLI surfaces a non-zero exit rather than silently appearing to succeed.
 pub async fn block_run(config: &SwarmConfig, run_id: &str) -> Result<(), SwarmError> {
-    let client = reqwest::Client::new();
+    let client = build_acteon_http_client()?;
     let quota_id = format!("swarm-{run_id}");
     let tenant = format!("swarm-{run_id}");
     let api_key = config.acteon.api_key.as_deref();
@@ -121,10 +132,12 @@ pub async fn block_run(config: &SwarmConfig, run_id: &str) -> Result<(), SwarmEr
     if let Some(key) = api_key {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| SwarmError::Acteon(format!("cancel: failed to reach Acteon: {e}")))?;
+    let resp = req.send().await.map_err(|e| {
+        SwarmError::Acteon(format!(
+            "cancel: failed to reach Acteon: {}",
+            e.without_url()
+        ))
+    })?;
     let status = resp.status();
     if !status.is_success() && status != reqwest::StatusCode::CONFLICT {
         let body = resp.text().await.unwrap_or_default();
@@ -141,10 +154,12 @@ pub async fn block_run(config: &SwarmConfig, run_id: &str) -> Result<(), SwarmEr
     if let Some(key) = api_key {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| SwarmError::Acteon(format!("cancel: failed to reach Acteon: {e}")))?;
+    let resp = req.send().await.map_err(|e| {
+        SwarmError::Acteon(format!(
+            "cancel: failed to reach Acteon: {}",
+            e.without_url()
+        ))
+    })?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();

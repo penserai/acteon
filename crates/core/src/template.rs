@@ -9,6 +9,12 @@ const MAX_NAME_LEN: usize = 128;
 /// Maximum size of template content in bytes (512 KB).
 const MAX_CONTENT_BYTES: usize = 512 * 1024;
 
+/// Maximum number of fields allowed in a [`TemplateProfile`].
+///
+/// Prevents profile-level memory amplification (many fields each producing up
+/// to the per-field render cap).
+pub const MAX_PROFILE_FIELDS: usize = 64;
+
 /// A reusable `MiniJinja` template stored in the system.
 ///
 /// Templates contain raw Jinja2-compatible text that is rendered at dispatch
@@ -118,6 +124,16 @@ pub fn validate_template_content(content: &str) -> Result<(), String> {
     if content.len() > MAX_CONTENT_BYTES {
         return Err(format!(
             "template content exceeds maximum size of {MAX_CONTENT_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the number of fields in a [`TemplateProfile`].
+pub fn validate_profile_field_count(count: usize) -> Result<(), String> {
+    if count > MAX_PROFILE_FIELDS {
+        return Err(format!(
+            "template profile exceeds maximum of {MAX_PROFILE_FIELDS} fields (got {count})"
         ));
     }
     Ok(())

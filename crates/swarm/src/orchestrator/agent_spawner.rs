@@ -519,7 +519,8 @@ enum BridgeKind {
 /// Find the Agent SDK bridge script.
 ///
 /// Search order: Python (`agent-bridge.py`) > Node.js (`agent-bridge.mjs`).
-/// Looks next to the binary, then in `bridge/` relative to CWD.
+/// Only looks next to the current binary (never relative to CWD) so untrusted
+/// files in a working directory cannot hijack agent bridge execution.
 fn find_agent_bridge() -> Option<BridgeKind> {
     let candidates = [
         (
@@ -532,19 +533,13 @@ fn find_agent_bridge() -> Option<BridgeKind> {
         ),
     ];
 
-    for (filename, make) in &candidates {
-        // Check next to the current binary.
-        if let Ok(exe) = std::env::current_exe() {
-            let path = exe.parent().unwrap_or(Path::new(".")).join(filename);
-            if path.exists() {
-                return Some(make(path));
-            }
-        }
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
 
-        // Check relative to CWD.
-        let local = PathBuf::from(format!("bridge/{filename}"));
-        if local.exists() {
-            return Some(make(local));
+    for (filename, make) in &candidates {
+        let path = exe_dir.join(filename);
+        if path.is_file() {
+            return Some(make(path));
         }
     }
 

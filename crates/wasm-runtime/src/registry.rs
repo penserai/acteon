@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use tracing::{debug, info, warn};
 use wasmtime::{Engine, Module};
@@ -8,6 +10,21 @@ use wasmtime::{Engine, Module};
 use crate::config::{MAX_TRACKED_PLUGINS, WasmPluginConfig, WasmRuntimeConfig};
 use crate::error::WasmError;
 use crate::runtime::{WasmInvocationResult, WasmPluginRuntime};
+
+/// Maximum size of a `.wasm` module binary accepted for compilation (16 MB).
+///
+/// Caps compile-time memory and CPU spent in Cranelift when parsing untrusted
+/// binaries.
+const MAX_WASM_BINARY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Interval at which the Wasmtime epoch counter is incremented (10 ms).
+const EPOCH_TICK_MS: u64 = 10;
+
+/// Maximum number of linear memories a single plugin instance may create.
+const MAX_MEMORIES_PER_STORE: usize = 1;
+
+/// Maximum number of tables a single plugin instance may create.
+const MAX_TABLES_PER_STORE: usize = 2;
 
 /// Maximum size of serialized JSON input passed to a plugin (1 MB).
 ///
@@ -70,6 +87,13 @@ pub struct WasmPluginRegistry {
     engine: Engine,
     plugins: parking_lot::RwLock<HashMap<String, LoadedPlugin>>,
     runtime_config: WasmRuntimeConfig,
+    stop_epoch_ticker: Arc<AtomicBool>,
+}
+
+impl Drop for WasmPluginRegistry {
+    fn drop(&mut self) {
+        self.stop_epoch_ticker.store(true, Ordering::Relaxed);
+    }
 }
 
 impl std::fmt::Debug for WasmPluginRegistry {
@@ -93,8 +117,13 @@ impl WasmPluginRegistry {
 
         let mut wasmtime_config = wasmtime::Config::new();
 
-        // Enable fuel-based instruction metering for CPU bounding.
+        // Enable fuel-based instruction metering AND wall-clock epoch
+        // interruption for defense-in-depth CPU bounding.
         wasmtime_config.consume_fuel(true);
+        wasmtime_config.epoch_interruption(true);
+        // Disallow multi-memory modules so a plugin cannot bypass single-memory
+        // limits by declaring multiple linear memories.
+        wasmtime_config.wasm_multi_memory(false);
 
         // The Wasmtime threads feature is disabled at compile time so plugins
         // cannot spawn shared-memory threads that escape metering.
@@ -102,10 +131,29 @@ impl WasmPluginRegistry {
         let engine = Engine::new(&wasmtime_config)
             .map_err(|e| WasmError::Compilation(format!("failed to create WASM engine: {e}")))?;
 
+        // Background ticker increments the engine epoch every EPOCH_TICK_MS
+        // until the registry is dropped.
+        let stop_epoch_ticker = Arc::new(AtomicBool::new(false));
+        let ticker_stop = Arc::clone(&stop_epoch_ticker);
+        let ticker_engine = engine.clone();
+        std::thread::Builder::new()
+            .name("acteon-wasm-epoch".into())
+            .spawn(move || {
+                let interval = Duration::from_millis(EPOCH_TICK_MS);
+                while !ticker_stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(interval);
+                    ticker_engine.increment_epoch();
+                }
+            })
+            .map_err(|e| {
+                WasmError::Compilation(format!("failed to spawn WASM epoch ticker thread: {e}"))
+            })?;
+
         Ok(Self {
             engine,
             plugins: parking_lot::RwLock::new(HashMap::new()),
             runtime_config,
+            stop_epoch_ticker,
         })
     }
 
@@ -133,6 +181,13 @@ impl WasmPluginRegistry {
                 config.name
             )));
         }
+        if wasm_bytes.len() > MAX_WASM_BINARY_BYTES {
+            return Err(WasmError::Compilation(format!(
+                "plugin '{}': WASM binary ({} bytes) exceeds maximum of {MAX_WASM_BINARY_BYTES} bytes",
+                config.name,
+                wasm_bytes.len()
+            )));
+        }
 
         // Wasmtime's Module::new validates the WASM binary structure.
         // Malformed or malicious modules will be rejected here.
@@ -144,19 +199,22 @@ impl WasmPluginRegistry {
             ))
         })?;
 
-        // Reject modules that import host functions. WASM plugins must be
-        // self-contained pure computation. Imports indicate the module
-        // expects WASI or custom host functions, which we do not provide.
-        for import in module.imports() {
-            if import.ty().func().is_some() {
-                return Err(WasmError::Compilation(format!(
-                    "plugin '{}' imports host function '{}::{}'. \
-                     Acteon WASM plugins must be self-contained with no host imports.",
-                    config.name,
-                    import.module(),
-                    import.name(),
-                )));
-            }
+        // Reject modules that import ANY host entity (functions, memories,
+        // tables, globals, or tags). WASM plugins must be self-contained
+        // pure computation.
+        if let Some(import) = module.imports().next() {
+            let kind = if import.ty().func().is_some() {
+                "function"
+            } else {
+                "entity"
+            };
+            return Err(WasmError::Compilation(format!(
+                "plugin '{}' imports host {kind} '{}::{}'. \
+                 Acteon WASM plugins must be self-contained with no host imports.",
+                config.name,
+                import.module(),
+                import.name(),
+            )));
         }
 
         info!(plugin = %config.name, "registered WASM plugin");
@@ -168,6 +226,21 @@ impl WasmPluginRegistry {
 
     /// Register a plugin from a `.wasm` file on disk.
     pub fn register_file(&self, config: WasmPluginConfig, path: &Path) -> Result<(), WasmError> {
+        let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(WasmError::Compilation(format!(
+                "plugin '{}': '{}' is not a regular file",
+                config.name,
+                path.display()
+            )));
+        }
+        if meta.len() > MAX_WASM_BINARY_BYTES as u64 {
+            return Err(WasmError::Compilation(format!(
+                "plugin '{}': WASM file ({} bytes) exceeds maximum of {MAX_WASM_BINARY_BYTES} bytes",
+                config.name,
+                meta.len()
+            )));
+        }
         let wasm_bytes = std::fs::read(path)?;
         self.register_bytes(config, &wasm_bytes)
     }
@@ -215,6 +288,12 @@ impl WasmPluginRegistry {
         let entries = std::fs::read_dir(path)?;
         for entry in entries {
             let entry = entry?;
+            // Skip symlinks and non-regular files so a symlink inside the
+            // plugin directory cannot cause loading files from outside it.
+            let file_type = entry.file_type()?;
+            if !file_type.is_file() {
+                continue;
+            }
             let file_path = entry.path();
             if file_path.extension().and_then(|e| e.to_str()) == Some("wasm") {
                 let name = file_path
@@ -399,12 +478,17 @@ impl WasmPluginRegistry {
         let memory_limit = config.memory_limit_bytes;
         let store_data = MemoryLimiter {
             max_memory_bytes: usize::try_from(memory_limit).unwrap_or(usize::MAX),
+            allocated_memory_bytes: 0,
             max_table_elements: MAX_TABLE_ELEMENTS,
+            allocated_table_elements: 0,
         };
         let mut store = wasmtime::Store::new(&self.engine, store_data);
         store
             .set_fuel(fuel)
             .map_err(|e| WasmError::Invocation(format!("failed to set fuel: {e}")))?;
+        let epoch_ticks = config.timeout_ms.div_ceil(EPOCH_TICK_MS).max(1);
+        store.set_epoch_deadline(epoch_ticks);
+        store.epoch_deadline_trap();
         store.limiter(|data| data as &mut dyn wasmtime::ResourceLimiter);
 
         let instance = wasmtime::Instance::new(&mut store, &module, &[]).map_err(|e| {
@@ -431,7 +515,9 @@ impl WasmPluginRegistry {
                 ))
             })?;
         let result_code = func.call(&mut store, (input_ptr, input_len)).map_err(|e| {
-            if store.get_fuel().ok() == Some(0) {
+            let is_timeout = store.get_fuel().ok() == Some(0)
+                || e.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt);
+            if is_timeout {
                 WasmError::Timeout(config.timeout_ms)
             } else {
                 WasmError::Invocation(format!(
@@ -454,30 +540,56 @@ impl WasmPluginRegistry {
     }
 }
 
-/// Resource limiter for `Wasmtime` stores that enforces both linear memory
-/// and table growth bounds.
+/// Resource limiter for `Wasmtime` stores that enforces cumulative linear
+/// memory and table growth bounds as well as instance memory/table counts.
 struct MemoryLimiter {
     max_memory_bytes: usize,
+    allocated_memory_bytes: usize,
     max_table_elements: usize,
+    allocated_table_elements: usize,
 }
 
 impl wasmtime::ResourceLimiter for MemoryLimiter {
     fn memory_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        Ok(desired <= self.max_memory_bytes)
+        let delta = desired.saturating_sub(current);
+        let Some(new_total) = self.allocated_memory_bytes.checked_add(delta) else {
+            return Ok(false);
+        };
+        if new_total > self.max_memory_bytes {
+            return Ok(false);
+        }
+        self.allocated_memory_bytes = new_total;
+        Ok(true)
     }
 
     fn table_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        Ok(desired <= self.max_table_elements)
+        let delta = desired.saturating_sub(current);
+        let Some(new_total) = self.allocated_table_elements.checked_add(delta) else {
+            return Ok(false);
+        };
+        if new_total > self.max_table_elements {
+            return Ok(false);
+        }
+        self.allocated_table_elements = new_total;
+        Ok(true)
+    }
+
+    fn memories(&self) -> usize {
+        MAX_MEMORIES_PER_STORE
+    }
+
+    fn tables(&self) -> usize {
+        MAX_TABLES_PER_STORE
     }
 }
 
@@ -796,26 +908,34 @@ mod tests {
     fn memory_limiter_rejects_excessive_growth() {
         let mut limiter = MemoryLimiter {
             max_memory_bytes: 1024,
+            allocated_memory_bytes: 0,
             max_table_elements: 100,
+            allocated_table_elements: 0,
         };
 
         // Within limit: ok
         assert!(wasmtime::ResourceLimiter::memory_growing(&mut limiter, 0, 512, None).unwrap());
-        // Exceeds limit: rejected
-        assert!(!wasmtime::ResourceLimiter::memory_growing(&mut limiter, 0, 2048, None).unwrap());
+        // Cumulative second memory exceeding remaining 512 bytes: rejected
+        assert!(!wasmtime::ResourceLimiter::memory_growing(&mut limiter, 0, 600, None).unwrap());
+        // Single growth exceeding total limit: rejected
+        assert!(!wasmtime::ResourceLimiter::memory_growing(&mut limiter, 512, 2048, None).unwrap());
     }
 
     #[test]
     fn table_limiter_rejects_excessive_growth() {
         let mut limiter = MemoryLimiter {
             max_memory_bytes: 1024,
+            allocated_memory_bytes: 0,
             max_table_elements: 100,
+            allocated_table_elements: 0,
         };
 
         // Within limit: ok
         assert!(wasmtime::ResourceLimiter::table_growing(&mut limiter, 0, 50, None).unwrap());
+        // Cumulative second table exceeding remaining 50 elements: rejected
+        assert!(!wasmtime::ResourceLimiter::table_growing(&mut limiter, 0, 60, None).unwrap());
         // Exceeds limit: rejected
-        assert!(!wasmtime::ResourceLimiter::table_growing(&mut limiter, 0, 200, None).unwrap());
+        assert!(!wasmtime::ResourceLimiter::table_growing(&mut limiter, 50, 200, None).unwrap());
     }
 
     #[test]
@@ -1098,5 +1218,48 @@ mod tests {
         let registry = WasmPluginRegistry::new(config).unwrap();
         let loaded = registry.load_plugin_dir().unwrap();
         assert_eq!(loaded, 0);
+    }
+
+    #[test]
+    fn reject_non_function_imports() {
+        let wat = r#"(module
+            (import "env" "shared_mem" (memory 1))
+            (func (export "evaluate") (param i32 i32) (result i32)
+                i32.const 1
+            )
+        )"#;
+        let bytes = wat::parse_str(wat).unwrap();
+        let registry = WasmPluginRegistry::new(test_config()).unwrap();
+        let err = registry
+            .register_bytes(WasmPluginConfig::new("mem-import"), &bytes)
+            .unwrap_err();
+        assert!(err.to_string().contains("imports host entity"));
+    }
+
+    #[test]
+    fn reject_multi_memory_module() {
+        let wat = r#"(module
+            (memory (export "memory") 1)
+            (memory 1)
+            (func (export "evaluate") (param i32 i32) (result i32)
+                i32.const 1
+            )
+        )"#;
+        let bytes = wat::parse_str(wat).unwrap();
+        let registry = WasmPluginRegistry::new(test_config()).unwrap();
+        let err = registry
+            .register_bytes(WasmPluginConfig::new("multi-mem"), &bytes)
+            .unwrap_err();
+        assert!(matches!(err, WasmError::Compilation(_)));
+    }
+
+    #[test]
+    fn reject_oversized_wasm_binary() {
+        let registry = WasmPluginRegistry::new(test_config()).unwrap();
+        let oversized = vec![0u8; MAX_WASM_BINARY_BYTES + 1];
+        let err = registry
+            .register_bytes(WasmPluginConfig::new("huge"), &oversized)
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"));
     }
 }

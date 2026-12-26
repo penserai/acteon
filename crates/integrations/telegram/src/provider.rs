@@ -317,7 +317,7 @@ impl Provider for TelegramProvider {
             .get(&url)
             .send()
             .await
-            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+            .map_err(|e| ProviderError::Connection(e.without_url().to_string()))?;
         let status = response.status();
         debug!(%status, "Telegram health check response");
 
@@ -341,7 +341,10 @@ impl Provider for TelegramProvider {
         }
 
         let body: TelegramApiResponse = response.json().await.map_err(|e| {
-            ProviderError::Connection(format!("failed to parse Telegram getMe response: {e}"))
+            ProviderError::Connection(format!(
+                "failed to parse Telegram getMe response: {}",
+                e.without_url()
+            ))
         })?;
         if !body.ok {
             return Err(ProviderError::Configuration(format!(

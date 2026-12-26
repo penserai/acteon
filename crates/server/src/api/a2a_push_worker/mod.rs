@@ -800,7 +800,8 @@ impl Shared {
             .await?;
         let resp = request.send().await.map_err(|e| {
             // Network / timeout / serialization — treat as transient.
-            DeliveryError::Transient(e.to_string())
+            // Strip URL so query-string secrets/tokens never reach the DLQ or logs.
+            DeliveryError::Transient(e.without_url().to_string())
         })?;
         let status = resp.status();
         if status.is_success() {

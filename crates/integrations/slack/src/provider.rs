@@ -242,7 +242,7 @@ impl Provider for SlackProvider {
             .bearer_auth(&self.config.token)
             .send()
             .await
-            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+            .map_err(|e| ProviderError::Connection(e.without_url().to_string()))?;
 
         let status = response.status();
 
@@ -259,7 +259,10 @@ impl Provider for SlackProvider {
         }
 
         let auth_response: SlackAuthTestResponse = response.json().await.map_err(|e| {
-            ProviderError::Connection(format!("failed to parse auth.test response: {e}"))
+            ProviderError::Connection(format!(
+                "failed to parse auth.test response: {}",
+                e.without_url()
+            ))
         })?;
 
         if !auth_response.ok {

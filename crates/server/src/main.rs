@@ -612,7 +612,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => Ok(reqwest::Client::builder().use_rustls_tls()),
         }
     };
-    let shared_http_client = http_builder()?.build()?;
+    let shared_http_client = http_builder()?
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()?;
 
     let mut storage = init_storage_and_security(&config, &cli.config, &shared_http_client).await?;
     let built = build_configured_gateway(

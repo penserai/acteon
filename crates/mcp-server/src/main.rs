@@ -3,6 +3,8 @@
 //! Exposes the Acteon action gateway to LLM agents via the
 //! Model Context Protocol (MCP). Runs over `stdio` transport.
 
+use std::path::PathBuf;
+
 use acteon_ops::{OpsClient, OpsConfig};
 use clap::Parser;
 use rmcp::{ServiceExt, transport::stdio};
@@ -27,6 +29,11 @@ struct Args {
     /// API key for authentication.
     #[arg(long, env = "ACTEON_API_KEY")]
     api_key: Option<String>,
+
+    /// Optional directory confining `test_rules` fixture reads.
+    /// When set, `test_rules` rejects any fixture path outside this directory.
+    #[arg(long, env = "ACTEON_MCP_FIXTURES_DIR")]
+    fixtures_dir: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -51,7 +58,10 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(endpoint = %args.endpoint, "starting Acteon MCP server");
 
-    let service = ActeonMcpServer::new(ops).serve(stdio()).await?;
+    let service = ActeonMcpServer::new(ops)
+        .with_fixtures_dir(args.fixtures_dir)
+        .serve(stdio())
+        .await?;
 
     service.waiting().await?;
 

@@ -68,7 +68,7 @@ impl From<reqwest::Error> for VictorOpsError {
 impl From<VictorOpsError> for ProviderError {
     fn from(err: VictorOpsError) -> Self {
         match err {
-            VictorOpsError::Http(e) => ProviderError::Connection(e.to_string()),
+            VictorOpsError::Http(e) => ProviderError::Connection(e.without_url().to_string()),
             VictorOpsError::Api(msg) => ProviderError::ExecutionFailed(msg),
             VictorOpsError::Transient(msg) => ProviderError::Connection(msg),
             VictorOpsError::InvalidPayload(msg) => ProviderError::Serialization(msg),

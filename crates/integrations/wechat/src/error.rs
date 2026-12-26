@@ -80,7 +80,7 @@ impl From<reqwest::Error> for WeChatError {
 impl From<WeChatError> for ProviderError {
     fn from(err: WeChatError) -> Self {
         match err {
-            WeChatError::Http(e) => ProviderError::Connection(e.to_string()),
+            WeChatError::Http(e) => ProviderError::Connection(e.without_url().to_string()),
             WeChatError::Api(msg) => ProviderError::ExecutionFailed(msg),
             WeChatError::Transient(msg) => ProviderError::Connection(msg),
             WeChatError::InvalidPayload(msg) => ProviderError::Serialization(msg),
