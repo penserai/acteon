@@ -303,8 +303,9 @@ fn error_response(status: StatusCode, message: &str) -> axum::response::Response
 /// Compile without rendering: validation must not evaluate expressions or loops,
 /// and unknown variables at this stage do not conceal actual syntax errors.
 pub(crate) fn validate_template_syntax(content: &str) -> Result<(), String> {
-    minijinja::Environment::new()
-        .template_from_str(content)
+    let mut env = minijinja::Environment::new();
+    env.set_recursion_limit(64);
+    env.template_from_str(content)
         .map(|_| ())
         .map_err(|error| format!("template syntax error: {error}"))
 }
@@ -312,6 +313,7 @@ pub(crate) fn validate_template_syntax(content: &str) -> Result<(), String> {
 pub(crate) fn validate_profile_fields(
     fields: &HashMap<String, TemplateProfileField>,
 ) -> Result<(), String> {
+    acteon_core::template::validate_profile_field_count(fields.len())?;
     for field in fields.values() {
         match field {
             TemplateProfileField::Inline(content) => {

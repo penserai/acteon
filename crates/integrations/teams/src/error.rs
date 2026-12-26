@@ -42,7 +42,7 @@ impl From<reqwest::Error> for TeamsError {
 impl From<TeamsError> for ProviderError {
     fn from(err: TeamsError) -> Self {
         match err {
-            TeamsError::Http(e) => ProviderError::Connection(e.to_string()),
+            TeamsError::Http(e) => ProviderError::Connection(e.without_url().to_string()),
             TeamsError::Api(msg) => ProviderError::ExecutionFailed(msg),
             TeamsError::InvalidPayload(msg) => ProviderError::Serialization(msg),
             TeamsError::RateLimited => ProviderError::RateLimited,

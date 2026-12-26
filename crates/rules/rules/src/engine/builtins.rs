@@ -1,7 +1,6 @@
 //! Built-in functions available in rule expressions.
 
 use chrono::Utc;
-use regex::Regex;
 
 use crate::engine::value::Value;
 use crate::error::RuleError;
@@ -135,7 +134,7 @@ fn builtin_matches(args: &[Value]) -> Result<Value, RuleError> {
     expect_args("matches", args, 2)?;
     match (&args[0], &args[1]) {
         (Value::String(s), Value::String(pattern)) => {
-            let re = Regex::new(pattern).map_err(|e| RuleError::InvalidRegex(e.to_string()))?;
+            let re = crate::engine::eval::compile_bounded_regex(pattern)?;
             Ok(Value::Bool(re.is_match(s)))
         }
         (a, b) => Err(RuleError::TypeError(format!(
@@ -199,7 +198,10 @@ fn builtin_format(args: &[Value]) -> Result<Value, RuleError> {
 fn builtin_abs(args: &[Value]) -> Result<Value, RuleError> {
     expect_args("abs", args, 1)?;
     match &args[0] {
-        Value::Int(n) => Ok(Value::Int(n.abs())),
+        Value::Int(n) => n
+            .checked_abs()
+            .map(Value::Int)
+            .ok_or_else(|| RuleError::Evaluation("integer abs overflow (i64::MIN)".into())),
         Value::Float(f) => Ok(Value::Float(f.abs())),
         other => Err(RuleError::TypeError(format!(
             "abs() expects number, got {}",

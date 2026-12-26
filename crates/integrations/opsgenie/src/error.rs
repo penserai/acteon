@@ -54,7 +54,7 @@ impl From<reqwest::Error> for OpsGenieError {
 impl From<OpsGenieError> for ProviderError {
     fn from(err: OpsGenieError) -> Self {
         match err {
-            OpsGenieError::Http(e) => ProviderError::Connection(e.to_string()),
+            OpsGenieError::Http(e) => ProviderError::Connection(e.without_url().to_string()),
             OpsGenieError::Api(msg) => ProviderError::ExecutionFailed(msg),
             OpsGenieError::Transient(msg) => ProviderError::Connection(msg),
             OpsGenieError::InvalidPayload(msg) => ProviderError::Serialization(msg),

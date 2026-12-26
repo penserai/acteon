@@ -122,6 +122,7 @@ pub async fn dispatch_to_acteon(
     let client = reqwest::Client::builder()
         .use_rustls_tls()
         .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let url = format!("{acteon_url}/v1/dispatch");
     let mut req = client.post(&url).json(&body);
@@ -134,7 +135,10 @@ pub async fn dispatch_to_acteon(
         Ok(r) => r,
         Err(e) => {
             // Fail closed: if Acteon is unreachable, block.
-            eprintln!("Acteon gateway unreachable at {acteon_url}: {e}");
+            eprintln!(
+                "Acteon gateway unreachable at {acteon_url}: {}",
+                e.without_url()
+            );
             return Ok(false);
         }
     };

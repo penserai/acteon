@@ -44,7 +44,7 @@ impl From<WebhookError> for ProviderError {
                 if e.is_timeout() {
                     ProviderError::Timeout(std::time::Duration::from_secs(0))
                 } else {
-                    ProviderError::Connection(e.to_string())
+                    ProviderError::Connection(e.without_url().to_string())
                 }
             }
             WebhookError::UnexpectedStatus { status, body } => {

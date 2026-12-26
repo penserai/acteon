@@ -162,7 +162,7 @@ impl Provider for DiscordProvider {
         let response = acteon_provider::inject_trace_context(self.client.post(&url).json(&request))
             .send()
             .await
-            .map_err(DiscordError::Http)?;
+            .map_err(DiscordError::from)?;
 
         self.interpret_response(response, 0).await
     }
@@ -209,7 +209,7 @@ impl Provider for DiscordProvider {
             .multipart(form)
             .send()
             .await
-            .map_err(DiscordError::Http)?;
+            .map_err(DiscordError::from)?;
 
         let attachment_count = ctx.attachments.len();
         let result = self.interpret_response(response, attachment_count).await;
@@ -231,7 +231,7 @@ impl Provider for DiscordProvider {
             .get(&self.config.webhook_url)
             .send()
             .await
-            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+            .map_err(|e| ProviderError::Connection(e.without_url().to_string()))?;
 
         let status = response.status();
 

@@ -197,9 +197,13 @@ pub async fn gather_plan(config: &SwarmConfig, user_prompt: &str) -> Result<Swar
         // Raw text output (Gemini) — strip markdown fences and parse JSON.
         let stripped = strip_markdown(&stdout_str);
         serde_json::from_str(&stripped).map_err(|e| {
+            let mut cut = stripped.len().min(500);
+            while cut > 0 && !stripped.is_char_boundary(cut) {
+                cut -= 1;
+            }
             SwarmError::PlanGathering(format!(
                 "failed to parse plan from raw output: {e}\nOutput: {}",
-                &stripped[..stripped.len().min(500)]
+                &stripped[..cut]
             ))
         })?
     };

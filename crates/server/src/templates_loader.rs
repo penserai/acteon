@@ -96,14 +96,57 @@ fn derive_profile_id(namespace: &str, tenant: &str, name: &str) -> String {
     Uuid::new_v5(&PROFILE_NS, key.as_bytes()).to_string()
 }
 
+fn read_confined_content_file(manifest_dir: &Path, file: &str) -> Result<String, String> {
+    let rel = Path::new(file);
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "content_file {file:?} must be a relative path within the manifest directory"
+        ));
+    }
+    let canonical_dir = std::fs::canonicalize(manifest_dir).map_err(|e| {
+        format!(
+            "canonicalize manifest directory {}: {e}",
+            manifest_dir.display()
+        )
+    })?;
+    let joined = manifest_dir.join(rel);
+    let canonical_path = std::fs::canonicalize(&joined)
+        .map_err(|e| format!("read content_file {}: {e}", joined.display()))?;
+    if !canonical_path.starts_with(&canonical_dir) {
+        return Err(format!(
+            "content_file {file:?} resolves outside the manifest directory"
+        ));
+    }
+    let meta = std::fs::metadata(&canonical_path)
+        .map_err(|e| format!("stat content_file {}: {e}", canonical_path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "content_file {file:?} must refer to a regular file"
+        ));
+    }
+    // Bound read size to 512 KiB (matching `validate_template_content`).
+    if meta.len() > 512 * 1024 {
+        return Err(format!(
+            "content_file {file:?} exceeds maximum template size of 524288 bytes"
+        ));
+    }
+    std::fs::read_to_string(&canonical_path)
+        .map_err(|e| format!("read content_file {}: {e}", canonical_path.display()))
+}
+
 fn entry_to_template(entry: StaticTemplateEntry, manifest_dir: &Path) -> Result<Template, String> {
     let content = match (entry.content.as_deref(), entry.content_file.as_deref()) {
         (Some(c), None) => c.to_string(),
-        (None, Some(file)) => {
-            let path = manifest_dir.join(file);
-            std::fs::read_to_string(&path)
-                .map_err(|e| format!("read content_file {}: {e}", path.display()))?
-        }
+        (None, Some(file)) => read_confined_content_file(manifest_dir, file)?,
         (Some(_), Some(_)) => {
             return Err(format!(
                 "template {:?}: set either `content` or `content_file`, not both",
@@ -378,5 +421,30 @@ mod tests {
             labels: HashMap::new(),
         };
         assert!(entry_to_template(both, Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn entry_to_template_rejects_path_traversal_and_absolute_paths() {
+        let dir = std::env::temp_dir().join(format!("acteon-tpl-loader-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |file: &str| StaticTemplateEntry {
+            namespace: "n".into(),
+            tenant: "t".into(),
+            name: "g".into(),
+            content: None,
+            content_file: Some(file.into()),
+            description: None,
+            labels: HashMap::new(),
+        };
+
+        assert!(entry_to_template(entry("../secret.txt"), &dir).is_err());
+        assert!(entry_to_template(entry("/etc/passwd"), &dir).is_err());
+
+        // Legitimate relative file inside manifest_dir succeeds.
+        std::fs::write(dir.join("ok.jinja"), "Hello {{ name }}").unwrap();
+        let tpl = entry_to_template(entry("ok.jinja"), &dir).unwrap();
+        assert_eq!(tpl.content, "Hello {{ name }}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

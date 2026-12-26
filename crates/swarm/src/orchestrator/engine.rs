@@ -317,7 +317,12 @@ async fn run_orchestration_loop(
         }
 
         // Find ready tasks: dependencies met, not already running/done, within concurrency limits.
-        let max_agents = plan.scope.max_agents;
+        // Clamp plan-requested concurrency to the configured server ceiling so a
+        // plan cannot spawn unbounded parallel agents.
+        let max_agents = plan
+            .scope
+            .max_agents
+            .clamp(1, shared.config.defaults.max_agents.max(1));
         let available_slots = max_agents.saturating_sub(running_count);
 
         let ready_tasks = find_ready_tasks(
@@ -462,10 +467,8 @@ async fn execute_task_isolated(ctx: SharedContext, task: SwarmTask, role: AgentR
             format!("{base_prompt}{prior_context}")
         };
 
-        let allowed_tools = subtask
-            .allowed_tools
-            .as_ref()
-            .unwrap_or(&role.allowed_tools);
+        let allowed_tools =
+            effective_allowed_tools(&role.allowed_tools, subtask.allowed_tools.as_deref());
 
         // Spawn and wait.
         let child = match spawn_agent(
@@ -473,7 +476,7 @@ async fn execute_task_isolated(ctx: SharedContext, task: SwarmTask, role: AgentR
             &session,
             subtask,
             &system_prompt,
-            allowed_tools,
+            &allowed_tools,
             &ctx.hooks_binary,
             &ctx.run_id,
         )
@@ -492,9 +495,10 @@ async fn execute_task_isolated(ctx: SharedContext, task: SwarmTask, role: AgentR
             }
         };
 
-        let timeout = subtask
-            .timeout_seconds
-            .max(ctx.config.defaults.subtask_timeout_seconds);
+        let timeout = effective_subtask_timeout(
+            subtask.timeout_seconds,
+            ctx.config.defaults.subtask_timeout_seconds,
+        );
 
         match wait_for_agent(child, &session.id, timeout).await {
             Ok(result) => {
@@ -823,4 +827,54 @@ fn extract_result_text(raw: &str) -> String {
 
     // Fallback: raw text, truncated.
     raw.chars().take(2000).collect()
+}
+
+/// Compute the effective tool allowlist for a subtask.
+///
+/// A subtask may narrow the tools granted by its [`AgentRole`], but may never
+/// escalate beyond `role_tools`.
+fn effective_allowed_tools(role_tools: &[String], subtask_tools: Option<&[String]>) -> Vec<String> {
+    match subtask_tools {
+        Some(requested) => requested
+            .iter()
+            .filter(|tool| role_tools.iter().any(|allowed| allowed == *tool))
+            .cloned()
+            .collect(),
+        None => role_tools.to_vec(),
+    }
+}
+
+/// Compute the effective subtask timeout bounded above by the configured
+/// server default. A subtask may request a shorter timeout, never a longer one.
+fn effective_subtask_timeout(requested: u64, default_limit: u64) -> u64 {
+    let ceiling = default_limit.max(1);
+    if requested == 0 {
+        ceiling
+    } else {
+        requested.min(ceiling)
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn subtask_cannot_escalate_allowed_tools() {
+        let role_tools = vec!["Read".to_string(), "Grep".to_string()];
+        let requested = vec!["Read".to_string(), "Bash".to_string(), "Write".to_string()];
+        assert_eq!(
+            effective_allowed_tools(&role_tools, Some(&requested)),
+            vec!["Read".to_string()]
+        );
+        assert_eq!(effective_allowed_tools(&role_tools, None), role_tools);
+        assert!(effective_allowed_tools(&[], Some(&requested)).is_empty());
+    }
+
+    #[test]
+    fn subtask_timeout_cannot_exceed_configured_ceiling() {
+        assert_eq!(effective_subtask_timeout(3600, 300), 300);
+        assert_eq!(effective_subtask_timeout(60, 300), 60);
+        assert_eq!(effective_subtask_timeout(0, 300), 300);
+    }
 }

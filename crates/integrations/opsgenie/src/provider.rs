@@ -232,7 +232,11 @@ impl OpsGenieProvider {
         let mut message = message;
         let max_len = self.config.message_max_length;
         if message.len() > max_len {
-            message.truncate(max_len);
+            let mut cut = max_len;
+            while cut > 0 && !message.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            message.truncate(cut);
         }
 
         // Default the responder to the configured team when no
@@ -366,7 +370,7 @@ impl Provider for OpsGenieProvider {
             )
             .send()
             .await
-            .map_err(|e| ProviderError::Connection(e.to_string()))?;
+            .map_err(|e| ProviderError::Connection(e.without_url().to_string()))?;
         debug!(status = %response.status(), "OpsGenie health check response");
         Ok(())
     }

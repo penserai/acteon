@@ -45,7 +45,7 @@ pub struct SwarmRunRegistry {
     sink: Arc<dyn CompletionSink>,
     executor: SharedExecutor,
     max_concurrent_runs: usize,
-    idempotency_index: DashMap<String, String>,
+    idempotency_index: DashMap<(String, String, String), String>,
     /// Broadcast channel for every status transition. Subscribers (SSE
     /// handlers, rule reactors, external observers) can hang a receiver
     /// off this to react in real time without polling.
@@ -115,7 +115,9 @@ impl SwarmRunRegistry {
         request: GoalRequest,
     ) -> Result<SwarmGoalAccepted, SwarmProviderError> {
         if let Some(key) = &request.idempotency_key
-            && let Some(existing) = self.idempotency_index.get(key)
+            && let Some(existing) =
+                self.idempotency_index
+                    .get(&(namespace.clone(), tenant.clone(), key.clone()))
             && let Some(handle) = self.runs.get(existing.value())
         {
             return Ok(SwarmGoalAccepted {
@@ -170,7 +172,10 @@ impl SwarmRunRegistry {
         );
 
         if let Some(key) = &request.idempotency_key {
-            self.idempotency_index.insert(key.clone(), run_id.clone());
+            self.idempotency_index.insert(
+                (namespace.clone(), tenant.clone(), key.clone()),
+                run_id.clone(),
+            );
         }
 
         let _ = self.updates_tx.send(snapshot.clone());
@@ -777,16 +782,18 @@ mod tests {
                 cancel: CancellationToken::new(),
             },
         );
-        reg.idempotency_index.insert("old-key".into(), old.clone());
+        let old_key = ("ns".to_string(), "t".to_string(), "old-key".to_string());
+        let fresh_key = ("ns".to_string(), "t".to_string(), "fresh-key".to_string());
+        reg.idempotency_index.insert(old_key.clone(), old.clone());
         reg.idempotency_index
-            .insert("fresh-key".into(), fresh.clone());
+            .insert(fresh_key.clone(), fresh.clone());
 
         let evicted = reg.reap_terminal_older_than(Duration::from_secs(60));
         assert_eq!(evicted, 1);
         assert!(reg.get(&old).is_none());
         assert!(reg.get(&fresh).is_some());
-        assert!(!reg.idempotency_index.contains_key("old-key"));
-        assert!(reg.idempotency_index.contains_key("fresh-key"));
+        assert!(!reg.idempotency_index.contains_key(&old_key));
+        assert!(reg.idempotency_index.contains_key(&fresh_key));
     }
 
     #[tokio::test(start_paused = true)]
@@ -855,5 +862,42 @@ mod tests {
         });
         assert_eq!(page.len(), 2);
         assert_eq!(total, 5);
+    }
+
+    #[tokio::test]
+    async fn idempotency_keys_are_scoped_per_namespace_and_tenant() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reg = SwarmRunRegistry::new(
+            Arc::new(DelayExecutor {
+                delay_ms: 100,
+                calls: Arc::clone(&calls),
+            }),
+            Arc::new(NoopSink),
+            4,
+        );
+        let req = || GoalRequest {
+            objective: "demo".into(),
+            plan: sample_plan(),
+            idempotency_key: Some("shared-key".into()),
+        };
+
+        let a1 = reg
+            .start("ns".into(), "tenant-a".into(), req())
+            .await
+            .unwrap();
+        let a2 = reg
+            .start("ns".into(), "tenant-a".into(), req())
+            .await
+            .unwrap();
+        let b1 = reg
+            .start("ns".into(), "tenant-b".into(), req())
+            .await
+            .unwrap();
+
+        assert_eq!(a1.run_id, a2.run_id, "same tenant deduplicates");
+        assert_ne!(
+            a1.run_id, b1.run_id,
+            "different tenants must never collide on idempotency key"
+        );
     }
 }

@@ -67,7 +67,7 @@ impl From<reqwest::Error> for TelegramError {
 impl From<TelegramError> for ProviderError {
     fn from(err: TelegramError) -> Self {
         match err {
-            TelegramError::Http(e) => ProviderError::Connection(e.to_string()),
+            TelegramError::Http(e) => ProviderError::Connection(e.without_url().to_string()),
             TelegramError::Api(msg) => ProviderError::ExecutionFailed(msg),
             TelegramError::Transient(msg) => ProviderError::Connection(msg),
             TelegramError::InvalidPayload(msg) => ProviderError::Serialization(msg),

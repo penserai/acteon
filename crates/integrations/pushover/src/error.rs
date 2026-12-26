@@ -61,7 +61,7 @@ impl From<reqwest::Error> for PushoverError {
 impl From<PushoverError> for ProviderError {
     fn from(err: PushoverError) -> Self {
         match err {
-            PushoverError::Http(e) => ProviderError::Connection(e.to_string()),
+            PushoverError::Http(e) => ProviderError::Connection(e.without_url().to_string()),
             PushoverError::Api(msg) => ProviderError::ExecutionFailed(msg),
             PushoverError::Transient(msg) => ProviderError::Connection(msg),
             PushoverError::InvalidPayload(msg) => ProviderError::Serialization(msg),

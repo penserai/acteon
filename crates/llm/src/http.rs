@@ -2,9 +2,34 @@ use std::fmt::Write;
 use std::time::Duration;
 
 use acteon_core::Action;
+use acteon_provider::truncate_error_body;
 use async_trait::async_trait;
 use serde_json::json;
 use tracing::{debug, warn};
+
+/// Maximum error response body size read from the LLM guardrail API (64 KiB).
+const MAX_ERROR_BODY_READ_BYTES: usize = 64 * 1024;
+
+/// Maximum response body size accepted from the LLM guardrail API (256 KiB).
+const MAX_LLM_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Read at most `max_bytes` from an HTTP response body into a UTF-8 string
+/// without relying on feature-gated helpers from `acteon-provider`.
+async fn read_bounded_body(mut response: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
 use crate::config::LlmGuardrailConfig;
 use crate::error::LlmEvaluatorError;
@@ -23,6 +48,7 @@ impl HttpLlmEvaluator {
         let client = reqwest::Client::builder()
             .use_rustls_tls()
             .timeout(Duration::from_secs(config.timeout_seconds))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| LlmEvaluatorError::Configuration(e.to_string()))?;
 
@@ -79,7 +105,8 @@ impl HttpLlmEvaluator {
 
         serde_json::from_str::<LlmGuardrailResponse>(json_str).map_err(|e| {
             LlmEvaluatorError::ParseError(format!(
-                "failed to parse LLM response as JSON: {e}. Raw content: {content}"
+                "failed to parse LLM response as JSON: {e}. Raw content: {}",
+                truncate_error_body(content)
             ))
         })
     }
@@ -124,31 +151,22 @@ impl LlmEvaluator for HttpLlmEvaluator {
                 if e.is_timeout() {
                     LlmEvaluatorError::Timeout(self.config.timeout_seconds)
                 } else {
-                    LlmEvaluatorError::HttpError(e.to_string())
+                    LlmEvaluatorError::HttpError(e.without_url().to_string())
                 }
             })?;
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = read_bounded_body(response, MAX_ERROR_BODY_READ_BYTES).await;
             warn!(status = %status, "LLM API returned error");
-            // Truncate response body to prevent information leakage (internal
-            // hostnames, stack traces, etc.) through error messages.
-            let truncated = if body.len() > 256 {
-                let mut end = 256;
-                while end > 0 && !body.is_char_boundary(end) {
-                    end -= 1;
-                }
-                format!("{}...[truncated]", &body[..end])
-            } else {
-                body
-            };
+            let truncated = truncate_error_body(&body);
             return Err(LlmEvaluatorError::ApiError(format!(
                 "HTTP {status}: {truncated}"
             )));
         }
 
-        let response_json: serde_json::Value = response.json().await.map_err(|e| {
+        let raw_body = read_bounded_body(response, MAX_LLM_RESPONSE_BYTES).await;
+        let response_json: serde_json::Value = serde_json::from_str(&raw_body).map_err(|e| {
             LlmEvaluatorError::ParseError(format!("failed to parse API response: {e}"))
         })?;
 
@@ -161,7 +179,8 @@ impl LlmEvaluator for HttpLlmEvaluator {
             .and_then(|c| c.as_str())
             .ok_or_else(|| {
                 LlmEvaluatorError::ParseError(format!(
-                    "unexpected response format: {response_json}"
+                    "unexpected response format: {}",
+                    truncate_error_body(&raw_body)
                 ))
             })?;
 

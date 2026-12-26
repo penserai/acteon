@@ -572,7 +572,46 @@ impl ActeonMcpServer {
         &self,
         Parameters(p): Parameters<TestRulesParams>,
     ) -> Result<CallToolResult, McpError> {
-        let yaml = std::fs::read_to_string(&p.fixtures_path)
+        const MAX_FIXTURE_BYTES: u64 = 1024 * 1024;
+
+        let canonical_path = tokio::fs::canonicalize(&p.fixtures_path)
+            .await
+            .map_err(|e| mcp_err(format!("failed to resolve {}: {e}", p.fixtures_path)))?;
+
+        if let Some(ref root) = self.fixtures_dir {
+            let canonical_root = tokio::fs::canonicalize(root).await.map_err(|e| {
+                mcp_err(format!(
+                    "failed to resolve configured fixtures directory {}: {e}",
+                    root.display()
+                ))
+            })?;
+            if !canonical_path.starts_with(&canonical_root) {
+                return Err(mcp_err(format!(
+                    "fixtures_path {} is outside the allowed fixtures directory",
+                    p.fixtures_path
+                )));
+            }
+        }
+
+        let meta = tokio::fs::metadata(&canonical_path)
+            .await
+            .map_err(|e| mcp_err(format!("failed to stat {}: {e}", p.fixtures_path)))?;
+        if !meta.is_file() {
+            return Err(mcp_err(format!(
+                "fixtures_path {} must be a regular file",
+                p.fixtures_path
+            )));
+        }
+        if meta.len() > MAX_FIXTURE_BYTES {
+            return Err(mcp_err(format!(
+                "fixtures_path {} ({} bytes) exceeds maximum of {MAX_FIXTURE_BYTES} bytes",
+                p.fixtures_path,
+                meta.len()
+            )));
+        }
+
+        let yaml = tokio::fs::read_to_string(&canonical_path)
+            .await
             .map_err(|e| mcp_err(format!("failed to read {}: {e}", p.fixtures_path)))?;
 
         let fixture_file = test_rules::parse_fixture(&yaml).map_err(mcp_err)?;

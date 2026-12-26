@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::config::SwarmConfig;
 use crate::error::SwarmError;
 
@@ -19,14 +21,20 @@ pub async fn fetch_audit_summary(
     config: &SwarmConfig,
     run_id: &str,
 ) -> Result<AuditSummary, SwarmError> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| SwarmError::Acteon(format!("failed to build HTTP client: {e}")))?;
     let tenant = format!("swarm-{run_id}");
-    let url = format!(
-        "{}/v1/audit?namespace={}&tenant={}&limit=500",
-        config.acteon.endpoint, config.acteon.namespace, tenant,
-    );
+    let url = format!("{}/v1/audit", config.acteon.endpoint);
 
-    let mut req = client.get(&url);
+    let mut req = client.get(&url).query(&[
+        ("namespace", config.acteon.namespace.as_str()),
+        ("tenant", tenant.as_str()),
+        ("limit", "500"),
+    ]);
     if let Some(ref key) = config.acteon.api_key {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
@@ -34,7 +42,7 @@ pub async fn fetch_audit_summary(
     let resp = req
         .send()
         .await
-        .map_err(|e| SwarmError::Acteon(format!("failed to fetch audit: {e}")))?;
+        .map_err(|e| SwarmError::Acteon(format!("failed to fetch audit: {}", e.without_url())))?;
 
     if !resp.status().is_success() {
         return Ok(AuditSummary::default());
