@@ -64,12 +64,15 @@ jobs:
     runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-latest"]' || '["self-hosted","macOS","ARM64","acteon"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Go 1.22 (go.mod MSRV) lacks Mach-O LC_UUID on modern macOS dyld under
+      # -race; use the pinned MSRV on Linux and the local modern Go toolchain on macOS.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: runner.os == 'Linux'
         with:
           go-version-file: clients/go/go.mod
-          cache: ${{ runner.os == 'Linux' }}
-          cache-dependency-path: ${{ runner.os == 'Linux' && 'clients/go/go.sum' || '' }}
-      - run: cd clients/go && go test -race ./... && go vet ./...
+          cache: true
+          cache-dependency-path: clients/go/go.sum
+      - run: cd clients/go && go version && go test -race ./... && go vet ./...
   java:
     runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-latest"]' || '["self-hosted","macOS","ARM64","acteon"]') }}
     steps:
