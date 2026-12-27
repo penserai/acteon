@@ -121,11 +121,14 @@ acteon rules test tests/rules.yaml --filter "spam"
 
 ## MCP Tool
 
-The `test_rules` MCP tool provides the same functionality for AI assistants:
+The `test_rules` MCP tool provides the same functionality for AI assistants.
+For security, `acteon-mcp-server` fails closed on `test_rules` until a fixture
+root is configured with `--fixtures-dir` (or `ACTEON_MCP_FIXTURES_DIR`); paths
+are resolved strictly within that directory and capped at 1 MiB.
 
 ```json
 {
-  "fixtures_path": "tests/rules.yaml",
+  "fixtures_path": "rules.yaml",
   "filter": "spam"
 }
 ```

@@ -566,53 +566,15 @@ impl ActeonMcpServer {
     /// Run a test suite of rule fixtures against the gateway and return
     /// pass/fail results for each test case.
     #[tool(
-        description = "Run a test suite of rule fixtures against the gateway. Returns pass/fail results for each test case."
+        description = "Run a test suite of rule fixtures against the gateway. Requires --fixtures-dir (ACTEON_MCP_FIXTURES_DIR) to be configured; returns pass/fail results for each test case."
     )]
     async fn test_rules(
         &self,
         Parameters(p): Parameters<TestRulesParams>,
     ) -> Result<CallToolResult, McpError> {
-        const MAX_FIXTURE_BYTES: u64 = 1024 * 1024;
-
-        let canonical_path = tokio::fs::canonicalize(&p.fixtures_path)
+        let yaml = read_confined_fixture(self.fixtures_dir.as_deref(), &p.fixtures_path)
             .await
-            .map_err(|e| mcp_err(format!("failed to resolve {}: {e}", p.fixtures_path)))?;
-
-        if let Some(ref root) = self.fixtures_dir {
-            let canonical_root = tokio::fs::canonicalize(root).await.map_err(|e| {
-                mcp_err(format!(
-                    "failed to resolve configured fixtures directory {}: {e}",
-                    root.display()
-                ))
-            })?;
-            if !canonical_path.starts_with(&canonical_root) {
-                return Err(mcp_err(format!(
-                    "fixtures_path {} is outside the allowed fixtures directory",
-                    p.fixtures_path
-                )));
-            }
-        }
-
-        let meta = tokio::fs::metadata(&canonical_path)
-            .await
-            .map_err(|e| mcp_err(format!("failed to stat {}: {e}", p.fixtures_path)))?;
-        if !meta.is_file() {
-            return Err(mcp_err(format!(
-                "fixtures_path {} must be a regular file",
-                p.fixtures_path
-            )));
-        }
-        if meta.len() > MAX_FIXTURE_BYTES {
-            return Err(mcp_err(format!(
-                "fixtures_path {} ({} bytes) exceeds maximum of {MAX_FIXTURE_BYTES} bytes",
-                p.fixtures_path,
-                meta.len()
-            )));
-        }
-
-        let yaml = tokio::fs::read_to_string(&canonical_path)
-            .await
-            .map_err(|e| mcp_err(format!("failed to read {}: {e}", p.fixtures_path)))?;
+            .map_err(mcp_err)?;
 
         let fixture_file = test_rules::parse_fixture(&yaml).map_err(mcp_err)?;
 
@@ -681,5 +643,162 @@ impl ActeonMcpServer {
             }
             Err(e) => Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
         }
+    }
+}
+
+/// Maximum size of a rule-test fixture YAML file accepted by `test_rules` (1 MiB).
+const MAX_FIXTURE_BYTES: u64 = 1024 * 1024;
+
+/// Read a rule-test fixture file confined strictly within `fixtures_dir`.
+///
+/// Fails closed when `fixtures_dir` is unset so an untrusted MCP client cannot
+/// probe or read arbitrary files on the host filesystem.
+async fn read_confined_fixture(
+    fixtures_dir: Option<&std::path::Path>,
+    fixtures_path: &str,
+) -> Result<String, String> {
+    use std::path::{Component, Path};
+    use tokio::io::AsyncReadExt as _;
+
+    let root = fixtures_dir.ok_or_else(|| {
+        "test_rules is disabled: configure --fixtures-dir or ACTEON_MCP_FIXTURES_DIR to allow fixture file reads"
+            .to_owned()
+    })?;
+
+    let requested = Path::new(fixtures_path);
+    if fixtures_path.is_empty()
+        || requested
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "fixtures_path {fixtures_path:?} must not be empty or contain '..'"
+        ));
+    }
+
+    let canonical_root = tokio::fs::canonicalize(root).await.map_err(|e| {
+        format!(
+            "failed to resolve configured fixtures directory {}: {e}",
+            root.display()
+        )
+    })?;
+
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        canonical_root.join(requested)
+    };
+
+    let canonical_path = tokio::fs::canonicalize(&candidate)
+        .await
+        .map_err(|e| format!("failed to resolve {fixtures_path}: {e}"))?;
+
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(format!(
+            "fixtures_path {fixtures_path} resolves outside the allowed fixtures directory"
+        ));
+    }
+
+    let file = tokio::fs::File::open(&canonical_path)
+        .await
+        .map_err(|e| format!("failed to open {fixtures_path}: {e}"))?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| format!("failed to stat {fixtures_path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "fixtures_path {fixtures_path} must be a regular file"
+        ));
+    }
+    if meta.len() > MAX_FIXTURE_BYTES {
+        return Err(format!(
+            "fixtures_path {fixtures_path} ({} bytes) exceeds maximum of {MAX_FIXTURE_BYTES} bytes",
+            meta.len()
+        ));
+    }
+
+    let mut buf = Vec::new();
+    let mut bounded = file.take(MAX_FIXTURE_BYTES + 1);
+    bounded
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| format!("failed to read {fixtures_path}: {e}"))?;
+    if buf.len() as u64 > MAX_FIXTURE_BYTES {
+        return Err(format!(
+            "fixtures_path {fixtures_path} exceeds maximum of {MAX_FIXTURE_BYTES} bytes"
+        ));
+    }
+
+    String::from_utf8(buf)
+        .map_err(|e| format!("fixtures_path {fixtures_path} is not valid UTF-8: {e}"))
+}
+
+#[cfg(test)]
+mod fixture_confinement_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fails_closed_when_fixtures_dir_is_unset() {
+        let err = read_confined_fixture(None, "rules.yaml").await.unwrap_err();
+        assert!(err.contains("ACTEON_MCP_FIXTURES_DIR"));
+    }
+
+    #[tokio::test]
+    async fn allows_relative_and_confined_absolute_files_and_rejects_escapes() {
+        let base =
+            std::env::temp_dir().join(format!("acteon-mcp-fixtures-test-{}", std::process::id()));
+        let fixtures = base.join("fixtures");
+        let outside = base.join("outside.yaml");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::write(fixtures.join("ok.yaml"), "tests: []\n").unwrap();
+        std::fs::write(&outside, "secret: true\n").unwrap();
+
+        // Relative path inside fixtures_dir succeeds.
+        let content = read_confined_fixture(Some(&fixtures), "ok.yaml")
+            .await
+            .unwrap();
+        assert_eq!(content, "tests: []\n");
+
+        // Absolute path inside fixtures_dir succeeds.
+        let abs_ok = fixtures.join("ok.yaml");
+        let content = read_confined_fixture(Some(&fixtures), abs_ok.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(content, "tests: []\n");
+
+        // Traversal via '..' is rejected.
+        let err = read_confined_fixture(Some(&fixtures), "../outside.yaml")
+            .await
+            .unwrap_err();
+        assert!(err.contains(".."));
+
+        // Absolute path outside fixtures_dir is rejected.
+        let err = read_confined_fixture(Some(&fixtures), outside.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.contains("outside"));
+
+        // Escaping symlink is rejected.
+        #[cfg(unix)]
+        {
+            let link = fixtures.join("escape.yaml");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let err = read_confined_fixture(Some(&fixtures), "escape.yaml")
+                .await
+                .unwrap_err();
+            assert!(err.contains("outside"));
+        }
+
+        // Oversized file is rejected.
+        let huge = fixtures.join("huge.yaml");
+        std::fs::write(&huge, vec![b'a'; (MAX_FIXTURE_BYTES as usize) + 1]).unwrap();
+        let err = read_confined_fixture(Some(&fixtures), "huge.yaml")
+            .await
+            .unwrap_err();
+        assert!(err.contains("exceeds maximum"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
