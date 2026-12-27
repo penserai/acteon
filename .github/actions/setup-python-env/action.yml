@@ -1,0 +1,50 @@
+name: Setup Python environment
+description: Configure Python for both GitHub-hosted Linux and local macOS self-hosted runners.
+
+inputs:
+  python-version:
+    description: Python major.minor version (e.g. 3.11, 3.12, 3.13, 3.14)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Python (Linux)
+      if: runner.os == 'Linux'
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Setup local Python (self-hosted)
+      if: runner.os != 'Linux'
+      shell: bash
+      env:
+        PY_VERSION: ${{ inputs.python-version }}
+      run: |
+        set -euo pipefail
+        py_bin=""
+        for candidate in \
+          "python${PY_VERSION}" \
+          "/opt/homebrew/bin/python${PY_VERSION}" \
+          "/opt/homebrew/opt/python@${PY_VERSION}/libexec/bin/python3" \
+          "/usr/local/bin/python${PY_VERSION}"; do
+          if command -v "$candidate" >/dev/null 2>&1; then
+            py_bin="$(command -v "$candidate")"
+            break
+          elif [ -x "$candidate" ]; then
+            py_bin="$candidate"
+            break
+          fi
+        done
+
+        if [ -z "$py_bin" ]; then
+          echo "Python ${PY_VERSION} not found on self-hosted runner PATH" >&2
+          exit 1
+        fi
+
+        shim_dir="${RUNNER_TEMP}/py-shim-${PY_VERSION}"
+        mkdir -p "$shim_dir"
+        ln -sf "$py_bin" "${shim_dir}/python"
+        ln -sf "$py_bin" "${shim_dir}/python3"
+        echo "$shim_dir" >> "$GITHUB_PATH"
+        "$py_bin" --version

@@ -8,23 +8,31 @@ on:
     - cron: '23 8 * * 1'
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   audit:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-latest"]' || '["self-hosted","macOS","ARM64","acteon"]') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      - uses: ./.github/actions/setup-rust
         with:
           toolchain: stable
+          libcurl: 'false'
+          use-sccache: 'false'
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
+        if: runner.os == 'Linux'
         with:
           tool: cargo-audit@0.22.1,cargo-deny@0.20.2
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: runner.os == 'Linux'
         with:
           go-version: '1.25.5'
           cache: false
       - name: Install Gitleaks from its Go module
+        if: runner.os == 'Linux'
         run: |
           GOBIN="$RUNNER_TEMP/gitleaks-bin" go install github.com/zricethezav/gitleaks/v8@v8.30.1
           echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
@@ -42,3 +50,4 @@ jobs:
         with:
           name: dependency-evidence
           path: dependency-evidence
+          retention-days: 3

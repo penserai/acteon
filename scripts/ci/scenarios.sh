@@ -5,7 +5,7 @@ cargo build --locked -p acteon-simulation --features swarm,redis,postgres --bin 
 mkdir -p scenario-results/runner
 runner_candidate="$(mktemp scenario-results/runner/.candidate.XXXXXX)"
 trap 'rm -f "$runner_candidate"' EXIT
-cp target/debug/acteon-scenario "$runner_candidate"
+cp "${CARGO_TARGET_DIR:-target}/debug/acteon-scenario" "$runner_candidate"
 # Preserve the exact executable identified by reports. Strip only the CI copy
 # before fingerprinting to keep the uploaded Linux artifact small.
 if [[ "${CI:-false}" == "true" && "$(uname -s)" == "Linux" ]]; then
