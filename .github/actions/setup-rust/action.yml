@@ -104,9 +104,14 @@ runs:
         # MSRV jobs do not evict each other's incremental artifacts.
         if [ -n "${CARGO_TARGET_DIR:-}" ]; then
           case "$CARGO_TARGET_DIR" in
-            */"$TOOLCHAIN") ;;
-            *) echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}/${TOOLCHAIN}" >> "$GITHUB_ENV" ;;
+            */"$TOOLCHAIN") scoped_target="$CARGO_TARGET_DIR" ;;
+            *)
+              scoped_target="${CARGO_TARGET_DIR}/${TOOLCHAIN}"
+              echo "CARGO_TARGET_DIR=${scoped_target}" >> "$GITHUB_ENV"
+              ;;
           esac
+          # Never let a cached failed rustc -vV probe poison subsequent jobs.
+          rm -f "${scoped_target}/.rustc_info.json"
         fi
 
         if [ "$USE_SCCACHE" = "true" ] && command -v sccache >/dev/null 2>&1; then
