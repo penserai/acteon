@@ -22,7 +22,7 @@ SPECS_DIR="$(dirname "$SCRIPT_DIR")"
 TOOLS_DIR="${SPECS_DIR}/.tools"
 TLA2TOOLS_JAR="${TOOLS_DIR}/tla2tools.jar"
 TLA2TOOLS_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
-TLA2TOOLS_SHA256="cb415ca1d408c5201e7c039921969700e7829451ebc53605b3e500b866e7b04d"
+TLA2TOOLS_SHA256="660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8"
 
 verify_sha256() {
     local file="$1"
