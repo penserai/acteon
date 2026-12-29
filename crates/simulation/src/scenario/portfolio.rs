@@ -287,11 +287,18 @@ async fn check_audit(
     scenario: Scenario,
     actions: &[(&Action, &str)],
 ) -> Result<(), SimulationError> {
-    let mut records = Vec::new();
+    // Drain every node's async audit writer before querying so shared audit
+    // stores always contain the complete, deterministic record set.
     for index in 0..harness.node_count() {
-        let gateway = harness.node(index).unwrap().gateway();
-        gateway.shutdown().await;
-        let audit = gateway
+        harness.node(index).unwrap().gateway().shutdown().await;
+    }
+    let mut records = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for index in 0..harness.node_count() {
+        let audit = harness
+            .node(index)
+            .unwrap()
+            .gateway()
             .audit_store()
             .ok_or_else(|| SimulationError::Gateway("missing audit store".into()))?;
         let page = audit
@@ -303,7 +310,11 @@ async fn check_audit(
             })
             .await
             .map_err(|error| SimulationError::Gateway(error.to_string()))?;
-        records.extend(page.records);
+        for record in page.records {
+            if seen_ids.insert(record.id.clone()) {
+                records.push(record);
+            }
+        }
     }
     let covered = actions.iter().all(|(action, expected_outcome)| {
         records.iter().any(|record| {
