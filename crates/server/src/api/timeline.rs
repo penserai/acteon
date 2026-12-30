@@ -2,7 +2,7 @@
 use super::AppState;
 use crate::auth::context::{RequestScope, ScopedBody, ScopedJson, bind_envelope};
 use crate::auth::identity::CallerIdentity;
-use acteon_core::timeline::{TimelineChange, TimelineQuery, TimelineScope};
+use acteon_core::timeline::{AppendTimelineEvent, TimelineChange, TimelineQuery, TimelineScope};
 use acteon_timeline::TimelineService;
 use axum::{
     Json,
@@ -27,6 +27,20 @@ pub struct BatchRequest {
     #[schema(ignore)]
     pub scope: TimelineScope,
     pub changes: Vec<TimelineChange>,
+}
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppendEventRequest {
+    #[schema(ignore)]
+    pub scope: TimelineScope,
+    pub event: AppendTimelineEvent,
+}
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppendBatchRequest {
+    #[schema(ignore)]
+    pub scope: TimelineScope,
+    pub events: Vec<AppendTimelineEvent>,
 }
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +146,40 @@ pub async fn batch(
         results.push(result);
     }
     Ok(Json(serde_json::json!({"results":results})).into_response())
+}
+#[utoipa::path(post,path="/v1/timeline/events",tag="Timeline",request_body=AppendEventRequest,responses((status=200,body=acteon_core::timeline::AppendEventReceipt)))]
+pub async fn append(
+    State(state): State<AppState>,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
+    ScopedJson(req): ScopedJson<AppendEventRequest>,
+) -> ApiResult {
+    let service = service(&state, &caller, &req.scope)?;
+    Ok(Json(service.append(&req.scope, req.event).await.map_err(error)?).into_response())
+}
+#[utoipa::path(post,path="/v1/timeline/events/batch",tag="Timeline",request_body=AppendBatchRequest,responses((status=200,description="Ordered per-item append receipt or error")))]
+pub async fn append_batch(
+    State(state): State<AppState>,
+    axum::Extension(caller): axum::Extension<CallerIdentity>,
+    ScopedJson(req): ScopedJson<AppendBatchRequest>,
+) -> ApiResult {
+    let service = service(&state, &caller, &req.scope)?;
+    if req.events.is_empty() || req.events.len() > 500 {
+        return Err(error(acteon_timeline::Error::Invalid(
+            "batch size must be 1..500".into(),
+        )));
+    }
+    let mut results = Vec::with_capacity(req.events.len());
+    for event in req.events {
+        let result = match service.append(&req.scope, event).await {
+            Ok(receipt) => serde_json::json!({"receipt": receipt}),
+            Err(e) => {
+                let response = error(e);
+                serde_json::json!({"error": "event failed", "status": response.status.as_u16()})
+            }
+        };
+        results.push(result);
+    }
+    Ok(Json(serde_json::json!({"results": results})).into_response())
 }
 #[utoipa::path(post,path="/v1/timeline/query",tag="Timeline",request_body=QueryRequest,responses((status=200,body=acteon_core::timeline::TimelinePage)))]
 pub async fn query(
@@ -275,6 +323,24 @@ impl ScopedBody for IngestRequest {
 }
 
 impl ScopedBody for BatchRequest {
+    fn bind_context(
+        body: &mut serde_json::Value,
+        scope: &acteon_core::TenantContext,
+    ) -> Result<(), Response> {
+        bind_envelope(body, scope)
+    }
+}
+
+impl ScopedBody for AppendEventRequest {
+    fn bind_context(
+        body: &mut serde_json::Value,
+        scope: &acteon_core::TenantContext,
+    ) -> Result<(), Response> {
+        bind_envelope(body, scope)
+    }
+}
+
+impl ScopedBody for AppendBatchRequest {
     fn bind_context(
         body: &mut serde_json::Value,
         scope: &acteon_core::TenantContext,

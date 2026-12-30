@@ -608,6 +608,24 @@
       "response": "json"
     },
     {
+      "name": "timeline_append",
+      "method": "POST",
+      "path": "/v1/timeline/events",
+      "handler": "timeline::append",
+      "visibility": "protected",
+      "permission": "TimelineIngest",
+      "response": "json"
+    },
+    {
+      "name": "timeline_append_batch",
+      "method": "POST",
+      "path": "/v1/timeline/events/batch",
+      "handler": "timeline::append_batch",
+      "visibility": "protected",
+      "permission": "TimelineIngest",
+      "response": "json"
+    },
+    {
       "name": "timeline_query",
       "method": "POST",
       "path": "/v1/timeline/query",

@@ -223,6 +223,8 @@ class PlatformOperation(StrEnum):
     TIME_INTERVALS_GET_TIME_INTERVAL = "time_intervals_get_time_interval"
     TIME_INTERVALS_LIST_TIME_INTERVALS = "time_intervals_list_time_intervals"
     TIME_INTERVALS_UPDATE_TIME_INTERVAL = "time_intervals_update_time_interval"
+    TIMELINE_APPEND = "timeline_append"
+    TIMELINE_APPEND_BATCH = "timeline_append_batch"
     TIMELINE_BATCH = "timeline_batch"
     TIMELINE_GET = "timeline_get"
     TIMELINE_INGEST = "timeline_ingest"
@@ -1567,6 +1569,18 @@ OPERATIONS = {
         "PUT",
         "/v1/time-intervals/{name}",
         ("name",),
+        "json",
+    ),
+    PlatformOperation.TIMELINE_APPEND: (
+        "POST",
+        "/v1/timeline/events",
+        (),
+        "json",
+    ),
+    PlatformOperation.TIMELINE_APPEND_BATCH: (
+        "POST",
+        "/v1/timeline/events/batch",
+        (),
         "json",
     ),
     PlatformOperation.TIMELINE_BATCH: (

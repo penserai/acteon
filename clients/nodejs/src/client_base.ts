@@ -250,6 +250,14 @@ export class ActeonClientBase {
     }
   }
 
+  /** Append one event without CDC envelope fields. Set eventId and occurredAt for idempotent retries. */
+  async appendTimelineEvent(event: Record<string, unknown>): Promise<unknown> {
+    return this.platformRequest("timeline_append", { body: { event } });
+  }
+  /** Append 1-500 events without CDC envelope fields. */
+  async appendTimelineEvents(events: Record<string, unknown>[]): Promise<unknown> {
+    return this.platformRequest("timeline_append_batch", { body: { events } });
+  }
   /** Persist a CDC change. Preserve changeId and revision across retries. */
   async ingestTimelineChange(change: Record<string, unknown>): Promise<unknown> {
     return this.platformRequest("timeline_ingest", { body: { change } });

@@ -1940,6 +1940,20 @@
       "response": "json"
     },
     {
+      "name": "timeline_append",
+      "method": "POST",
+      "path": "/v1/timeline/events",
+      "parameters": [],
+      "response": "json"
+    },
+    {
+      "name": "timeline_append_batch",
+      "method": "POST",
+      "path": "/v1/timeline/events/batch",
+      "parameters": [],
+      "response": "json"
+    },
+    {
       "name": "timeline_batch",
       "method": "POST",
       "path": "/v1/timeline/changes/batch",

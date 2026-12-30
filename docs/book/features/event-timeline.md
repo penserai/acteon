@@ -40,8 +40,63 @@ retention deadline. Exhausted disk capacity backpressures ingestion.
 Compact identity/version fences persist after payload expiry to reject old
 messages and prevent resurrection. They are not part of the seven-day payload TTL.
 
-## Ingest an event
+## Append an event (simplified REST API)
 
+You do **not** need Kafka or `acteon-bus` to use the event timeline. Leave
+`[[timeline.sources]]` empty and submit events directly over HTTP with
+`POST /v1/timeline/events`:
+
+```json
+{
+  "event": {
+    "eventGroup": "cluster-eu-42",
+    "eventType": "cluster.deployment",
+    "message": "Deployment started",
+    "attributes": {
+      "deploymentId": "550e8400-e29b-41d4-a716-446655440000",
+      "region": "eu-west-1"
+    }
+  }
+}
+```
+
+Only `eventGroup` and `eventType` are required. Optional fields and defaults:
+
+| Field | Default when omitted |
+|---|---|
+| `source` | `"api"` |
+| `eventId` | Server-generated time-ordered UUID v7 |
+| `occurredAt` | Server UTC timestamp at ingestion |
+| `message` | `null` |
+| `attributes` | `{}` |
+
+The response returns the assigned `source`, `eventId`, `changeId`, `revision`
+(`1`), `occurredAt`, and `disposition`:
+
+```json
+{
+  "source": "api",
+  "eventId": "0194b7d2-6b3e-7c10-9a41-2f8c3d9e1042",
+  "changeId": "append:9a7f...",
+  "revision": 1,
+  "occurredAt": "2026-10-24T12:00:00Z",
+  "disposition": "applied"
+}
+```
+
+- **Idempotent retries**: Supply a stable `eventId` and `occurredAt` (and optional
+  `source`). Retrying the exact same payload returns `disposition: "duplicate"`;
+  reusing the same `(source, eventId)` with different content returns HTTP `409 Conflict`.
+- **Batch append**: `POST /v1/timeline/events/batch` accepts `{ "events": [...] }`
+  with 1–500 events and returns an ordered `results` array of per-item receipts or errors.
+- **Full CDC compatibility**: Appended events pass through the exact same durable
+  ledger, retention, archive, and search pipeline as CDC changes, so you can later
+  update or delete an appended event via `POST /v1/timeline/changes` with its
+  `source`, `eventId`, and `revision >= 2`.
+
+## Ingest an event (CDC envelope)
+
+For explicit revision tracking, `update`, `snapshot`, and `delete` operations, use
 `POST /v1/timeline/changes`:
 
 ```json
