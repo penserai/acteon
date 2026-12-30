@@ -1,6 +1,6 @@
 # acteon-governance
 
-Coordination substrate for the [governed-city design](../../docs/design/governed-agent-city.md).
+Coordination substrate for the [governed-city design](https://github.com/penserai/acteon/blob/main/docs/design/governed-agent-city.md).
 
 This crate serializes effect-start registrations and authority restrictions through
 one bounded, non-expiring per-tenant StateStore CAS record. It is not yet connected
