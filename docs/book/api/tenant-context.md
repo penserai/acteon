@@ -69,9 +69,14 @@ curl -X POST http://localhost:8080/v1/dispatch \
   -d '{"id":"review-42","created_at":"2026-10-25T12:00:00Z","provider":"email","action_type":"send_email","payload":{"to":"ops@example.com","subject":"Review required"}}'
 ```
 
-Query timeline events within the same authenticated context:
+Append a timeline event directly over REST (no Kafka required) or query timeline events within the same authenticated context:
 
 ```bash
+curl -X POST http://localhost:8080/v1/timeline/events \
+  -H "Authorization: Bearer $ACTEON_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"event":{"eventGroup":"deployment-42","eventType":"cluster.deployment","message":"Deployment started","attributes":{"region":"eu-west-1"}}}'
+
 curl -X POST http://localhost:8080/v1/timeline/query \
   -H "Authorization: Bearer $ACTEON_API_KEY" \
   -H "Content-Type: application/json" \

@@ -5,6 +5,10 @@ records the changes that produced those versions. Events belong to a namespace,
 tenant, source, and event ID. `eventGroup` bundles events for a unit of work, such
 as a cluster deployment, including events produced by different sources.
 
+You can submit events **directly over REST** with [`POST /v1/timeline/events`](#append-an-event-simplified-rest-api)
+— **no Kafka or `acteon-bus` required** — or ingest full CDC envelopes over REST,
+Kafka, or Debezium.
+
 An update replaces the searchable event. A delete removes it from queries while
 retaining its CDC history. Expired and deleted identities cannot be recreated:
 use a new event ID for a new lifecycle. This subsystem is independent from action
@@ -93,6 +97,88 @@ The response returns the assigned `source`, `eventId`, `changeId`, `revision`
   ledger, retention, archive, and search pipeline as CDC changes, so you can later
   update or delete an appended event via `POST /v1/timeline/changes` with its
   `source`, `eventId`, and `revision >= 2`.
+
+### SDK and curl examples
+
+=== "curl"
+
+    ```bash
+    curl -X POST http://localhost:8080/v1/timeline/events \
+      -H "Authorization: Bearer $ACTEON_API_KEY" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "event": {
+          "eventGroup": "cluster-eu-42",
+          "eventType": "cluster.deployment",
+          "message": "Deployment started",
+          "attributes": { "region": "eu-west-1" }
+        }
+      }'
+    ```
+
+=== "Rust"
+
+    ```rust
+    use acteon_client::ActeonClient;
+    use acteon_core::timeline::AppendTimelineEvent;
+    use serde_json::json;
+
+    let receipt = client
+        .append_timeline_event(
+            &AppendTimelineEvent::new("cluster-eu-42", "cluster.deployment")
+                .with_message("Deployment started")
+                .with_attributes(json!({ "region": "eu-west-1" })),
+        )
+        .await?;
+    println!("Stored {}/{}", receipt.source, receipt.event_id);
+    ```
+
+=== "Python"
+
+    ```python
+    receipt = client.append_timeline_event({
+        "eventGroup": "cluster-eu-42",
+        "eventType": "cluster.deployment",
+        "message": "Deployment started",
+        "attributes": {"region": "eu-west-1"},
+    })
+    print(receipt["source"], receipt["eventId"])
+    ```
+
+=== "TypeScript"
+
+    ```typescript
+    const receipt = await client.appendTimelineEvent({
+      eventGroup: "cluster-eu-42",
+      eventType: "cluster.deployment",
+      message: "Deployment started",
+      attributes: { region: "eu-west-1" },
+    });
+    ```
+
+=== "Go"
+
+    ```go
+    receipt, err := client.AppendTimelineEvent(ctx, map[string]any{
+        "eventGroup": "cluster-eu-42",
+        "eventType":  "cluster.deployment",
+        "message":    "Deployment started",
+        "attributes": map[string]any{"region": "eu-west-1"},
+    })
+    ```
+
+=== "Java"
+
+    ```java
+    var receipt = client.appendTimelineEvent(Map.of(
+        "eventGroup", "cluster-eu-42",
+        "eventType", "cluster.deployment",
+        "message", "Deployment started",
+        "attributes", Map.of("region", "eu-west-1")
+    ));
+    ```
+
+Use `append_timeline_events` / `appendTimelineEvents` (or `POST /v1/timeline/events/batch`) to submit 1–500 events in one request.
 
 ## Ingest an event (CDC envelope)
 

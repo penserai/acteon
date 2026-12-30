@@ -33,6 +33,7 @@ has completed.
 | Validate, retain, inspect, and repair rejected input | [Consume contracts and quarantine](stream-input-contracts.md) |
 | Deliver outputs with leases, backoff, and dead letters | [Managed stream outbox](managed-stream-outbox.md) |
 | Record receiver acceptance and execution linkage | [Durable dispatch](durable-dispatch.md) |
+| Store and query tenant events (simple REST append or CDC/Kafka) | [Event timeline](event-timeline.md) |
 
 ## Operate the pipeline
 
@@ -49,10 +50,12 @@ linked feature documents its retention limits and recovery semantics.
 ## Use the event lifecycle tools you need
 
 For notification batching and incident state, [event grouping](event-grouping.md)
-and [state machines](state-machines.md) may be sufficient. For joins across
-metrics, traces, logs, or other ordered sources, use event-time windows and
-managed processing. The server's [SSE event stream](event-streaming.md) serves
-operational subscribers and dashboards; Kafka topics serve the bus workload.
+and [state machines](state-machines.md) may be sufficient. For searchable tenant
+event timelines without needing Kafka, submit events directly to the
+[event timeline](event-timeline.md) over REST (`POST /v1/timeline/events`). For
+joins across metrics, traces, logs, or other ordered sources, use event-time
+windows and managed processing. The server's [SSE event stream](event-streaming.md)
+serves operational subscribers and dashboards; Kafka topics serve the bus workload.
 
 ## Run it
 

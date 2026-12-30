@@ -20,6 +20,7 @@ verifier, key, result, task, receipt, or remote endpoint.
 | Capability | Rust | Python | TypeScript | Go | Java |
 |---|---|---|---|---|---|
 | Typed dispatch, batch, rules, audit and bus helpers | Yes | Yes | Yes | Yes | Yes |
+| Event timeline append, batch append, CDC ingest, and CEL queries | Yes | Yes, sync and async | Yes | Yes | Yes |
 | Complete finite HTTP operation catalog | Yes | Yes, sync and async | Yes | Yes | Yes |
 | Native streaming and A2A helpers | Yes | Yes | Yes | Yes | Yes |
 | Authenticated agent-service receipts, input continuation, local and remote verifier-backed authorization, and future-start stop | Yes | Yes, sync and async | Yes | Yes | Yes |
