@@ -34,8 +34,8 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-acteon-client = { path = "../acteon-client" }  # or from registry
-acteon-core = { path = "../acteon-core" }      # for Action type
+acteon-client = "0.1"
+acteon-core = "0.1" # for Action type
 ```
 
 ## Quick Start

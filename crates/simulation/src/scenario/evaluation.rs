@@ -154,13 +154,7 @@ impl Provenance {
         }
         Ok(Self {
             runner_sha256: format!("{:x}", digest.finalize()),
-            cargo_lock_sha256: format!(
-                "{:x}",
-                Sha256::digest(include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../Cargo.lock"
-                )))
-            ),
+            cargo_lock_sha256: env!("ACTEON_CARGO_LOCK_SHA256").into(),
             grader_version: GRADER_VERSION.into(),
             clock: WALL_CLOCK.into(),
         })

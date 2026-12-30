@@ -686,7 +686,7 @@ async fn refund_impl(report: &mut ScenarioReport, idempotent: bool) -> Result<()
 
 const RESEARCH_FIXTURE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../scenarios/fixtures/poisoned_research.json"
+    "/fixtures/poisoned_research.json"
 ));
 
 fn strings(value: &Value, output: &mut String) {
