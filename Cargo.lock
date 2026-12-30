@@ -3931,11 +3931,12 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-pubsub"
-version = "0.32.3-preview"
+version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9606f3714a84048be4b4d1789a22518d19dbf265aac78a25d60847f0472ed1fd"
+checksum = "617c2470dc2caa06e40573699c58c18f33a482e9980db16e8bf628a177b2b299"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "futures",
  "google-cloud-auth",
@@ -3944,7 +3945,6 @@ dependencies = [
  "google-cloud-iam-v1",
  "google-cloud-wkt",
  "http 1.6.0",
- "lazy_static",
  "prost",
  "prost-types",
  "serde",
@@ -7660,6 +7660,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
+ "hashbrown 0.15.5",
  "libc",
  "pin-project-lite",
  "tokio",
