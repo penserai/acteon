@@ -268,7 +268,7 @@ from .workflows import (
     WorkflowExecution,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 from .models import CredentialIdentity, PrincipalIdentity
 from .workforce import AgentOwnership as AgentOwnership
 from .workforce import DisbandWorkforceTeam as DisbandWorkforceTeam

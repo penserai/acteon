@@ -82,7 +82,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/penserai/acteon"
@@ -95,73 +95,73 @@ rust-version = "1.91.1"
 [workspace.dependencies]
 url = "2.5"
 # Internal crates - Core
-acteon-core = { version = "0.1.0", path = "crates/core" }
-acteon-time = { version = "0.1.0", path = "crates/time" }
-acteon-timeline = { version = "0.1.0", path = "crates/timeline" }
-acteon-client = { version = "0.1.0", path = "crates/client" }
-acteon-server = { version = "0.1.0", path = "crates/server" }
-acteon-gateway = { version = "0.1.0", path = "crates/gateway" }
-acteon-governance = { version = "0.1.0", path = "crates/governance" }
-acteon-executor = { version = "0.1.0", path = "crates/executor" }
-acteon-http = { version = "0.1.0", path = "crates/http" }
-acteon-provider = { version = "0.1.0", path = "crates/provider" }
-acteon-crypto = { version = "0.1.0", path = "crates/crypto" }
-acteon-secrets = { version = "0.1.0", path = "crates/secrets" }
+acteon-core = { version = "0.2.0", path = "crates/core" }
+acteon-time = { version = "0.2.0", path = "crates/time" }
+acteon-timeline = { version = "0.2.0", path = "crates/timeline" }
+acteon-client = { version = "0.2.0", path = "crates/client" }
+acteon-server = { version = "0.2.0", path = "crates/server" }
+acteon-gateway = { version = "0.2.0", path = "crates/gateway" }
+acteon-governance = { version = "0.2.0", path = "crates/governance" }
+acteon-executor = { version = "0.2.0", path = "crates/executor" }
+acteon-http = { version = "0.2.0", path = "crates/http" }
+acteon-provider = { version = "0.2.0", path = "crates/provider" }
+acteon-crypto = { version = "0.2.0", path = "crates/crypto" }
+acteon-secrets = { version = "0.2.0", path = "crates/secrets" }
 
 # State backends
-acteon-state = { version = "0.1.0", path = "crates/state/state" }
-acteon-state-memory = { version = "0.1.0", path = "crates/state/memory" }
-acteon-state-postgres = { version = "0.1.0", path = "crates/state/postgres" }
-acteon-state-redis = { version = "0.1.0", path = "crates/state/redis" }
-acteon-state-dynamodb = { version = "0.1.0", path = "crates/state/dynamodb" }
+acteon-state = { version = "0.2.0", path = "crates/state/state" }
+acteon-state-memory = { version = "0.2.0", path = "crates/state/memory" }
+acteon-state-postgres = { version = "0.2.0", path = "crates/state/postgres" }
+acteon-state-redis = { version = "0.2.0", path = "crates/state/redis" }
+acteon-state-dynamodb = { version = "0.2.0", path = "crates/state/dynamodb" }
 
 # Audit backends
-acteon-audit = { version = "0.1.0", path = "crates/audit/audit" }
-acteon-audit-memory = { version = "0.1.0", path = "crates/audit/memory" }
-acteon-audit-postgres = { version = "0.1.0", path = "crates/audit/postgres" }
-acteon-audit-clickhouse = { version = "0.1.0", path = "crates/audit/clickhouse" }
-acteon-audit-dynamodb = { version = "0.1.0", path = "crates/audit/dynamodb" }
-acteon-audit-elasticsearch = { version = "0.1.0", path = "crates/audit/elasticsearch" }
+acteon-audit = { version = "0.2.0", path = "crates/audit/audit" }
+acteon-audit-memory = { version = "0.2.0", path = "crates/audit/memory" }
+acteon-audit-postgres = { version = "0.2.0", path = "crates/audit/postgres" }
+acteon-audit-clickhouse = { version = "0.2.0", path = "crates/audit/clickhouse" }
+acteon-audit-dynamodb = { version = "0.2.0", path = "crates/audit/dynamodb" }
+acteon-audit-elasticsearch = { version = "0.2.0", path = "crates/audit/elasticsearch" }
 
 # Rules frontends
-acteon-rules = { version = "0.1.0", path = "crates/rules/rules" }
-acteon-rules-yaml = { version = "0.1.0", path = "crates/rules/yaml" }
-acteon-rules-cel = { version = "0.1.0", path = "crates/rules/cel" }
+acteon-rules = { version = "0.2.0", path = "crates/rules/rules" }
+acteon-rules-yaml = { version = "0.2.0", path = "crates/rules/yaml" }
+acteon-rules-cel = { version = "0.2.0", path = "crates/rules/cel" }
 
 # WASM runtime
-acteon-wasm-runtime = { version = "0.1.0", path = "crates/wasm-runtime" }
+acteon-wasm-runtime = { version = "0.2.0", path = "crates/wasm-runtime" }
 
 # LLM
-acteon-llm = { version = "0.1.0", path = "crates/llm" }
+acteon-llm = { version = "0.2.0", path = "crates/llm" }
 
 # Embedding
-acteon-embedding = { version = "0.1.0", path = "crates/embedding" }
+acteon-embedding = { version = "0.2.0", path = "crates/embedding" }
 
 # AWS providers
-acteon-aws = { version = "0.1.0", path = "crates/aws" }
+acteon-aws = { version = "0.2.0", path = "crates/aws" }
 
 # Azure providers
-acteon-azure = { version = "0.1.0", path = "crates/azure" }
+acteon-azure = { version = "0.2.0", path = "crates/azure" }
 
 # GCP providers
-acteon-gcp = { version = "0.1.0", path = "crates/gcp" }
+acteon-gcp = { version = "0.2.0", path = "crates/gcp" }
 
 # Integrations
-acteon-email = { version = "0.1.0", path = "crates/integrations/email" }
-acteon-opsgenie = { version = "0.1.0", path = "crates/integrations/opsgenie" }
-acteon-victorops = { version = "0.1.0", path = "crates/integrations/victorops" }
-acteon-pushover = { version = "0.1.0", path = "crates/integrations/pushover" }
-acteon-telegram = { version = "0.1.0", path = "crates/integrations/telegram" }
-acteon-wechat = { version = "0.1.0", path = "crates/integrations/wechat" }
-acteon-twilio = { version = "0.1.0", path = "crates/integrations/twilio" }
-acteon-teams = { version = "0.1.0", path = "crates/integrations/teams" }
-acteon-discord = { version = "0.1.0", path = "crates/integrations/discord" }
+acteon-email = { version = "0.2.0", path = "crates/integrations/email" }
+acteon-opsgenie = { version = "0.2.0", path = "crates/integrations/opsgenie" }
+acteon-victorops = { version = "0.2.0", path = "crates/integrations/victorops" }
+acteon-pushover = { version = "0.2.0", path = "crates/integrations/pushover" }
+acteon-telegram = { version = "0.2.0", path = "crates/integrations/telegram" }
+acteon-wechat = { version = "0.2.0", path = "crates/integrations/wechat" }
+acteon-twilio = { version = "0.2.0", path = "crates/integrations/twilio" }
+acteon-teams = { version = "0.2.0", path = "crates/integrations/teams" }
+acteon-discord = { version = "0.2.0", path = "crates/integrations/discord" }
 
 # Operations / CLI / MCP
-acteon-ops = { version = "0.1.0", path = "crates/ops" }
-acteon-swarm = { version = "0.1.0", path = "crates/swarm" }
-acteon-swarm-provider = { version = "0.1.0", path = "crates/swarm-provider" }
-acteon-bus = { version = "0.1.0", path = "crates/bus" }
+acteon-ops = { version = "0.2.0", path = "crates/ops" }
+acteon-swarm = { version = "0.2.0", path = "crates/swarm" }
+acteon-swarm-provider = { version = "0.2.0", path = "crates/swarm-provider" }
+acteon-bus = { version = "0.2.0", path = "crates/bus" }
 
 # Parsing
 nom = "8"

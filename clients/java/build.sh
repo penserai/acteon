@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 echo "Building Acteon Java client..."
 gradle shadowJar -q
 
-JAR_PATH="build/libs/acteon-client-0.1.0.jar"
+JAR_PATH="build/libs/acteon-client-0.2.0.jar"
 
 if [ -f "$JAR_PATH" ]; then
     echo "✓ Built: $JAR_PATH"

@@ -344,7 +344,7 @@ fn run_java_client(base_url: &str, project_root: &str) -> ClientTestResult {
         "{}/crates/simulation/scripts/TestJavaClient.java",
         project_root
     );
-    let jar_path = format!("{}/build/libs/acteon-client-0.1.0.jar", java_client_dir);
+    let jar_path = format!("{}/build/libs/acteon-client-0.2.0.jar", java_client_dir);
 
     // First try jbang (fastest), then fall back to java -cp
     let output = Command::new("jbang")

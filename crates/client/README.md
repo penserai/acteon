@@ -34,8 +34,8 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-acteon-client = "0.1"
-acteon-core = "0.1" # for Action type
+acteon-client = "0.2"
+acteon-core = "0.2" # for Action type
 ```
 
 ## Quick Start

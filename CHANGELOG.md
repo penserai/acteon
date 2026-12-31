@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0 — 2026-12-30
+
+### Event Timeline
+- **Simplified REST Event Timeline Append**: Added `POST /v1/timeline/events` and `POST /v1/timeline/events/batch` (`AppendTimelineEvent`, `AppendEventReceipt`, `DEFAULT_APPEND_SOURCE = "api"`, `TimelineService::append`) so REST clients can append timeline events directly without Kafka or CDC envelope boilerplate, with optional stable `eventId` + `occurredAt` idempotent retry deduplication. Regenerated all five client SDK catalogs and added typed `append_timeline_event(s)` / `appendTimelineEvent(s)` helpers across Rust, Python, Node.js, Go, and Java. (#662)
+- **PostgreSQL Timeline Projections Backend**: Added `PostgresTimelineStore` and `PostgresTimelineConfig` behind `acteon-timeline/postgres` (wired into `acteon-server`'s `postgres` feature). Uses fixed-schema nanosecond Unix timestamps (`BIGINT`), `COLLATE "C"` byte-order tie-breaking, 7 partial B-tree and GIN indexes, atomic version-fenced upserts, fully parameterized CEL predicate pushdown, `backend = "audit"` PostgreSQL inheritance (URL + SSL/mTLS), and `acteon-server migrate` table/index provisioning. (#665)
+
+### Infrastructure & Packaging
+- **GitHub Actions CI**: Migrated Acteon CI/client/container/docs/security workflows to `ubuntu-latest` runners and updated the pinned `tla2tools.jar` `v1.8.0` SHA-256 digest. (#663, #665)
+
+## 0.1.0 — 2026-12-30
+
+- Initial public release of all 51 Acteon workspace crates to crates.io (`v0.1.0`). (#661)
+
 ## Unreleased — rehabilitation
 
 - Add source-scoped exact-agent A2A `ListTasks`. The runtime scans governed
