@@ -471,6 +471,157 @@ async fn timeline_real_routes_isolate_same_event_keys_across_credentials() {
 }
 
 #[tokio::test]
+async fn timeline_append_routes_bind_credential_scope_and_support_batch() {
+    let directory =
+        std::env::temp_dir().join(format!("acteon-context-append-{}", uuid::Uuid::new_v4()));
+    let auth = Arc::new(AuthProvider::new(&config(), Arc::new(MemoryStateStore::new())).unwrap());
+    let (token, _) = auth.login("alice", "password").await.unwrap();
+    let app = real_app(auth, &directory).await;
+
+    // Minimal append without CDC fields, source, eventId, or occurredAt.
+    let (status, receipt) = call(
+        app.clone(),
+        "/v1/timeline/events",
+        &token,
+        Some(json!({
+            "event": {
+                "eventGroup": "orders",
+                "eventType": "order.created",
+                "message": "Order created via REST",
+                "attributes": { "orderId": "ord-1", "amount": 4200 }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["source"], "api");
+    assert_eq!(receipt["revision"], 1);
+    assert_eq!(receipt["disposition"], "applied");
+    let assigned_id = receipt["eventId"].as_str().unwrap().to_owned();
+    assert!(!assigned_id.is_empty());
+
+    // Fetchable by assigned source + eventId under the same credential, invisible to another tenant.
+    let (status, fetched) = call(
+        app.clone(),
+        &format!("/v1/timeline/events/api/{assigned_id}"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(
+        fetched["scope"],
+        json!({"namespace": "prod", "tenant": "bank-a"})
+    );
+    assert_eq!(fetched["event"]["eventType"], "order.created");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/timeline/events/api/{assigned_id}"))
+                .header("authorization", "Bearer service-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Caller-supplied scope is rejected on append routes.
+    let (status, _) = call(
+        app.clone(),
+        "/v1/timeline/events",
+        &token,
+        Some(json!({
+            "scope": { "namespace": "prod", "tenant": "bank-a" },
+            "event": { "eventGroup": "orders", "eventType": "order.created" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Idempotent retry & conflict on explicit eventId + occurredAt.
+    let ts = "2026-10-24T12:00:00Z";
+    let idempotent_body = json!({
+        "event": {
+            "source": "checkout",
+            "eventId": "ord-idem-1",
+            "eventGroup": "orders",
+            "eventType": "order.paid",
+            "occurredAt": ts,
+            "attributes": { "amount": 99 }
+        }
+    });
+    let (status, first) = call(
+        app.clone(),
+        "/v1/timeline/events",
+        &token,
+        Some(idempotent_body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["disposition"], "applied");
+    let (status, dup) = call(
+        app.clone(),
+        "/v1/timeline/events",
+        &token,
+        Some(idempotent_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dup}");
+    assert_eq!(dup["disposition"], "duplicate");
+    let (status, _) = call(
+        app.clone(),
+        "/v1/timeline/events",
+        &token,
+        Some(json!({
+            "event": {
+                "source": "checkout",
+                "eventId": "ord-idem-1",
+                "eventGroup": "orders",
+                "eventType": "order.paid",
+                "occurredAt": ts,
+                "attributes": { "amount": 100 }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Batch append returns ordered receipts/errors and rejects empty batches.
+    let (status, _) = call(
+        app.clone(),
+        "/v1/timeline/events/batch",
+        &token,
+        Some(json!({ "events": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, batch) = call(
+        app.clone(),
+        "/v1/timeline/events/batch",
+        &token,
+        Some(json!({
+            "events": [
+                { "eventGroup": "orders", "eventType": "order.shipped", "source": "shipping" },
+                { "eventGroup": "orders", "eventType": "order.invalid", "source": "_acteon_reserved" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    let results = batch["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["receipt"]["source"], "shipping");
+    assert_eq!(results[0]["receipt"]["disposition"], "applied");
+    assert_eq!(results[1]["status"], 400);
+
+    drop(app);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn jwt_context_is_required_and_signed_and_bound_to_current_user() {
     use base64::Engine;
     let auth = Arc::new(AuthProvider::new(&config(), Arc::new(MemoryStateStore::new())).unwrap());
@@ -521,6 +672,8 @@ fn openapi_input_contract_excludes_credential_context() {
         ("/v1/dispatch", "post"),
         ("/v1/timeline/query", "post"),
         ("/v1/timeline/changes", "post"),
+        ("/v1/timeline/events", "post"),
+        ("/v1/timeline/events/batch", "post"),
         ("/v1/governance/permits", "post"),
         ("/v1/workforce/changes", "post"),
     ] {

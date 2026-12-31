@@ -6,6 +6,7 @@ use serde_json::Value;
 pub const DEFAULT_TIMELINE_TTL_SECONDS: u64 = 604_800;
 pub const DEFAULT_LEDGER_TTL_SECONDS: u64 = 86_400;
 pub const DEFAULT_ARCHIVE_TTL_SECONDS: u64 = 2_592_000;
+pub const DEFAULT_APPEND_SOURCE: &str = "api";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -151,5 +152,86 @@ pub enum ChangeDisposition {
 pub struct ChangeReceipt {
     pub change_id: String,
     pub revision: u64,
+    pub disposition: ChangeDisposition,
+}
+
+/// Simplified append-only event payload for direct REST clients without CDC boilerplate.
+///
+/// Defaults `source` to `"api"`, generates a time-ordered UUID v7 `event_id` when
+/// omitted, defaults `occurred_at` to the current UTC timestamp, and defaults
+/// `attributes` to `{}`. Supplying a stable `event_id` and `occurred_at` makes
+/// retries idempotent (`ChangeDisposition::Duplicate`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppendTimelineEvent {
+    pub event_group: String,
+    pub event_type: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub event_id: Option<String>,
+    #[serde(default)]
+    pub occurred_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default = "empty_object")]
+    pub attributes: Value,
+}
+
+impl AppendTimelineEvent {
+    pub fn new(event_group: impl Into<String>, event_type: impl Into<String>) -> Self {
+        Self {
+            event_group: event_group.into(),
+            event_type: event_type.into(),
+            source: None,
+            event_id: None,
+            occurred_at: None,
+            message: None,
+            attributes: empty_object(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_event_id(mut self, event_id: impl Into<String>) -> Self {
+        self.event_id = Some(event_id.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_occurred_at(mut self, occurred_at: DateTime<Utc>) -> Self {
+        self.occurred_at = Some(occurred_at);
+        self
+    }
+
+    #[must_use]
+    pub fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = Some(message.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_attributes(mut self, attributes: Value) -> Self {
+        self.attributes = attributes;
+        self
+    }
+}
+
+/// Receipt returned after appending an event through the simplified REST API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AppendEventReceipt {
+    pub source: String,
+    pub event_id: String,
+    pub change_id: String,
+    pub revision: u64,
+    pub occurred_at: DateTime<Utc>,
     pub disposition: ChangeDisposition,
 }

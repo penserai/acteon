@@ -576,3 +576,104 @@ async fn quarantine_is_durable_idempotent_and_never_searchable() {
     input.after = None;
     assert!(svc.ingest(&scope(), input).await.is_err());
 }
+
+#[tokio::test]
+async fn append_defaults_idempotency_conflict_and_cdc_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(&dir);
+    let s = scope();
+
+    // Minimal append: only eventGroup + eventType required; defaults source, eventId, occurredAt, attributes.
+    let minimal = svc
+        .append(&s, AppendTimelineEvent::new("orders", "order.created"))
+        .await
+        .unwrap();
+    assert_eq!(minimal.source, DEFAULT_APPEND_SOURCE);
+    assert!(!minimal.event_id.is_empty());
+    assert_eq!(minimal.revision, 1);
+    assert_eq!(minimal.disposition, ChangeDisposition::Applied);
+    let stored = svc
+        .store
+        .get(&s, &minimal.source, &minimal.event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.event.event_group, "orders");
+    assert_eq!(stored.event.event_type, "order.created");
+    assert_eq!(stored.event.occurred_at, minimal.occurred_at);
+    assert_eq!(stored.event.attributes, json!({}));
+
+    // Explicit fields with stable eventId + occurredAt: retry is idempotent, differing body conflicts.
+    let ts = Utc::now();
+    let explicit = AppendTimelineEvent::new("orders", "order.paid")
+        .with_source("checkout-api")
+        .with_event_id("ord-100")
+        .with_occurred_at(ts)
+        .with_message("Payment captured")
+        .with_attributes(json!({"orderId": "ord-100", "amount": 4200}));
+    let first = svc.append(&s, explicit.clone()).await.unwrap();
+    assert_eq!(first.source, "checkout-api");
+    assert_eq!(first.event_id, "ord-100");
+    assert_eq!(first.disposition, ChangeDisposition::Applied);
+
+    let retry = svc.append(&s, explicit.clone()).await.unwrap();
+    assert_eq!(retry.disposition, ChangeDisposition::Duplicate);
+    assert_eq!(retry.change_id, first.change_id);
+
+    let conflicting = explicit.with_message("Different payment message");
+    assert!(matches!(
+        svc.append(&s, conflicting).await,
+        Err(Error::Conflict)
+    ));
+
+    // Events created via simplified append can later be updated through the CDC API.
+    let upgrade = TimelineChange {
+        schema_version: 1,
+        change_id: "ord-100-rev-2".into(),
+        source: "checkout-api".into(),
+        event_id: "ord-100".into(),
+        revision: 2,
+        operation: ChangeOperation::Update,
+        before: None,
+        after: Some(EventBody {
+            event_group: "orders".into(),
+            occurred_at: ts,
+            event_type: "order.refunded".into(),
+            message: Some("Refunded".into()),
+            attributes: json!({"orderId": "ord-100", "amount": 4200, "refunded": true}),
+        }),
+    };
+    let upgraded = svc.ingest(&s, upgrade).await.unwrap();
+    assert_eq!(upgraded.disposition, ChangeDisposition::Applied);
+    let after = svc
+        .store
+        .get(&s, "checkout-api", "ord-100")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.revision, 2);
+    assert_eq!(after.event.event_type, "order.refunded");
+
+    // Validation still rejects reserved/empty sources and non-object attributes.
+    assert!(matches!(
+        svc.append(&s, AppendTimelineEvent::new("orders", "x").with_source(""))
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        svc.append(
+            &s,
+            AppendTimelineEvent::new("orders", "x").with_source("_acteon_sys")
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        svc.append(
+            &s,
+            AppendTimelineEvent::new("orders", "x").with_attributes(json!([1, 2]))
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+}

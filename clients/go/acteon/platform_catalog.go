@@ -224,6 +224,8 @@ const (
 	OpTimeIntervalsGetTimeInterval PlatformOperation = "time_intervals_get_time_interval"
 	OpTimeIntervalsListTimeIntervals PlatformOperation = "time_intervals_list_time_intervals"
 	OpTimeIntervalsUpdateTimeInterval PlatformOperation = "time_intervals_update_time_interval"
+	OpTimelineAppend PlatformOperation = "timeline_append"
+	OpTimelineAppendBatch PlatformOperation = "timeline_append_batch"
 	OpTimelineBatch PlatformOperation = "timeline_batch"
 	OpTimelineGet PlatformOperation = "timeline_get"
 	OpTimelineIngest PlatformOperation = "timeline_ingest"
@@ -464,6 +466,8 @@ var platformOperations = map[PlatformOperation]platformDescriptor{
 	OpTimeIntervalsGetTimeInterval: {"GET", "/v1/time-intervals/{name}", []string{"name"}, false},
 	OpTimeIntervalsListTimeIntervals: {"GET", "/v1/time-intervals", []string{}, false},
 	OpTimeIntervalsUpdateTimeInterval: {"PUT", "/v1/time-intervals/{name}", []string{"name"}, false},
+	OpTimelineAppend: {"POST", "/v1/timeline/events", []string{}, false},
+	OpTimelineAppendBatch: {"POST", "/v1/timeline/events/batch", []string{}, false},
 	OpTimelineBatch: {"POST", "/v1/timeline/changes/batch", []string{}, false},
 	OpTimelineGet: {"GET", "/v1/timeline/events/{source}/{eventId}", []string{"source", "eventId"}, false},
 	OpTimelineIngest: {"POST", "/v1/timeline/changes", []string{}, false},

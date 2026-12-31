@@ -39,6 +39,26 @@ def platform_response(response: httpx.Response, kind: str) -> Any:
 
 
 class _PlatformMixin:
+    def append_timeline_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Append one timeline event without CDC envelope fields."""
+        return cast(
+            dict[str, Any],
+            self.platform_request(
+                PlatformOperation.TIMELINE_APPEND,
+                body={"event": event},
+            ),
+        )
+
+    def append_timeline_events(self, events: list[dict[str, Any]]) -> dict[str, Any]:
+        """Append 1-500 timeline events without CDC envelope fields."""
+        return cast(
+            dict[str, Any],
+            self.platform_request(
+                PlatformOperation.TIMELINE_APPEND_BATCH,
+                body={"events": events},
+            ),
+        )
+
     def ingest_timeline_change(self, change: dict[str, Any]) -> dict[str, Any]:
         """Persist one CDC change. Preserve changeId and revision when retrying."""
         return cast(
@@ -94,6 +114,26 @@ class _PlatformMixin:
 
 
 class _AsyncPlatformMixin:
+    async def append_timeline_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Append one timeline event without CDC envelope fields."""
+        return cast(
+            dict[str, Any],
+            await self.platform_request(
+                PlatformOperation.TIMELINE_APPEND,
+                body={"event": event},
+            ),
+        )
+
+    async def append_timeline_events(self, events: list[dict[str, Any]]) -> dict[str, Any]:
+        """Append 1-500 timeline events without CDC envelope fields."""
+        return cast(
+            dict[str, Any],
+            await self.platform_request(
+                PlatformOperation.TIMELINE_APPEND_BATCH,
+                body={"events": events},
+            ),
+        )
+
     async def ingest_timeline_change(self, change: dict[str, Any]) -> dict[str, Any]:
         """Persist one CDC change. Preserve changeId and revision when retrying."""
         return cast(

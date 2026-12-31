@@ -222,6 +222,8 @@ public enum PlatformOperation {
     TIME_INTERVALS_GET_TIME_INTERVAL("GET", "/v1/time-intervals/{name}", false, new String[]{"name"}),
     TIME_INTERVALS_LIST_TIME_INTERVALS("GET", "/v1/time-intervals", false, new String[]{}),
     TIME_INTERVALS_UPDATE_TIME_INTERVAL("PUT", "/v1/time-intervals/{name}", false, new String[]{"name"}),
+    TIMELINE_APPEND("POST", "/v1/timeline/events", false, new String[]{}),
+    TIMELINE_APPEND_BATCH("POST", "/v1/timeline/events/batch", false, new String[]{}),
     TIMELINE_BATCH("POST", "/v1/timeline/changes/batch", false, new String[]{}),
     TIMELINE_GET("GET", "/v1/timeline/events/{source}/{eventId}", false, new String[]{"source", "eventId"}),
     TIMELINE_INGEST("POST", "/v1/timeline/changes", false, new String[]{}),

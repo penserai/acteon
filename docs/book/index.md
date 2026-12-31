@@ -83,9 +83,10 @@ Python and TypeScript. Track progress across retries, waits, and restarts.
 
 ### Turn live signals into decisions
 
-Correlate Kafka streams with event-time windows. Validate inputs, checkpoint
-processing, quarantine failures, and deliver outputs through a managed outbox.
-Combine deterministic rules, typed inference, and agent escalation in one flow.
+Append searchable tenant events directly over REST with the [event timeline](features/event-timeline.md)—no
+Kafka required—or correlate Kafka streams with event-time windows, checkpoints,
+quarantine, and a managed outbox. Combine deterministic rules, typed inference,
+and agent escalation in one flow.
 
 [Build event-driven systems](features/streams-and-events.md)
 

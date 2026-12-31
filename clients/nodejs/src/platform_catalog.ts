@@ -220,6 +220,8 @@ export const platformOperations = {
   time_intervals_get_time_interval: {"name": "time_intervals_get_time_interval", "method": "GET", "path": "/v1/time-intervals/{name}", "parameters": ["name"], "response": "json"},
   time_intervals_list_time_intervals: {"name": "time_intervals_list_time_intervals", "method": "GET", "path": "/v1/time-intervals", "parameters": [], "response": "json"},
   time_intervals_update_time_interval: {"name": "time_intervals_update_time_interval", "method": "PUT", "path": "/v1/time-intervals/{name}", "parameters": ["name"], "response": "json"},
+  timeline_append: {"name": "timeline_append", "method": "POST", "path": "/v1/timeline/events", "parameters": [], "response": "json"},
+  timeline_append_batch: {"name": "timeline_append_batch", "method": "POST", "path": "/v1/timeline/events/batch", "parameters": [], "response": "json"},
   timeline_batch: {"name": "timeline_batch", "method": "POST", "path": "/v1/timeline/changes/batch", "parameters": [], "response": "json"},
   timeline_get: {"name": "timeline_get", "method": "GET", "path": "/v1/timeline/events/{source}/{eventId}", "parameters": ["source", "eventId"], "response": "json"},
   timeline_ingest: {"name": "timeline_ingest", "method": "POST", "path": "/v1/timeline/changes", "parameters": [], "response": "json"},

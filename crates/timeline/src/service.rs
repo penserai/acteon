@@ -1,6 +1,7 @@
 use crate::{
-    ChangeDisposition, ChangeOperation, ChangeReceipt, Error, Result, TimelineChange,
-    TimelineEvent, TimelineScope, TimelineStore,
+    AppendEventReceipt, AppendTimelineEvent, ChangeDisposition, ChangeOperation, ChangeReceipt,
+    DEFAULT_APPEND_SOURCE, Error, EventBody, Result, TimelineChange, TimelineEvent, TimelineScope,
+    TimelineStore,
     config::TimelineConfig,
     ledger::{ChangeLedger, LedgerArchiveSink, LedgerEntry},
     store::{Projection, identity},
@@ -82,6 +83,50 @@ impl TimelineService {
     ) -> Result<ChangeReceipt> {
         let raw = serde_json::to_value(&change)?;
         self.ingest_raw(scope, change, raw, None).await
+    }
+    /// Append a single event without requiring callers to construct a CDC envelope.
+    ///
+    /// Synthesizes a `revision = 1`, `operation = create` change and routes it
+    /// through the same durable CAS head, fsynced ledger, archive, and search
+    /// projection pipeline as [`Self::ingest`].
+    pub async fn append(
+        &self,
+        scope: &TimelineScope,
+        input: AppendTimelineEvent,
+    ) -> Result<AppendEventReceipt> {
+        let source = input
+            .source
+            .unwrap_or_else(|| DEFAULT_APPEND_SOURCE.to_owned());
+        let event_id = input
+            .event_id
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let occurred_at = input.occurred_at.unwrap_or_else(Utc::now);
+        let change_id = format!("append:{}", crate::digest(&(&source, &event_id)));
+        let change = TimelineChange {
+            schema_version: 1,
+            change_id,
+            source: source.clone(),
+            event_id: event_id.clone(),
+            revision: 1,
+            operation: ChangeOperation::Create,
+            before: None,
+            after: Some(EventBody {
+                event_group: input.event_group,
+                occurred_at,
+                event_type: input.event_type,
+                message: input.message,
+                attributes: input.attributes,
+            }),
+        };
+        let receipt = self.ingest(scope, change).await?;
+        Ok(AppendEventReceipt {
+            source,
+            event_id,
+            change_id: receipt.change_id,
+            revision: receipt.revision,
+            occurred_at,
+            disposition: receipt.disposition,
+        })
     }
     /// Shared REST/transport ingestion boundary. Transport metadata is supplied by the adapter.
     pub async fn ingest_raw(

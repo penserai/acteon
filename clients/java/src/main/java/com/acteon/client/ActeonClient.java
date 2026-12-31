@@ -45,6 +45,14 @@ import javax.net.ssl.X509TrustManager;
  */
 public class ActeonClient extends ActeonClientBus {
     /** Complete finite HTTP API. Uses server wire names and never auto-retries. */
+    /** Append one timeline event without CDC envelope fields. */
+    public com.fasterxml.jackson.databind.JsonNode appendTimelineEvent(java.util.Map<String, Object> event) throws ActeonException {
+        return platformRequest(PlatformOperation.TIMELINE_APPEND, null, null, java.util.Map.of("event", event));
+    }
+    /** Append 1-500 timeline events without CDC envelope fields. */
+    public com.fasterxml.jackson.databind.JsonNode appendTimelineEvents(java.util.List<java.util.Map<String, Object>> events) throws ActeonException {
+        return platformRequest(PlatformOperation.TIMELINE_APPEND_BATCH, null, null, java.util.Map.of("events", events));
+    }
     /** Preserve changeId and revision when retrying CDC ingestion. */
     public com.fasterxml.jackson.databind.JsonNode ingestTimelineChange(java.util.Map<String, Object> change) throws ActeonException {
         return platformRequest(PlatformOperation.TIMELINE_INGEST, null, null, java.util.Map.of("change", change));

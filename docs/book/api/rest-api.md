@@ -1145,3 +1145,59 @@ evidence remain distinct, with digest verification against the authority ledger.
 Unknown or inaccessible executions return `404`; denied management authority
 returns `403`; missing pinned evidence returns `503`; conflicting evidence or an
 authority change during observation returns `409`.
+
+---
+
+## Event Timeline
+
+Store, query, and replay tenant-scoped events independently of Kafka or action audit.
+See [Event timeline and CDC ledger](../features/event-timeline.md) for configuration,
+CEL filtering, retention, and cold Parquet archival.
+
+| Method | Path | Permission | Description |
+|--------|------|------------|-------------|
+| `POST` | `/v1/timeline/events` | `TimelineIngest` | Append a single event without CDC boilerplate (`source` defaults to `"api"`, UUID v7 `eventId`, UTC `occurredAt`) |
+| `POST` | `/v1/timeline/events/batch` | `TimelineIngest` | Append 1–500 simplified events in one request |
+| `POST` | `/v1/timeline/changes` | `TimelineIngest` | Ingest a full CDC change envelope (`create`, `update`, `delete`, `snapshot`) |
+| `POST` | `/v1/timeline/changes/batch` | `TimelineIngest` | Ingest 1–500 CDC change envelopes in one request |
+| `POST` | `/v1/timeline/query` | `TimelineRead` | Search current non-expired events with structured filters, full-text search, and CEL predicates |
+| `GET` | `/v1/timeline/events/{source}/{eventId}` | `TimelineRead` | Fetch the current version of a single event (`404` if missing, deleted, or expired) |
+| `GET` | `/v1/timeline/ledger/status` | `TimelineLedgerManage` | Inspect local CDC ledger record counts, bytes, and pending work |
+| `POST` | `/v1/timeline/replays` | `TimelineLedgerManage` | Start an asynchronous local ledger replay into the search projection |
+| `GET` | `/v1/timeline/replays/{id}` | `TimelineLedgerManage` | Poll replay job progress |
+
+### `POST /v1/timeline/events`
+
+Append an event directly over HTTP without Kafka or CDC envelope fields. Only
+`eventGroup` and `eventType` are required; supply a stable `eventId` and
+`occurredAt` for idempotent retries (`disposition: "duplicate"`, or `409 Conflict`
+if content differs).
+
+**Request Body:**
+
+```json
+{
+  "event": {
+    "eventGroup": "orders",
+    "eventType": "order.created",
+    "message": "Order created",
+    "attributes": {
+      "orderId": "ord-123",
+      "amount": 4200
+    }
+  }
+}
+```
+
+**Response (`200 OK`):**
+
+```json
+{
+  "source": "api",
+  "eventId": "0194b7d2-6b3e-7c10-9a41-2f8c3d9e1042",
+  "changeId": "append:9a7f...",
+  "revision": 1,
+  "occurredAt": "2026-10-24T12:00:00Z",
+  "disposition": "applied"
+}
+```
