@@ -40,7 +40,7 @@ analytics, replay, and configured compliance controls.
 |----------|-------|-------|-----|
 | **Development** | Memory | Memory | Zero dependencies |
 | **Production (general)** | Redis | PostgreSQL | Fast state + reliable audit |
-| **PostgreSQL operations** | PostgreSQL | PostgreSQL | Operate state and audit on a common database engine |
+| **PostgreSQL operations** | PostgreSQL | PostgreSQL | Operate state, audit, and [event timeline](../features/event-timeline.md) on a common database engine |
 | **Analytics-heavy** | Redis | ClickHouse | Fast state + analytics |
 | **Search-heavy** | Redis | Elasticsearch | Fast state + full-text search |
 | **AWS-native** | DynamoDB | DynamoDB or PostgreSQL | Fully managed AWS infrastructure |

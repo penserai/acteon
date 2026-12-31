@@ -428,6 +428,10 @@ jobs:
         run: cargo test --locked -p acteon-server --no-default-features --features postgres --test execution_http -- --include-ignored
       - name: PostgreSQL audit-store conformance
         run: cargo test --locked -p acteon-audit-postgres --features integration --lib
+      - name: PostgreSQL timeline projection and CEL contract
+        run: cargo test --locked -p acteon-timeline --features postgres --test backends postgres_contract -- --ignored
+      - name: PostgreSQL timeline server factory and HTTP contract
+        run: cargo test --locked -p acteon-server --no-default-features --features postgres --test timeline_postgres -- --ignored
       - name: Stop disposable Redis and PostgreSQL
         if: always()
         run: |

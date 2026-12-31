@@ -207,3 +207,83 @@ async fn clickhouse_contract() {
         .error_for_status()
         .unwrap();
 }
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires PostgreSQL (TIMELINE_POSTGRES_URL or DATABASE_URL)"]
+async fn postgres_contract() {
+    use sqlx::Row;
+
+    let url = std::env::var("TIMELINE_POSTGRES_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://acteon:acteon@localhost:5432/acteon".into());
+    let table = format!("timeline_test_{}", uuid::Uuid::new_v4().simple());
+    let config = postgres::PostgresTimelineConfig::new(url, &table);
+    let store = Arc::new(postgres::PostgresTimelineStore::new(&config).await.unwrap());
+
+    // Full presence-aware CEL contract + nanosecond timestamp precision + cursor pagination.
+    cel_contract::run(store.as_ref(), None).await;
+    // Full version-fenced CRUD, stale-write fencing, delete tombstone, and expiry cleanup contract.
+    contract(Arc::clone(&store) as Arc<dyn TimelineStore>, None).await;
+
+    // Verify PostgreSQL cleanup cleared expired payload while preserving the compact version fence.
+    let fence = sqlx::query(&format!(
+        "SELECT deleted, event_json, revision, exact FROM {table} WHERE event_id = 'expired'"
+    ))
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    let deleted: bool = fence.try_get("deleted").unwrap();
+    let event_json: Option<String> = fence.try_get("event_json").unwrap();
+    let revision: i64 = fence.try_get("revision").unwrap();
+    let exact: Vec<String> = fence.try_get("exact").unwrap();
+    assert!(deleted);
+    assert!(event_json.is_none());
+    assert_eq!(revision, 1);
+    assert_eq!(exact, Vec::<String>::new());
+
+    // Verify TimelineService end-to-end (simplified append, CDC update, replay) on PostgreSQL.
+    let dir = tempfile::tempdir().unwrap();
+    let svc = TimelineService::new(
+        Arc::clone(&store) as Arc<dyn TimelineStore>,
+        Arc::new(ledger::DiskLedger::open(dir.path(), 10_000_000).unwrap()),
+        Arc::new(acteon_state_memory::MemoryStateStore::new()),
+        config::TimelineConfig::default(),
+        None,
+    )
+    .unwrap();
+    let scope = TimelineScope {
+        namespace: "pg-service".into(),
+        tenant: "acme".into(),
+    };
+    let receipt = svc
+        .append(
+            &scope,
+            AppendTimelineEvent::new("orders", "order.created")
+                .with_message("PostgreSQL projection test")
+                .with_attributes(json!({"orderId": "ord-pg-1", "amount": 1250})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.disposition, ChangeDisposition::Applied);
+    let page = svc
+        .query(
+            &scope,
+            &TimelineQuery {
+                filter: Some(
+                    r#"attributes.orderId == "ord-pg-1" && textMatch("projection")"#.into(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].event_id, receipt.event_id);
+    assert_eq!(svc.replay_local(&scope).await.unwrap(), 1);
+
+    sqlx::query(&format!("DROP TABLE IF EXISTS {table}"))
+        .execute(store.pool())
+        .await
+        .unwrap();
+}

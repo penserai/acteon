@@ -1,0 +1,35 @@
+# All-PostgreSQL Event Timeline setup (no Kafka or Elasticsearch required).
+# Run:
+#   docker compose --profile postgres up -d
+#   cargo run -p acteon-server --features postgres -- migrate --config examples/timeline-postgres.toml
+#   cargo run -p acteon-server --features postgres -- --config examples/timeline-postgres.toml
+
+[state]
+backend = "postgres"
+url = "postgres://acteon:acteon@localhost:5432/acteon"
+
+[audit]
+enabled = true
+backend = "postgres"
+url = "postgres://acteon:acteon@localhost:5432/acteon"
+
+[timeline]
+enabled = true
+backend = "postgres"
+url = "postgres://acteon:acteon@localhost:5432/acteon"
+collection = "acteon_timeline"
+ttl_seconds = 604800
+# Optional PostgreSQL settings:
+# max_connections = 16
+# ssl_mode = "require"
+# ssl_root_cert = "/etc/ssl/certs/ca.pem"
+# ssl_cert = "/etc/ssl/certs/client.pem"
+# ssl_key = "/etc/ssl/certs/client.key"
+#
+# Tip: set `backend = "audit"` and omit `url` / SSL fields to inherit them from `[audit]`
+# while still storing timeline projections in their own `collection` table.
+
+[timeline.ledger]
+directory = "data/timeline-ledger"
+ttl_seconds = 86400
+max_bytes = 10737418240

@@ -10,6 +10,8 @@ pub mod elasticsearch;
 pub mod ledger;
 pub mod memory;
 pub mod metrics;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 mod predicate;
 pub mod search;
 pub mod service;
