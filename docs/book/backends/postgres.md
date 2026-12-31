@@ -71,6 +71,11 @@ a separate agent execution path.
 
 ## Example Configuration
 
+PostgreSQL can also serve as the pluggable projection backend for the
+[event timeline](../features/event-timeline.md) (`[timeline] backend = "postgres"`
+or `backend = "audit"`). See
+[`examples/timeline-postgres.toml`](https://github.com/penserai/acteon/blob/main/examples/timeline-postgres.toml).
+
 ```toml title="examples/postgres.toml"
 [server]
 host = "127.0.0.1"

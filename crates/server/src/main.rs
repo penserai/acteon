@@ -726,6 +726,15 @@ async fn run_migrate(config: &ActeonConfig) -> Result<(), Box<dyn std::error::Er
         info!("audit disabled, skipping audit migrations");
     }
 
+    if config.timeline.enabled {
+        info!(backend = %config.timeline.backend, "running timeline backend migrations...");
+        let _timeline =
+            acteon_server::timeline_factory::create_store(config, reqwest::Client::new()).await?;
+        info!(backend = %config.timeline.backend, "timeline backend migrations complete");
+    } else {
+        info!("timeline disabled, skipping timeline migrations");
+    }
+
     info!("all migrations complete");
     Ok(())
 }

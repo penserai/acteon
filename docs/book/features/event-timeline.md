@@ -17,11 +17,24 @@ audit, state-machine events, and notification groups.
 ## Configuration
 
 See [`examples/timeline.toml`](https://github.com/penserai/acteon/blob/main/examples/timeline.toml)
-for ClickHouse action audit alongside an Elasticsearch timeline. Timeline supports
-`elasticsearch`, `clickhouse`, and development-only `memory`. `backend = "audit"`
-explicitly inherits audit's engine and URL; it still uses its own collection.
-Unsupported inherited engines fail startup. It does not inherit audit redaction,
-encryption, compliance holds, or action retention settings.
+for ClickHouse action audit alongside an Elasticsearch timeline, or
+[`examples/timeline-postgres.toml`](https://github.com/penserai/acteon/blob/main/examples/timeline-postgres.toml)
+for a single-database PostgreSQL setup (no Kafka or Elasticsearch required).
+Timeline supports `elasticsearch`, `clickhouse`, `postgres` (compile with
+`--features postgres`), and development-only `memory`. `backend = "audit"`
+explicitly inherits audit's engine, URL, and PostgreSQL SSL settings; it still
+uses its own `collection` table/index. Unsupported inherited engines fail startup.
+It does not inherit audit redaction, encryption, compliance holds, or action
+retention settings.
+
+For PostgreSQL deployments, `acteon-server migrate` also creates the timeline
+projection table and its fixed partial B-tree/GIN indexes without touching the
+local ledger directory. PostgreSQL stores occurrence and expiry timestamps as
+signed 64-bit Unix nanoseconds (`BIGINT`) and uses `COLLATE "C"` ordering so
+nanosecond CEL filters, cursor pagination, and version-fenced upserts
+(`ON CONFLICT ... WHERE revision < EXCLUDED.revision`) match Elasticsearch and
+ClickHouse semantics exactly. Optional PostgreSQL fields on `[timeline]` include
+`max_connections`, `ssl_mode`, `ssl_root_cert`, `ssl_cert`, and `ssl_key`.
 
 The subsystem is disabled by default. Enabled deployments require a durable state
 backend for revision fences and pending work. `allow_memory = true` permits local
@@ -276,8 +289,9 @@ updates between requests can move records across page boundaries.
 ### CEL filters
 
 Set `query.filter` to a CEL predicate. It is compiled into the same validated
-query tree as the structured filters, then into Elasticsearch Query DSL or
-ClickHouse SQL. Filtering runs in the backend before cursor pagination. It does
+query tree as the structured filters, then into Elasticsearch Query DSL,
+ClickHouse SQL, or parameterized PostgreSQL SQL (`@>` against partial GIN
+indexes). Filtering runs in the backend before cursor pagination. It does
 not fetch rows for application-side evaluation. Existing filters remain supported;
 when both are supplied, they are combined with AND.
 
@@ -465,6 +479,7 @@ fencing, search semantics, and expiry. Real-backend tests use:
 
 ```bash
 cargo test -p acteon-timeline --test backends -- --ignored
+cargo test -p acteon-timeline --features postgres --test backends postgres_contract -- --ignored
 cargo test -p acteon-timeline --all-features --lib --tests
 ```
 

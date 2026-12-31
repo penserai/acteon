@@ -15,6 +15,16 @@ pub struct TimelineConfig {
     pub ledger: LedgerConfig,
     pub archive: Option<ArchiveConfig>,
     pub sources: Vec<SourceConfig>,
+    /// Optional `PostgreSQL` SSL mode (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`).
+    pub ssl_mode: Option<String>,
+    /// Optional path to the CA certificate for `PostgreSQL` SSL verification.
+    pub ssl_root_cert: Option<String>,
+    /// Optional path to the client certificate for `PostgreSQL` mTLS.
+    pub ssl_cert: Option<String>,
+    /// Optional path to the client private key for `PostgreSQL` mTLS.
+    pub ssl_key: Option<String>,
+    /// Optional maximum connection pool size for `PostgreSQL`.
+    pub max_connections: Option<u32>,
 }
 impl Default for TimelineConfig {
     fn default() -> Self {
@@ -28,6 +38,11 @@ impl Default for TimelineConfig {
             ledger: LedgerConfig::default(),
             archive: None,
             sources: vec![],
+            ssl_mode: None,
+            ssl_root_cert: None,
+            ssl_cert: None,
+            ssl_key: None,
+            max_connections: None,
         }
     }
 }

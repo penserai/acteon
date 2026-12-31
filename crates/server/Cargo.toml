@@ -22,7 +22,7 @@ path = "src/main.rs"
 [features]
 default = ["redis"]
 redis = ["dep:acteon-state-redis"]
-postgres = ["dep:acteon-state-postgres", "dep:acteon-audit-postgres"]
+postgres = ["dep:acteon-state-postgres", "dep:acteon-audit-postgres", "acteon-timeline/postgres"]
 clickhouse = ["dep:acteon-audit-clickhouse"]
 dynamodb = ["dep:acteon-state-dynamodb", "dep:acteon-audit-dynamodb"]
 elasticsearch = ["dep:acteon-audit-elasticsearch"]
