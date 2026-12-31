@@ -16,10 +16,10 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dev-dependencies]
-acteon-simulation = "0.1"
+acteon-simulation = "0.2"
 
 # Enable specific backends
-acteon-simulation = { version = "0.1", features = ["redis", "postgres"] }
+acteon-simulation = { version = "0.2", features = ["redis", "postgres"] }
 ```
 
 ### Feature Flags

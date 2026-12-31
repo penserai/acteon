@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 
-USER_AGENT = "acteon-release-publisher/0.1.0 (+https://github.com/penserai/acteon)"
+USER_AGENT = "acteon-release-publisher/0.2.0 (+https://github.com/penserai/acteon)"
 RETRY_AFTER_RE = re.compile(
     r"Please try again after\s+([A-Za-z]{3},\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+\w+)",
     re.IGNORECASE,

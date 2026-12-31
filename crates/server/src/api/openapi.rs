@@ -62,7 +62,7 @@ use acteon_core::{
 #[openapi(
     info(
         title = "Acteon Gateway API",
-        version = "0.1.0",
+        version = "0.2.0",
         description = "HTTP API for the Acteon action gateway. Dispatch actions, manage rules, and monitor service health.",
         license(name = "MIT")
     ),

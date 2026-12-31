@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acteon-audit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-crypto",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-audit-clickhouse"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-audit",
  "acteon-core",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-audit-dynamodb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-audit",
  "async-trait",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-audit-elasticsearch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-audit",
  "async-trait",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-audit-memory"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-audit",
  "acteon-time",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-audit-postgres"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-audit",
  "acteon-core",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-aws"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-provider",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-azure"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-provider",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-bus"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-state",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-crypto",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-bus",
  "acteon-core",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-secrets",
  "chrono",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-discord"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-provider",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-email"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-aws",
  "acteon-core",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-embedding"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-rules",
  "async-trait",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-executor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-crypto",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-gateway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-audit",
  "acteon-core",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-gcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-provider",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-governance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-state",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-llm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-provider",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-mcp-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-ops",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-ops"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-client",
  "acteon-core",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-opsgenie"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-crypto",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-pagerduty"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-crypto",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-provider"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-http",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-pushover"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-crypto",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-rules"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-state",
@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-rules-cel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-rules",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-rules-yaml"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-rules",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-secrets"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-crypto",
  "async-trait",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-audit",
  "acteon-audit-clickhouse",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-simulation"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-audit",
  "acteon-audit-clickhouse",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-slack"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-provider",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-state"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "async-trait",
@@ -795,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-state-dynamodb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-state",
@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-state-memory"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-state",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-state-postgres"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-state",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-state-redis"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-state",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-swarm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-client",
  "acteon-core",
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-swarm-provider"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-provider",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-teams"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-provider",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-telegram"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-crypto",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-time"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "thiserror",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-timeline"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-bus",
  "acteon-core",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-twilio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-provider",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-victorops"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-crypto",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-wasm-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-webhook"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-http",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "acteon-wechat"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "acteon-core",
  "acteon-crypto",

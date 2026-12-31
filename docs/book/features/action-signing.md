@@ -432,7 +432,7 @@ The Rust client supports signing via the `signing` feature flag:
 
 ```toml
 [dependencies]
-acteon-client = { version = "0.1", features = ["signing"] }
+acteon-client = { version = "0.2", features = ["signing"] }
 ```
 
 ```rust
