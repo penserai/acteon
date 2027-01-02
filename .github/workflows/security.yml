@@ -22,7 +22,7 @@ jobs:
           toolchain: stable
           libcurl: 'false'
           use-sccache: 'false'
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd
         if: runner.os == 'Linux'
         with:
           tool: cargo-audit@0.22.1,cargo-deny@0.20.2
